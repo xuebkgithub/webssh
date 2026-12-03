@@ -1,6 +1,6 @@
 # WebSSH
 
-个人使用的轻量级 Web SSH 工作台。状态：阶段 0（Vaultwarden 接入验证）、阶段 1（单机 Agent）和阶段 2（中继）的功能都已写完，并在本机用自动化测试和浏览器联调过；经 Cloudflare Tunnel 的真实部署、跨网络的出口节点、Linux 和 Windows 上的安装还没有实测。进度见[开发计划](docs/开发计划.md)。
+个人使用的轻量级 Web SSH 工作台。状态：阶段 0（Vaultwarden 接入验证）、阶段 1（单机 Agent）和阶段 2（中继）的功能都已写完，v0.1.0 已发布，Relay 已经过 Cloudflare Tunnel 部署并连通。还没有实测的：两个 Agent 在不同网络时的中继、Linux 和 Windows 上的安装；目前经 Cloudflare 的延迟偏高。进度见[开发计划](docs/开发计划.md)。
 
 - **Agent**：装在自己的电脑上，提供浏览器界面并执行 SSH；同时作为出口节点，让本账号的其他 Agent 经它连入所在网络。
 - **Relay Server**：对接两台 Agent 的连接，只转发密文。用 Docker 部署，经 Cloudflare Tunnel 对外。

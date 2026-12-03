@@ -122,7 +122,7 @@ function remove(n: NodeInfo) {
         </div>
         <p v-if="relay?.updateAvailable" class="warn">
           Relay 有新版本 {{ relay.latest }}。在部署它的机器上执行
-          <code>docker compose pull relay &amp;&amp; docker compose up -d relay</code> 升级。
+          <code>docker compose pull webssh &amp;&amp; docker compose up -d webssh</code> 升级。
         </p>
       </form>
 

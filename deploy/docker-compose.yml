@@ -1,9 +1,9 @@
 # WebSSH Relay + Cloudflare Tunnel。说明见 docs/部署与更新.md 第 1 节。
 #
 # Relay 的端口不发布到宿主机，只有同一个 compose 网络里的 cloudflared 能访问。
-# 在 Cloudflare 后台给这条隧道加一条公开主机名：<你的 Relay 域名> → http://relay:8080
+# 在 Cloudflare 后台给这条隧道加一条公开主机名：<你的 Relay 域名> → http://webssh:8080
 services:
-  relay:
+  webssh:
     image: ghcr.io/xuebkgithub/webssh-relay:latest
     restart: unless-stopped
     volumes:
@@ -29,4 +29,4 @@ services:
     environment:
       - "TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN}"
     depends_on:
-      - relay
+      - webssh

@@ -214,7 +214,7 @@ func main() {
 					log.Warn("检查新版本失败", "err", err)
 				} else if update.Newer(v, version) {
 					if srv.Latest() != v {
-						log.Info("Relay 有新版本，执行 docker compose pull relay && docker compose up -d relay 升级", "current", version, "latest", v)
+						log.Info("Relay 有新版本，执行 docker compose pull webssh && docker compose up -d webssh 升级", "current", version, "latest", v)
 					}
 					latest.Store(v)
 				}
