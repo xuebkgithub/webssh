@@ -1,0 +1,42 @@
+name: Release
+
+# 打 v主.次.修订 的标签时发布：六个平台的 Agent、版本清单和签名。
+# 需要仓库的加密变量 WEBSSH_RELEASE_KEY（cmd/release keygen 生成的私钥）。
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: 版本号
+        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+      - run: make web
+      - run: go vet ./... && go test ./...
+      - run: make cross VERSION="$VERSION"
+      - name: 生成并签名版本清单
+        env:
+          WEBSSH_RELEASE_KEY: ${{ secrets.WEBSSH_RELEASE_KEY }}
+        run: go run ./cmd/release manifest -version "$VERSION" -dir dist 2> sign.err || { cat sign.err; exit 1; }
+      - name: 私钥与内置公钥必须匹配
+        run: "! grep -q '警告' sign.err"
+      - name: 发布
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes

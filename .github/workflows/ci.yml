@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      # 集成测试用的临时 Vaultwarden，数据不落盘。
+      vaultwarden:
+        image: vaultwarden/server:latest
+        ports: ["18480:80"]
+        env:
+          SIGNUPS_ALLOWED: "true"
+          I_REALLY_WANT_VOLATILE_STORAGE: "true"
+          LOGIN_RATELIMIT_MAX_BURST: "1000"
+          LOGIN_RATELIMIT_SECONDS: "1"
+    env:
+      WEBSSH_LOCAL_VW_URL: http://127.0.0.1:18480
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - run: make web
+      - run: make test
+      - run: make cross VERSION=0.0.0

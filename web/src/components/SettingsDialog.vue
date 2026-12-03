@@ -1,12 +1,15 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
-import { api, ApiError, type Settings } from '../api'
+import { api, ApiError, type Settings, type UpdateInfo } from '../api'
 
+const props = defineProps<{ update?: UpdateInfo; sessions: number }>()
 const emit = defineEmits<{ close: []; changed: [] }>()
 const settings = ref<Settings | null>(null)
 const error = ref('')
 const note = ref('')
 const busy = ref(false)
+const checking = ref(false)
+const updateNote = ref('')
 
 onMounted(async () => {
   try {
@@ -15,6 +18,31 @@ onMounted(async () => {
     error.value = (e as ApiError).message
   }
 })
+
+async function checkUpdate() {
+  checking.value = true
+  updateNote.value = ''
+  try {
+    const info = await api.checkUpdate()
+    updateNote.value = info.available ? '' : '已是最新版本。'
+    emit('changed')
+  } catch (e) {
+    updateNote.value = (e as ApiError).message
+  } finally {
+    checking.value = false
+  }
+}
+
+async function applyUpdate() {
+  const warn = props.sessions > 0 ? `有 ${props.sessions} 个终端会话，更新会把它们全部断开。` : ''
+  if (!window.confirm(`${warn}现在安装 ${props.update?.latest} 并重启 Agent？`)) return
+  try {
+    await api.applyUpdate()
+    updateNote.value = '正在安装并重启，页面稍后会自动恢复…'
+  } catch (e) {
+    updateNote.value = (e as ApiError).message
+  }
+}
 
 async function save() {
   if (!settings.value) return
@@ -75,7 +103,17 @@ async function save() {
           <input v-model="settings.autoUpdate" type="checkbox" />
           <span>自动更新</span>
         </label>
-        <p class="hint">自动更新功能尚未实现，这个开关目前只保存设置。</p>
+        <p class="hint">每 6 小时检查一次。没有终端会话时自动安装并重启；有会话时只下载，等你点"立即更新"。</p>
+        <div class="update">
+          <span>
+            当前版本 {{ update?.current ?? '未知' }}
+            <template v-if="update?.available"> · 新版本 {{ update.latest }}{{ update.staged ? '（已下载）' : '' }}</template>
+          </span>
+          <button type="button" :disabled="checking" @click="checkUpdate">{{ checking ? '检查中…' : '检查更新' }}</button>
+          <button v-if="update?.staged" type="button" class="primary" @click="applyUpdate">立即更新</button>
+        </div>
+        <p v-if="update?.rolledBack" class="warn">上次更新到 {{ update.rolledBack }} 后无法启动，已自动回滚。这个版本不会再安装。</p>
+        <p v-if="updateNote || update?.error" class="hint">{{ updateNote || update?.error }}</p>
         <dl>
           <dt>Vaultwarden</dt>
           <dd>{{ settings.serverUrl }}</dd>
@@ -97,6 +135,8 @@ async function save() {
 
 <style scoped>
 .toggle { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+.update { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 13px; }
+.update span { flex: 1; }
 .hint { margin: 0 0 14px; }
 dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 4px 0 0; font-size: 13px; }
 dt { color: var(--muted); }

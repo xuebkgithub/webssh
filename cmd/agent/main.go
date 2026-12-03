@@ -1,4 +1,9 @@
 // webssh-agent 是装在用户电脑上的程序：提供浏览器界面、读写保险库、执行 SSH。
+//
+//	webssh-agent [-data 目录] [-log 文件]   运行
+//	webssh-agent install [-data 目录]       注册开机（登录）自启并立即启动
+//	webssh-agent uninstall                  移除自启注册，数据目录保留
+//	webssh-agent -version                   显示版本
 package main
 
 import (
@@ -6,17 +11,21 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/xuebkgithub/webssh/internal/config"
+	"github.com/xuebkgithub/webssh/internal/service"
+	"github.com/xuebkgithub/webssh/internal/update"
 	"github.com/xuebkgithub/webssh/internal/webapi"
 	"github.com/xuebkgithub/webssh/web"
 )
@@ -24,35 +33,186 @@ import (
 // version 在发布构建时由 -ldflags 写入。
 var version = "dev"
 
+const (
+	updateInterval = 6 * time.Hour
+	// 新版本启动后稳定运行这么久，就算这次更新成功。
+	healthyAfter = 30 * time.Second
+)
+
 func main() {
-	dataDir := flag.String("data", os.Getenv("WEBSSH_DATA"), "数据目录（默认在用户配置目录下的 webssh）")
-	showVersion := flag.Bool("version", false, "显示版本后退出")
-	flag.Parse()
+	sub := ""
+	args := os.Args[1:]
+	if len(args) > 0 && (args[0] == "install" || args[0] == "uninstall") {
+		sub, args = args[0], args[1:]
+	}
+	fs := flag.NewFlagSet("webssh-agent", flag.ExitOnError)
+	dataDir := fs.String("data", os.Getenv("WEBSSH_DATA"), "数据目录（默认在用户配置目录下的 webssh）")
+	logFile := fs.String("log", "", "日志文件（默认输出到标准错误）")
+	showVersion := fs.Bool("version", false, "显示版本后退出")
+	selfTest := fs.Bool("selftest", false, "自检后退出（更新时由旧版本调用）")
+	fs.Parse(args)
+
 	if *showVersion {
 		fmt.Println(version)
 		return
 	}
-	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	if *dataDir == "" {
+		d, err := config.DefaultDir()
+		if err != nil {
+			fail(err)
+		}
+		*dataDir = d
+	}
+	if abs, err := filepath.Abs(*dataDir); err == nil {
+		*dataDir = abs
+	}
+
+	switch {
+	case sub == "install":
+		exe, err := os.Executable()
+		if err != nil {
+			fail(err)
+		}
+		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = resolved
+		}
+		if err := os.MkdirAll(*dataDir, 0o700); err != nil {
+			fail(err)
+		}
+		// 把程序复制到固定位置再注册，之后的自动更新也是替换那一份。
+		target, err := service.ProgramPath()
+		if err != nil {
+			fail(err)
+		}
+		service.Stop()
+		if exe != target {
+			if err := installBinary(exe, target); err != nil {
+				fail(err)
+			}
+		}
+		msg, err := service.Install(target, *dataDir)
+		if err != nil {
+			fail(err)
+		}
+		fmt.Println(msg)
+		fmt.Printf("程序已安装到 %s，当前这个文件可以删除。\n在浏览器打开 http://127.0.0.1:%d\n", target, configuredPort(*dataDir))
+		return
+	case sub == "uninstall":
+		msg, err := service.Uninstall()
+		if err != nil {
+			fail(err)
+		}
+		if target, err := service.ProgramPath(); err == nil {
+			os.Remove(target)
+		}
+		fmt.Println(msg + "。数据目录保留，没有删除。")
+		return
+	case *selfTest:
+		if err := runSelfTest(*dataDir); err != nil {
+			fail(err)
+		}
+		fmt.Println("selftest ok " + version)
+		return
+	}
+
+	var out io.Writer = os.Stderr
+	if *logFile != "" {
+		f, err := os.OpenFile(*logFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			fail(err)
+		}
+		out = f
+	}
+	log := slog.New(slog.NewTextHandler(out, nil))
 	if err := run(*dataDir, log); err != nil {
 		log.Error("启动失败", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(dataDir string, log *slog.Logger) error {
-	if dataDir == "" {
-		d, err := config.DefaultDir()
-		if err != nil {
-			return err
-		}
-		dataDir = d
+func fail(err error) {
+	fmt.Fprintln(os.Stderr, "失败:", err)
+	os.Exit(1)
+}
+
+// configuredPort 返回数据目录里配置的端口，读不到就用默认值。
+func configuredPort(dataDir string) int {
+	if cfg, err := config.Open(dataDir); err == nil {
+		return cfg.Get().Port
 	}
+	return config.DefaultPort
+}
+
+// installBinary 把程序复制到 dst：先写临时文件再改名，不会留下半个文件。
+func installBinary(src, dst string) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return err
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp := dst + ".tmp"
+	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, dst)
+}
+
+// runSelfTest 确认这个程序能读配置、能监听端口并响应请求。不碰正在使用的端口。
+func runSelfTest(dataDir string) error {
 	cfg, err := config.Open(dataDir)
 	if err != nil {
 		return err
 	}
+	api := webapi.New(cfg, web.FS(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer api.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{Handler: api.Handler()}
+	go srv.Serve(ln)
+	defer srv.Close()
+	client := http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Get("http://" + ln.Addr().String() + "/api/v1/status")
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("状态接口返回 %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func run(dataDir string, log *slog.Logger) error {
+	cfg, err := config.Open(dataDir)
+	if err != nil {
+		return err
+	}
+	upd, err := update.New(version, cfg.Get().UpdateURL, dataDir)
+	if err != nil {
+		return err
+	}
+	// 上次更新后的新版本反复起不来时，这里会换回上一版并重启，不再往下执行。
+	if err := upd.Startup(); err != nil {
+		log.Error("处理未完成的更新失败", "err", err)
+	}
+
 	api := webapi.New(cfg, web.FS(), log)
 	api.Version = version
+	api.Updater = upd
 	defer api.Close()
 
 	srv := &http.Server{Handler: api.Handler(), ReadHeaderTimeout: 10 * time.Second}
@@ -65,15 +225,63 @@ func run(dataDir string, log *slog.Logger) error {
 			log.Error("切换监听地址失败", "err", err)
 		}
 	}
+	if info := upd.Info(); info.RolledBack != "" {
+		log.Warn("上次更新失败，已回滚", "failed", info.RolledBack, "running", version)
+	}
+
+	stop := make(chan struct{})
+	go updateLoop(upd, cfg, api, log, stop)
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	<-sig
+	close(stop)
 	log.Info("正在退出")
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	srv.Shutdown(ctx)
 	return nil
+}
+
+// updateLoop 先确认本次启动健康，然后定时检查更新。有活动会话时只下载不安装，
+// 由用户在界面上决定何时重启。
+func updateLoop(upd *update.Updater, cfg *config.Store, api *webapi.Server, log *slog.Logger, stop <-chan struct{}) {
+	select {
+	case <-stop:
+		return
+	case <-time.After(healthyAfter):
+		upd.Confirm()
+	}
+	t := time.NewTicker(updateInterval)
+	defer t.Stop()
+	for {
+		// 开发构建没有正式版本号，不参与自动更新。
+		if cfg.Get().AutoUpdate && update.IsRelease(version) {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+			info, err := upd.Check(ctx)
+			switch {
+			case err != nil:
+				log.Warn("检查更新失败", "err", err)
+			case info.Available:
+				if err := upd.Download(ctx); err != nil {
+					log.Warn("下载更新失败", "version", info.Latest, "err", err)
+				} else if api.Sessions().Active() == 0 {
+					log.Info("安装更新并重启", "from", version, "to", info.Latest)
+					if err := upd.Apply(ctx); err != nil {
+						log.Error("安装更新失败", "err", err)
+					}
+				} else {
+					log.Info("新版本已下载，有活动会话，等待用户确认", "version", info.Latest)
+				}
+			}
+			cancel()
+		}
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+		}
+	}
 }
 
 // listener 按配置绑定监听地址：默认只监听回环地址，打开局域网开关后监听所有网卡。
@@ -105,7 +313,7 @@ func (l *listener) rebind() error {
 		l.ln.Close()
 		l.ln = nil
 	}
-	ln, err := net.Listen("tcp", addr)
+	ln, err := listenRetry(addr, prev == "")
 	if err != nil && prev != "" {
 		// 新地址绑不上，退回原来的地址，避免界面彻底失联。
 		l.log.Error("监听失败，退回原地址", "addr", addr, "err", err)
@@ -124,4 +332,23 @@ func (l *listener) rebind() error {
 	}()
 	l.log.Info("WebSSH Agent 已启动", "version", version, "url", "http://"+net.JoinHostPort("127.0.0.1", strconv.Itoa(c.Port)), "lan", c.LAN, "data", l.cfg.Dir())
 	return nil
+}
+
+// listenRetry 在启动时多等一会儿：更新重启后，旧进程可能还没释放端口。
+func listenRetry(addr string, startup bool) (net.Listener, error) {
+	tries := 1
+	if startup {
+		tries = 20
+	}
+	var err error
+	for i := 0; i < tries; i++ {
+		var ln net.Listener
+		if ln, err = net.Listen("tcp", addr); err == nil {
+			return ln, nil
+		}
+		if i+1 < tries {
+			time.Sleep(500 * time.Millisecond)
+		}
+	}
+	return nil, err
 }

@@ -23,8 +23,17 @@ import (
 	"github.com/xuebkgithub/webssh/internal/config"
 	"github.com/xuebkgithub/webssh/internal/session"
 	"github.com/xuebkgithub/webssh/internal/sshx"
+	"github.com/xuebkgithub/webssh/internal/update"
 	"github.com/xuebkgithub/webssh/internal/vault"
 )
+
+// Updater 是接口层用到的更新能力。
+type Updater interface {
+	Info() update.Info
+	Check(ctx context.Context) (update.Info, error)
+	Download(ctx context.Context) error
+	Apply(ctx context.Context) error
+}
 
 const cookieName = "webssh_session"
 
@@ -33,6 +42,8 @@ type Server struct {
 	Version string
 	// OnListenChange 在局域网开关变化后被调用，由入口程序重新绑定监听地址。
 	OnListenChange func()
+	// Updater 为 nil 时更新相关的接口返回"不可用"。
+	Updater Updater
 
 	cfg      *config.Store
 	sessions *session.Manager
@@ -185,6 +196,8 @@ func (s *Server) Handler() http.Handler {
 	api("GET /sessions/{id}/stream", true, s.handleStream)
 	api("GET /settings", true, s.handleGetSettings)
 	api("PUT /settings", true, s.handlePutSettings)
+	api("POST /update/check", true, s.handleUpdateCheck)
+	api("POST /update/apply", true, s.handleUpdateApply)
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, &apiError{Status: http.StatusNotFound, Code: "NOT_FOUND", Message: "接口不存在"})
 	})

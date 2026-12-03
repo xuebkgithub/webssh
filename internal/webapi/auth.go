@@ -47,6 +47,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) error {
 		if out["authenticated"] == true {
 			out["email"], out["serverUrl"] = c.Email, c.ServerURL
 			out["sessions"] = s.sessions.Active()
+			if s.Updater != nil {
+				out["update"] = s.Updater.Info()
+			}
 			if !st.LastSync.IsZero() {
 				out["lastSync"] = st.LastSync
 			}

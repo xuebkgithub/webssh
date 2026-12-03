@@ -26,6 +26,8 @@ type Config struct {
 	AutoLockMinutes    int  `json:"autoLockMinutes"`    // 0 表示不自动锁定
 	SessionKeepMinutes int  `json:"sessionKeepMinutes"` // 无人附着的会话保留多久
 	AutoUpdate         bool `json:"autoUpdate"`
+	// UpdateURL 是更新源；为空用默认的 GitHub Releases 地址。
+	UpdateURL string `json:"updateUrl,omitempty"`
 }
 
 // Configured 报告是否已完成首次配置。

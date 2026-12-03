@@ -336,6 +336,9 @@ const lastSync = computed(() => {
         <span class="spacer" />
         <span>{{ status.email }}</span>
         <span v-if="status.lan" class="warn">局域网访问已打开</span>
+        <a v-if="status.update?.available" href="#" class="upd" @click.prevent="showSettings = true">
+          有新版本 {{ status.update.latest }}
+        </a>
         <span>v{{ status.version }}</span>
       </footer>
     </main>
@@ -348,7 +351,13 @@ const lastSync = computed(() => {
       @close="editing = undefined"
       @saved="onSaved"
     />
-    <SettingsDialog v-if="showSettings" @close="showSettings = false" @changed="emit('refresh')" />
+    <SettingsDialog
+      v-if="showSettings"
+      :update="status.update"
+      :sessions="status.sessions ?? 0"
+      @close="showSettings = false"
+      @changed="emit('refresh')"
+    />
 
     <div v-if="hostKeyPrompt" class="backdrop">
       <div class="dialog" role="alertdialog">
@@ -437,6 +446,7 @@ li.empty { color: var(--muted); font-size: 12px; }
 .statusbar { display: flex; gap: 16px; align-items: center; padding: 4px 12px; font-size: 12px; color: var(--muted); background: var(--panel); border-top: 1px solid var(--line); white-space: nowrap; overflow: hidden; }
 .statusbar .ok { color: var(--ok); }
 .notice { overflow: hidden; text-overflow: ellipsis; }
+.upd { color: var(--accent); }
 .fp { font-size: 14px; padding: 10px 12px; background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); }
 code { font-family: var(--mono); font-size: 12px; }
 

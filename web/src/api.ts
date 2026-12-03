@@ -1,5 +1,15 @@
 // Agent 本地接口的封装。接口约定见 docs/接口与协议.md 第 3 节。
 
+export interface UpdateInfo {
+  current: string
+  latest?: string
+  available: boolean
+  staged: boolean
+  checkedAt?: string
+  error?: string
+  rolledBack?: string
+}
+
 export interface Status {
   configured: boolean
   authenticated: boolean
@@ -12,6 +22,7 @@ export interface Status {
   lastSync?: string
   sessions?: number
   loginRetryAfter?: number
+  update?: UpdateInfo
 }
 
 export interface Asset {
@@ -129,6 +140,8 @@ export const api = {
   closeSession: (id: string) => call('DELETE', `/sessions/${id}`),
   settings: () => call<Settings>('GET', '/settings'),
   saveSettings: (s: Partial<Settings>) => call<Settings>('PUT', '/settings', s),
+  checkUpdate: () => call<UpdateInfo>('POST', '/update/check'),
+  applyUpdate: () => call('POST', '/update/apply'),
 }
 
 export function streamURL(sessionId: string): string {
