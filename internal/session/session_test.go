@@ -202,12 +202,21 @@ func TestSlowSubscriberKicked(t *testing.T) {
 	s := m.Add(f, Meta{})
 	slow, _, _, _ := s.Attach()
 	fast, _, _, _ := s.Attach()
+	// 每写一次都等快订阅者收到再写下一次。否则在核数少的机器上，
+	// 快订阅者可能一直轮不到运行，队列同样被填满，跟着被断开。
+	got := make(chan struct{})
 	go func() {
 		for range fast.C {
+			got <- struct{}{}
 		}
 	}()
 	for i := 0; i < subscriberQueue+10; i++ {
 		f.pw.Write([]byte("x"))
+		select {
+		case <-got:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("快订阅者没有收到第 %d 次输出", i+1)
+		}
 	}
 	waitFor(t, func() bool { return s.Info().Attached == 1 })
 	kicked := false
