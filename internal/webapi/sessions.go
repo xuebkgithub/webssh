@@ -79,8 +79,8 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) err
 	}
 
 	var warning string
-	// 自动找到的出口节点记回条目，下次不用再逐个探测。
-	learnedNode := res.node != "" && a.ExitNode == ""
+	// 自动找到的出口节点记回条目，下次不用再逐个探测。用户手动指定路径的那次不算。
+	learnedNode := res.node != "" && a.ExitNode == "" && in.Path == ""
 	if known == "" || learnedNode {
 		if known == "" {
 			// 刚确认的公钥：先记在本机，再写回保险库；写不回去（离线等）就留到下次同步。

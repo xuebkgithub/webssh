@@ -156,8 +156,9 @@ func TestRelayEndToEnd(t *testing.T) {
 	if msgs[0]["path"] != nodeID {
 		t.Fatalf("status: %v", msgs)
 	}
-	if a := assetByID(away, id); a["exitNode"] != nodeID || a["hostKey"] == "" {
-		t.Fatalf("出口节点和主机公钥应写回条目: %v", a)
+	// 这一次是用户指定的路径：主机公钥写回，出口节点不写回。
+	if a := assetByID(away, id); a["exitNode"] != "" || a["hostKey"] == "" {
+		t.Fatalf("指定路径时只应写回主机公钥: %v", a)
 	}
 	if away.api.ActiveTunnels() != 1 || home.api.ActiveTunnels() != 1 {
 		t.Fatalf("隧道数: away=%d home=%d", away.api.ActiveTunnels(), home.api.ActiveTunnels())
@@ -172,6 +173,10 @@ func TestRelayEndToEnd(t *testing.T) {
 	}
 	if away.api.ActiveTunnels() != 1 {
 		t.Fatal("应复用隧道")
+	}
+	// 这一次是自动探测到的：节点写回条目。
+	if a := assetByID(away, id); a["exitNode"] != nodeID {
+		t.Fatalf("自动找到的出口节点应写回条目: %v", a)
 	}
 
 	// B02：回到同一网络后自动改为直连。
