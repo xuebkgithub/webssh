@@ -1,0 +1,32 @@
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+LDFLAGS := -s -w -X main.version=$(VERSION)
+PLATFORMS := darwin/amd64 darwin/arm64 linux/amd64 linux/arm64 windows/amd64 windows/arm64
+
+.PHONY: all web agent test cross clean
+
+all: web agent
+
+# 构建前端，产物在 web/dist，由 Go 嵌入。
+web:
+	cd web && pnpm install --frozen-lockfile && pnpm build
+
+agent:
+	CGO_ENABLED=0 go build -trimpath -ldflags '$(LDFLAGS)' -o bin/webssh-agent ./cmd/agent
+
+# 集成测试需要本机的临时 Vaultwarden 容器，没有启动时自动跳过。
+test:
+	go vet ./...
+	go test -race ./...
+	cd web && pnpm typecheck
+
+# 六个平台的 Agent，纯 Go，不用 cgo。
+cross:
+	@for p in $(PLATFORMS); do \
+		os=$${p%/*}; arch=$${p#*/}; ext=; [ $$os = windows ] && ext=.exe; \
+		echo "building $$os/$$arch"; \
+		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build -trimpath -ldflags '$(LDFLAGS)' \
+			-o dist/webssh-agent-$$os-$$arch$$ext ./cmd/agent || exit 1; \
+	done
+
+clean:
+	rm -rf bin dist

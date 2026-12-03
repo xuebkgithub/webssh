@@ -1,0 +1,255 @@
+package webapi
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/xuebkgithub/webssh/internal/asset"
+	"github.com/xuebkgithub/webssh/internal/session"
+	"github.com/xuebkgithub/webssh/internal/sshx"
+	"github.com/xuebkgithub/webssh/internal/vault"
+)
+
+func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) error {
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": s.sessions.List()})
+	return nil
+}
+
+func (s *Server) handleCloseSession(w http.ResponseWriter, r *http.Request) error {
+	if err := s.sessions.Close(r.PathValue("id")); err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	return nil
+}
+
+// handleCreateSession 发起到某条资产的 SSH 连接。首次连接返回 HOST_KEY_UNKNOWN
+// 和指纹；用户确认后带 acceptHostKey 重新提交，Agent 再次握手并核对主机出示的
+// 公钥与用户确认的指纹一致，才发送凭据、写入保险库。
+func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) error {
+	v, err := s.unlockedVault()
+	if err != nil {
+		return err
+	}
+	var in struct {
+		AssetID       string `json:"assetId"`
+		Cols          int    `json:"cols"`
+		Rows          int    `json:"rows"`
+		AcceptHostKey string `json:"acceptHostKey"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		return err
+	}
+	if in.Cols < 2 || in.Rows < 1 || in.Cols > 1000 || in.Rows > 1000 {
+		in.Cols, in.Rows = 80, 24
+	}
+	it, err := v.Item(in.AssetID)
+	if err != nil {
+		return err
+	}
+	a, ok := asset.FromItem(it)
+	if !ok {
+		return vault.ErrNotFound
+	}
+	if a.Route == asset.RouteRelay {
+		return &apiError{Status: http.StatusNotImplemented, Code: "RELAY_UNAVAILABLE", Message: "这条资产指定经出口节点连接，中继功能尚未实现"}
+	}
+	known := a.HostKey
+	if known == "" {
+		known = s.hostKeys.get(a.ID)
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	conn, err := sshx.DialTCP(ctx, a.Addr(), 10*time.Second)
+	if err != nil {
+		return err
+	}
+	target := sshx.Target{User: a.Username, Password: a.Password, PrivateKey: a.PrivateKey,
+		Passphrase: a.Passphrase, KnownHostKey: known}
+	if known == "" {
+		target.AcceptFingerprint = in.AcceptHostKey
+	}
+	client, presented, err := sshx.Connect(ctx, conn, a.Addr(), target)
+	if err != nil {
+		return err
+	}
+	shell, err := sshx.StartShell(client, in.Cols, in.Rows)
+	if err != nil {
+		client.Close()
+		return &apiError{Status: http.StatusBadGateway, Code: "SHELL_FAILED", Message: "已登录，但主机拒绝打开终端"}
+	}
+
+	var warning string
+	if known == "" {
+		// 刚确认的公钥：先记在本机，再写回保险库；写不回去（离线等）就留到下次同步。
+		s.hostKeys.set(a.ID, presented)
+		it.SetField(asset.FieldHostKey, presented, vault.FieldText)
+		sctx, scancel := context.WithTimeout(context.Background(), 20*time.Second)
+		if _, err := v.SaveItem(sctx, it); err != nil {
+			warning = "主机公钥已记在本机，联网同步后会写回保险库"
+			s.log.Warn("主机公钥暂时无法写回保险库", "asset", a.ID, "err", err)
+		} else {
+			s.hostKeys.set(a.ID, "")
+		}
+		scancel()
+	}
+
+	sess := s.sessions.Add(shell, session.Meta{AssetID: a.ID, Title: a.Name, Path: "direct", Cols: in.Cols, Rows: in.Rows})
+	out := map[string]any{"session": sess.Info()}
+	if warning != "" {
+		out["warning"] = warning
+	}
+	writeJSON(w, http.StatusCreated, out)
+	return nil
+}
+
+// stream 是一条附着中的终端 WebSocket。
+type stream struct {
+	token  string
+	cancel context.CancelFunc
+}
+
+type streamMsg struct {
+	T     string `json:"t"`
+	Cols  int    `json:"cols,omitempty"`
+	Rows  int    `json:"rows,omitempty"`
+	Bytes int64  `json:"bytes,omitempty"`
+}
+
+// handleStream 是终端数据流，帧格式见 docs/接口与协议.md 第 4 节。
+func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) error {
+	sess, err := s.sessions.Get(r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	// Origin 已在 guard 里按 Host 严格校验过。
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionDisabled})
+	if err != nil {
+		return nil
+	}
+	defer conn.CloseNow()
+	conn.SetReadLimit(64 << 10)
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	st := &stream{cancel: cancel}
+	if c, err := r.Cookie(cookieName); err == nil {
+		st.token = c.Value
+	}
+	s.mu.Lock()
+	s.streams[st] = struct{}{}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.streams, st)
+		s.mu.Unlock()
+	}()
+
+	sub, replay, truncated, err := sess.Attach()
+	if err != nil {
+		conn.Close(websocket.StatusCode(4404), "SESSION_GONE")
+		return nil
+	}
+	defer sub.Detach()
+
+	sendJSON := func(v any) error {
+		b, _ := json.Marshal(v)
+		wctx, c := context.WithTimeout(ctx, 20*time.Second)
+		defer c()
+		return conn.Write(wctx, websocket.MessageText, b)
+	}
+	sendData := func(p []byte) error {
+		frame := make([]byte, 1, 1+session.ChunkSize)
+		for len(p) > 0 {
+			n := min(len(p), session.ChunkSize)
+			wctx, c := context.WithTimeout(ctx, 30*time.Second)
+			err := conn.Write(wctx, websocket.MessageBinary, append(frame[:1], p[:n]...))
+			c()
+			if err != nil {
+				return err
+			}
+			p = p[n:]
+		}
+		return nil
+	}
+
+	info := sess.Info()
+	if err := sendJSON(map[string]any{"t": "status", "path": info.Path, "title": info.Title,
+		"truncated": truncated, "replay": len(replay)}); err != nil {
+		return nil
+	}
+
+	// 写：先重放缓冲，再转发实时输出。
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		defer cancel()
+		if err := sendData(replay); err != nil {
+			return
+		}
+		ping := time.NewTicker(25 * time.Second)
+		defer ping.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ping.C:
+				pctx, c := context.WithTimeout(ctx, 20*time.Second)
+				err := conn.Ping(pctx)
+				c()
+				if err != nil {
+					return
+				}
+			case ev := <-sub.C:
+				switch {
+				case ev.Data != nil:
+					if err := sendData(ev.Data); err != nil {
+						return
+					}
+				case ev.Exit != nil:
+					sendJSON(map[string]any{"t": "exit", "code": ev.Exit.ExitCode, "error": ev.Exit.ExitError})
+					conn.Close(websocket.StatusNormalClosure, "exit")
+					return
+				case ev.Kicked:
+					sendJSON(map[string]any{"t": "error", "code": "SLOW_CONSUMER", "message": "浏览器处理输出太慢，已断开，请重新附着"})
+					conn.Close(websocket.StatusCode(4408), "SLOW_CONSUMER")
+					return
+				}
+			}
+		}
+	}()
+
+	// 读：键盘输入、窗口尺寸、渲染确认。
+	for {
+		typ, data, err := conn.Read(ctx)
+		if err != nil {
+			break
+		}
+		if typ == websocket.MessageBinary {
+			if len(data) > 1 && data[0] == 0x01 {
+				if err := sess.Write(data[1:]); err != nil {
+					break
+				}
+			}
+			continue
+		}
+		var m streamMsg
+		if json.Unmarshal(data, &m) != nil {
+			continue
+		}
+		switch m.T {
+		case "resize":
+			sess.Resize(m.Cols, m.Rows)
+		case "ack":
+			sub.Ack(m.Bytes)
+		}
+	}
+	cancel()
+	<-writerDone
+	return nil
+}

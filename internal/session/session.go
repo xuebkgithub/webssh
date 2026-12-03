@@ -1,0 +1,433 @@
+// Package session 保持终端会话：SSH 连接留在 Agent 进程里，浏览器通过
+// 订阅附着上来，断开后可以重新附着并重放最近的输出。
+package session
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"sync"
+	"time"
+)
+
+// 默认参数，见 docs/接口与协议.md 第 4 节。
+const (
+	DefaultRingSize   = 2 << 20    // 每会话保留的输出
+	DefaultFlowWindow = 1 << 20    // 未确认输出的上限
+	ChunkSize         = 32<<10 - 1 // 加上 1 字节帧类型后不超过 32 KiB
+	subscriberQueue   = 256
+)
+
+// ErrGone 表示会话不存在或已被回收。
+var ErrGone = errors.New("session: 会话不存在")
+
+// Terminal 是会话背后的终端，通常是一个 SSH shell。
+type Terminal interface {
+	Read(p []byte) (int, error)
+	Write(p []byte) (int, error)
+	Resize(cols, rows int) error
+	Wait() (int, error)
+	Close()
+}
+
+// Meta 是创建会话时给定的描述信息。
+type Meta struct {
+	AssetID string `json:"assetId"`
+	Title   string `json:"title"`
+	Path    string `json:"path"` // "direct" 或出口节点 ID
+	Cols    int    `json:"cols"`
+	Rows    int    `json:"rows"`
+}
+
+// Info 是会话的对外状态。
+type Info struct {
+	ID string `json:"id"`
+	Meta
+	CreatedAt time.Time `json:"createdAt"`
+	Attached  int       `json:"attached"`
+	Exited    bool      `json:"exited"`
+	ExitCode  int       `json:"exitCode"`
+	ExitError string    `json:"exitError,omitempty"`
+}
+
+// Event 是发给订阅者的一条消息。三个字段只有一个有效。
+type Event struct {
+	Data   []byte
+	Exit   *Info // 远端进程结束或连接中断
+	Kicked bool  // 订阅者处理太慢，已被断开，可重新附着
+}
+
+// Subscriber 是一个附着上来的浏览器连接。
+type Subscriber struct {
+	C     chan Event
+	s     *Session
+	base  int64 // 附着时重放内容的起始偏移
+	acked int64 // 该浏览器已渲染到的绝对偏移
+	gone  bool
+}
+
+// Session 是一个存活的终端会话。
+type Session struct {
+	id      string
+	created time.Time
+	term    Terminal
+	window  int64
+
+	mu         sync.Mutex
+	cond       *sync.Cond
+	meta       Meta
+	ring       []byte
+	ringPos    int   // 下一次写入的位置
+	total      int64 // 累计输出字节数
+	subs       map[*Subscriber]struct{}
+	exited     bool
+	exitCode   int
+	exitErr    string
+	closed     bool
+	detachedAt time.Time
+}
+
+func newSession(term Terminal, meta Meta, ringSize int, window int64) *Session {
+	b := make([]byte, 8)
+	rand.Read(b)
+	s := &Session{
+		id: hex.EncodeToString(b), created: time.Now(), term: term, window: window, meta: meta,
+		ring: make([]byte, ringSize), subs: map[*Subscriber]struct{}{}, detachedAt: time.Now(),
+	}
+	s.cond = sync.NewCond(&s.mu)
+	go s.readLoop()
+	return s
+}
+
+// ID 返回会话 ID。
+func (s *Session) ID() string { return s.id }
+
+// Info 返回当前状态。
+func (s *Session) Info() Info {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.infoLocked()
+}
+
+func (s *Session) infoLocked() Info {
+	return Info{ID: s.id, Meta: s.meta, CreatedAt: s.created, Attached: len(s.subs),
+		Exited: s.exited, ExitCode: s.exitCode, ExitError: s.exitErr}
+}
+
+func (s *Session) readLoop() {
+	buf := make([]byte, ChunkSize)
+	for {
+		if !s.waitForWindow() {
+			break
+		}
+		n, err := s.term.Read(buf)
+		if n > 0 {
+			s.publish(buf[:n])
+		}
+		if err != nil {
+			break
+		}
+	}
+	code, err := s.term.Wait()
+	s.mu.Lock()
+	s.exited, s.exitCode = true, code
+	if err != nil {
+		s.exitErr = err.Error()
+	}
+	info := s.infoLocked()
+	for sub := range s.subs {
+		s.sendLocked(sub, Event{Exit: &info})
+	}
+	if len(s.subs) == 0 {
+		s.detachedAt = time.Now()
+	}
+	s.mu.Unlock()
+	s.term.Close()
+}
+
+// waitForWindow 在未确认的输出超过上限时阻塞，不再读取终端输出，
+// 压力经 SSH 窗口传回远端。没有人附着时不阻塞：输出进入环形缓冲，旧的被覆盖。
+func (s *Session) waitForWindow() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for !s.closed && len(s.subs) > 0 && s.total-s.maxAckedLocked() > s.window {
+		s.cond.Wait()
+	}
+	return !s.closed
+}
+
+// maxAckedLocked 取进度最快的订阅者。慢的订阅者不拖住其他人，积压过多时被断开。
+func (s *Session) maxAckedLocked() int64 {
+	var m int64
+	for sub := range s.subs {
+		m = max(m, sub.acked)
+	}
+	return m
+}
+
+func (s *Session) publish(p []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for rest := p; len(rest) > 0; {
+		n := copy(s.ring[s.ringPos:], rest)
+		rest = rest[n:]
+		s.ringPos = (s.ringPos + n) % len(s.ring)
+	}
+	s.total += int64(len(p))
+	if len(s.subs) == 0 {
+		return
+	}
+	data := append([]byte(nil), p...)
+	for sub := range s.subs {
+		s.sendLocked(sub, Event{Data: data})
+	}
+}
+
+// sendLocked 不阻塞地投递；队列满了就断开这个订阅者。
+func (s *Session) sendLocked(sub *Subscriber, ev Event) {
+	select {
+	case sub.C <- ev:
+	default:
+		s.removeLocked(sub)
+		// 腾出一个位置放断开通知。
+		select {
+		case <-sub.C:
+		default:
+		}
+		select {
+		case sub.C <- Event{Kicked: true}:
+		default:
+		}
+	}
+}
+
+func (s *Session) removeLocked(sub *Subscriber) {
+	if sub.gone {
+		return
+	}
+	sub.gone = true
+	delete(s.subs, sub)
+	if len(s.subs) == 0 {
+		s.detachedAt = time.Now()
+	}
+	s.cond.Broadcast()
+}
+
+// snapshotLocked 返回环形缓冲里现有的输出（按时间顺序）。
+func (s *Session) snapshotLocked() []byte {
+	if s.total <= int64(len(s.ring)) {
+		return append([]byte(nil), s.ring[:s.total]...)
+	}
+	out := make([]byte, 0, len(s.ring))
+	out = append(out, s.ring[s.ringPos:]...)
+	return append(out, s.ring[:s.ringPos]...)
+}
+
+// Attach 附着到会话。返回订阅者、需要先重放的输出，以及重放内容之前是否有
+// 输出已被覆盖。重放内容和之后的事件之间没有丢失或重复。
+func (s *Session) Attach() (sub *Subscriber, replay []byte, truncated bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, nil, false, ErrGone
+	}
+	replay = s.snapshotLocked()
+	sub = &Subscriber{C: make(chan Event, subscriberQueue), s: s}
+	sub.base = s.total - int64(len(replay))
+	sub.acked = sub.base
+	s.subs[sub] = struct{}{}
+	if s.exited {
+		info := s.infoLocked()
+		sub.C <- Event{Exit: &info}
+	}
+	return sub, replay, s.total > int64(len(s.ring)), nil
+}
+
+// Ack 记录浏览器已渲染的累计字节数（从附着时的重放内容算起）。
+func (sub *Subscriber) Ack(bytes int64) {
+	s := sub.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if v := min(sub.base+bytes, s.total); v > sub.acked {
+		sub.acked = v
+		s.cond.Broadcast()
+	}
+}
+
+// Detach 取消订阅。会话本身继续存活。
+func (sub *Subscriber) Detach() {
+	sub.s.mu.Lock()
+	defer sub.s.mu.Unlock()
+	sub.s.removeLocked(sub)
+}
+
+// Write 把键盘输入送到终端。
+func (s *Session) Write(p []byte) error {
+	s.mu.Lock()
+	dead := s.exited || s.closed
+	s.mu.Unlock()
+	if dead {
+		return ErrGone
+	}
+	_, err := s.term.Write(p)
+	return err
+}
+
+// Resize 调整窗口尺寸，以最后一次为准。尺寸没变时先改成少一列再改回来，
+// 让全屏程序在重新附着后重绘。
+func (s *Session) Resize(cols, rows int) error {
+	if cols < 2 || rows < 1 || cols > 1000 || rows > 1000 {
+		return errors.New("session: 窗口尺寸无效")
+	}
+	s.mu.Lock()
+	same := s.meta.Cols == cols && s.meta.Rows == rows
+	s.meta.Cols, s.meta.Rows = cols, rows
+	dead := s.exited || s.closed
+	s.mu.Unlock()
+	if dead {
+		return nil
+	}
+	if same {
+		if err := s.term.Resize(cols-1, rows); err != nil {
+			return err
+		}
+	}
+	return s.term.Resize(cols, rows)
+}
+
+// close 结束会话并断开所有订阅者。
+func (s *Session) close() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	s.cond.Broadcast()
+	s.mu.Unlock()
+	s.term.Close()
+}
+
+// Manager 管理所有存活的会话，并回收无人附着的会话。
+type Manager struct {
+	RingSize   int
+	FlowWindow int64
+	// Keep 返回无人附着的会话保留多久。
+	Keep func() time.Duration
+
+	mu       sync.Mutex
+	sessions map[string]*Session
+	stop     chan struct{}
+}
+
+// NewManager 创建管理器并启动回收循环。
+func NewManager(keep func() time.Duration) *Manager {
+	m := &Manager{RingSize: DefaultRingSize, FlowWindow: DefaultFlowWindow, Keep: keep,
+		sessions: map[string]*Session{}, stop: make(chan struct{})}
+	go m.reapLoop()
+	return m
+}
+
+// Add 用一个已就绪的终端创建会话。
+func (m *Manager) Add(term Terminal, meta Meta) *Session {
+	s := newSession(term, meta, m.RingSize, m.FlowWindow)
+	m.mu.Lock()
+	m.sessions[s.id] = s
+	m.mu.Unlock()
+	return s
+}
+
+// Get 按 ID 取会话。
+func (m *Manager) Get(id string) (*Session, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[id]
+	if !ok {
+		return nil, ErrGone
+	}
+	return s, nil
+}
+
+// List 返回所有会话的状态，按创建时间排序。
+func (m *Manager) List() []Info {
+	m.mu.Lock()
+	out := make([]Info, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		out = append(out, s.Info())
+	}
+	m.mu.Unlock()
+	for i := 1; i < len(out); i++ {
+		for j := i; j > 0 && out[j].CreatedAt.Before(out[j-1].CreatedAt); j-- {
+			out[j], out[j-1] = out[j-1], out[j]
+		}
+	}
+	return out
+}
+
+// Active 返回尚未结束的会话数量。
+func (m *Manager) Active() int {
+	n := 0
+	for _, i := range m.List() {
+		if !i.Exited {
+			n++
+		}
+	}
+	return n
+}
+
+// Close 结束并移除一个会话。
+func (m *Manager) Close(id string) error {
+	m.mu.Lock()
+	s, ok := m.sessions[id]
+	delete(m.sessions, id)
+	m.mu.Unlock()
+	if !ok {
+		return ErrGone
+	}
+	s.close()
+	return nil
+}
+
+// Shutdown 结束所有会话并停止回收循环。
+func (m *Manager) Shutdown() {
+	close(m.stop)
+	m.mu.Lock()
+	all := m.sessions
+	m.sessions = map[string]*Session{}
+	m.mu.Unlock()
+	for _, s := range all {
+		s.close()
+	}
+}
+
+func (m *Manager) reapLoop() {
+	t := time.NewTicker(15 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-m.stop:
+			return
+		case <-t.C:
+			m.Reap(time.Now())
+		}
+	}
+}
+
+// Reap 回收无人附着且超过保留时长的会话；已结束的会话只多留一分钟。
+func (m *Manager) Reap(now time.Time) {
+	keep := m.Keep()
+	var victims []string
+	m.mu.Lock()
+	for id, s := range m.sessions {
+		s.mu.Lock()
+		idle := now.Sub(s.detachedAt)
+		if len(s.subs) == 0 && (idle > keep || s.exited && idle > time.Minute) {
+			victims = append(victims, id)
+		}
+		s.mu.Unlock()
+	}
+	m.mu.Unlock()
+	for _, id := range victims {
+		m.Close(id)
+	}
+}

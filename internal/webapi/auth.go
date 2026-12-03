@@ -1,0 +1,307 @@
+package webapi
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/xuebkgithub/webssh/internal/config"
+	"github.com/xuebkgithub/webssh/internal/vault"
+)
+
+const webSessionTTL = 7 * 24 * time.Hour
+
+func (s *Server) authenticated(r *http.Request) bool {
+	c, err := r.Cookie(cookieName)
+	if err != nil || c.Value == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	exp, ok := s.webSessions[c.Value]
+	if !ok {
+		return false
+	}
+	if time.Now().After(exp) {
+		delete(s.webSessions, c.Value)
+		return false
+	}
+	return true
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) error {
+	c := s.cfg.Get()
+	out := map[string]any{
+		"configured": c.Configured(), "version": s.Version, "authenticated": s.authenticated(r),
+		"unlocked": false, "online": false, "lan": c.LAN,
+		// 中继在阶段 2 实现。
+		"relay": map[string]any{"configured": false, "connected": false},
+	}
+	if v := s.v(); v != nil {
+		st := v.Status()
+		out["unlocked"], out["online"] = st.Unlocked, st.Online
+		if out["authenticated"] == true {
+			out["email"], out["serverUrl"] = c.Email, c.ServerURL
+			out["sessions"] = s.sessions.Active()
+			if !st.LastSync.IsZero() {
+				out["lastSync"] = st.LastSync
+			}
+		}
+	}
+	s.mu.Lock()
+	if wait := time.Until(s.loginBlocked); wait > 0 {
+		out["loginRetryAfter"] = int(wait.Seconds()) + 1
+	}
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
+// handleSetup 首次配置 Vaultwarden 地址和账号邮箱。已配置后需要登录才能改，
+// 改了之后保险库重新锁定。
+func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) error {
+	if s.cfg.Get().Configured() && !s.authenticated(r) {
+		return &apiError{Status: http.StatusUnauthorized, Code: "UNAUTHORIZED", Message: "已完成配置，修改前请先登录"}
+	}
+	var in struct {
+		ServerURL string `json:"serverUrl"`
+		Email     string `json:"email"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		return err
+	}
+	in.ServerURL = strings.TrimRight(strings.TrimSpace(in.ServerURL), "/")
+	in.Email = strings.ToLower(strings.TrimSpace(in.Email))
+	u, err := url.Parse(in.ServerURL)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return badRequest("Vaultwarden 地址应以 https:// 开头")
+	}
+	if !strings.Contains(in.Email, "@") {
+		return badRequest("邮箱格式不正确")
+	}
+	// 先确认这个地址确实是 Vaultwarden，并且账号的 KDF 设置受支持。
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	if _, err := vault.NewClient(in.ServerURL, "", "").Prelogin(ctx, in.Email); err != nil {
+		e := s.toAPIError(err)
+		if e.Code == "INTERNAL" || e.Code == "VAULT_ERROR" {
+			e = &apiError{Status: http.StatusBadGateway, Code: "VAULT_UNREACHABLE", Message: "这个地址没有按 Vaultwarden 的方式响应"}
+		}
+		return e
+	}
+	if err := s.cfg.Update(func(c *config.Config) error {
+		c.ServerURL, c.Email = in.ServerURL, in.Email
+		return nil
+	}); err != nil {
+		return err
+	}
+	s.dropAllWebSessions()
+	s.openVault()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	return nil
+}
+
+// handleLogin 校验主密码。保险库未解锁时登录即解锁；已解锁时仍要校验主密码
+// 才下发会话。失败按次数指数退避。
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) error {
+	v := s.v()
+	if v == nil {
+		return badRequest("尚未配置 Vaultwarden 地址")
+	}
+	var in struct {
+		Password string `json:"password"`
+		TOTP     string `json:"totp"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		return err
+	}
+	if in.Password == "" {
+		return badRequest("请输入主密码")
+	}
+	s.mu.Lock()
+	if wait := time.Until(s.loginBlocked); wait > 0 {
+		s.mu.Unlock()
+		secs := int(wait.Seconds()) + 1
+		return &apiError{Status: http.StatusTooManyRequests, Code: "LOGIN_THROTTLED",
+			Message: "尝试过于频繁，请稍后再试", Extra: map[string]any{"retryAfter": secs}}
+	}
+	// 校验期间先占住，避免并发请求绕过退避。
+	s.loginBlocked = time.Now().Add(30 * time.Second)
+	s.mu.Unlock()
+
+	var err error
+	if v.Status().Unlocked {
+		err = v.VerifyPassword(in.Password)
+	} else {
+		ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
+		_, err = v.Unlock(ctx, in.Password, strings.TrimSpace(in.TOTP))
+		cancel()
+		// 登录成功但同步失败时保险库已解锁（用的是缓存），不算登录失败。
+		if err != nil && v.Status().Unlocked {
+			s.log.Warn("解锁成功，但同步失败", "err", err)
+			err = nil
+		}
+	}
+
+	s.mu.Lock()
+	if err != nil {
+		e := s.toAPIError(err)
+		if e.Code == "LOGIN_FAILED" {
+			s.loginFails++
+			wait := time.Second << min(s.loginFails-1, 9)
+			s.loginBlocked = time.Now().Add(min(wait, 5*time.Minute))
+			e.Extra = map[string]any{"retryAfter": int(min(wait, 5*time.Minute).Seconds())}
+		} else {
+			s.loginBlocked = time.Time{}
+		}
+		s.mu.Unlock()
+		return e
+	}
+	s.loginFails, s.loginBlocked = 0, time.Time{}
+	tok := make([]byte, 32)
+	rand.Read(tok)
+	token := hex.EncodeToString(tok)
+	s.webSessions[token] = time.Now().Add(webSessionTTL)
+	s.lastActivity = time.Now()
+	s.mu.Unlock()
+
+	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: token, Path: "/", HttpOnly: true,
+		SameSite: http.SameSiteStrictMode, MaxAge: int(webSessionTTL.Seconds())})
+	// 解锁后把离线期间确认的主机公钥写回。
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		if v.Status().Online {
+			s.hostKeys.flush(ctx, v, s.log)
+		}
+	}()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "online": v.Status().Online})
+	return nil
+}
+
+func clearCookie(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: "", Path: "/", HttpOnly: true,
+		SameSite: http.SameSiteStrictMode, MaxAge: -1})
+}
+
+// handleLogout 只结束当前浏览器的会话。
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) error {
+	if c, err := r.Cookie(cookieName); err == nil {
+		s.mu.Lock()
+		delete(s.webSessions, c.Value)
+		for st := range s.streams {
+			if st.token == c.Value {
+				st.cancel()
+			}
+		}
+		s.mu.Unlock()
+	}
+	clearCookie(w)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	return nil
+}
+
+// handleLock 清除内存密钥，所有浏览器会话失效，SSH 会话保留。
+func (s *Server) handleLock(w http.ResponseWriter, r *http.Request) error {
+	if v := s.v(); v != nil {
+		v.Lock()
+	}
+	s.dropAllWebSessions()
+	clearCookie(w)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	return nil
+}
+
+func (s *Server) dropAllWebSessions() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.webSessions = map[string]time.Time{}
+	for st := range s.streams {
+		st.cancel()
+	}
+}
+
+func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) error {
+	v := s.v()
+	if v == nil {
+		return vault.ErrLocked
+	}
+	s.touch()
+	ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
+	defer cancel()
+	if err := s.syncAndFlush(ctx, v); err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "lastSync": v.Status().LastSync})
+	return nil
+}
+
+func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) error {
+	c := s.cfg.Get()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"lan": c.LAN, "port": c.Port, "autoLockMinutes": c.AutoLockMinutes,
+		"sessionKeepMinutes": c.SessionKeepMinutes, "autoUpdate": c.AutoUpdate,
+		"serverUrl": c.ServerURL, "email": c.Email, "dataDir": s.cfg.Dir(),
+	})
+	return nil
+}
+
+func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) error {
+	var in struct {
+		LAN                *bool `json:"lan"`
+		Port               *int  `json:"port"`
+		AutoLockMinutes    *int  `json:"autoLockMinutes"`
+		SessionKeepMinutes *int  `json:"sessionKeepMinutes"`
+		AutoUpdate         *bool `json:"autoUpdate"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		return err
+	}
+	before := s.cfg.Get()
+	err := s.cfg.Update(func(c *config.Config) error {
+		if in.LAN != nil {
+			c.LAN = *in.LAN
+		}
+		if in.Port != nil {
+			if *in.Port < 1024 || *in.Port > 65535 {
+				return badRequest("端口应在 1024 到 65535 之间")
+			}
+			c.Port = *in.Port
+		}
+		if in.AutoLockMinutes != nil {
+			if *in.AutoLockMinutes < 0 || *in.AutoLockMinutes > 24*60 {
+				return badRequest("自动锁定时长应在 0 到 1440 分钟之间")
+			}
+			c.AutoLockMinutes = *in.AutoLockMinutes
+		}
+		if in.SessionKeepMinutes != nil {
+			if *in.SessionKeepMinutes < 1 || *in.SessionKeepMinutes > 7*24*60 {
+				return badRequest("会话保留时长应在 1 到 10080 分钟之间")
+			}
+			c.SessionKeepMinutes = *in.SessionKeepMinutes
+		}
+		if in.AutoUpdate != nil {
+			c.AutoUpdate = *in.AutoUpdate
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	after := s.cfg.Get()
+	if err := s.handleGetSettings(w, r); err != nil {
+		return err
+	}
+	if (before.LAN != after.LAN || before.Port != after.Port) && s.OnListenChange != nil {
+		// 等响应发完再换监听地址。
+		go func() {
+			time.Sleep(200 * time.Millisecond)
+			s.OnListenChange()
+		}()
+	}
+	return nil
+}
