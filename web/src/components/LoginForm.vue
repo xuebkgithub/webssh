@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { NButton, NInput, type InputInst } from 'naive-ui'
+import { Clock } from '@lucide/vue'
 import { api, ApiError } from '../api'
 
 // 主密码表单：登录页和"保险库已锁定"的提示共用。
@@ -7,7 +9,7 @@ const props = defineProps<{ submitLabel: string; retryAfter?: number }>()
 const emit = defineEmits<{ done: [] }>()
 
 const password = ref('')
-const input = ref<HTMLInputElement>()
+const input = ref<InputInst>()
 onMounted(() => input.value?.focus())
 const totp = ref('')
 const needTotp = ref(false)
@@ -50,24 +52,44 @@ async function submit() {
 <template>
   <form @submit.prevent="submit">
     <label class="field">
-      <span>主密码（即 Vaultwarden 账号的主密码）</span>
-      <input ref="input" v-model="password" type="password" autocomplete="current-password" />
+      <span class="label">主密码（即 Vaultwarden 账号的主密码）</span>
+      <NInput
+        ref="input"
+        v-model:value="password"
+        type="password"
+        size="large"
+        placeholder=""
+        show-password-on="click"
+        :input-props="{ autocomplete: 'current-password' }"
+      />
     </label>
     <label v-if="needTotp" class="field">
-      <span>两步验证码</span>
-      <input v-model="totp" inputmode="numeric" autocomplete="one-time-code" />
+      <span class="label">两步验证码</span>
+      <NInput
+        v-model:value="totp"
+        size="large"
+        placeholder=""
+        class="mono-input"
+        :input-props="{ inputmode: 'numeric', autocomplete: 'one-time-code' }"
+      />
     </label>
-    <p v-if="error" class="error">{{ error }}</p>
-    <p v-if="wait > 0" class="hint">请等待 {{ wait }} 秒后再试。</p>
+    <p v-if="error" class="callout error" role="alert">{{ error }}</p>
+    <p v-if="wait > 0" class="callout warn countdown">
+      <Clock :size="15" />
+      <span>请等待 <strong>{{ wait }}</strong> 秒后再试</span>
+    </p>
     <div class="actions">
       <slot name="extra" />
-      <button class="primary" type="submit" :disabled="busy || wait > 0 || !password">
+      <NButton type="primary" size="large" attr-type="submit" block :loading="busy" :disabled="busy || wait > 0 || !password">
         {{ busy ? '正在校验…' : submitLabel }}
-      </button>
+      </NButton>
     </div>
   </form>
 </template>
 
 <style scoped>
-.actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.actions { display: flex; gap: 8px; margin-top: 6px; }
+.countdown { align-items: center; }
+.countdown > svg { margin-top: 0; }
+.countdown strong { font-variant-numeric: tabular-nums; font-size: 15px; }
 </style>

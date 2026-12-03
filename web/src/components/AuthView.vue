@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { ref } from 'vue'
+import { NButton, NInput } from 'naive-ui'
 import { api, ApiError, type Status } from '../api'
+import AppLogo from './AppLogo.vue'
 import LoginForm from './LoginForm.vue'
 
 defineProps<{ status: Status }>()
@@ -12,10 +14,14 @@ const error = ref('')
 const busy = ref(false)
 
 async function setup() {
+  if (!serverUrl.value.trim() || !email.value.trim()) {
+    error.value = '请填写 Vaultwarden 地址和账号邮箱。'
+    return
+  }
   busy.value = true
   error.value = ''
   try {
-    await api.setup(serverUrl.value, email.value)
+    await api.setup(serverUrl.value.trim(), email.value.trim())
     emit('done')
   } catch (e) {
     error.value = (e as ApiError).message
@@ -28,38 +34,55 @@ async function setup() {
 <template>
   <main class="auth">
     <section class="card">
-      <h1>WebSSH</h1>
+      <div class="brand">
+        <AppLogo :size="56" />
+        <h1>WebSSH</h1>
+      </div>
       <template v-if="!status.configured">
-        <p class="hint">首次使用：填写 Vaultwarden 的地址和 WebSSH 专用账号的邮箱。资产和凭据都保存在这个账号的保险库里。</p>
+        <p class="lead">首次使用：填写 Vaultwarden 的地址和 WebSSH 专用账号的邮箱。资产和凭据都保存在这个账号的保险库里。</p>
         <form @submit.prevent="setup">
           <label class="field">
-            <span>Vaultwarden 地址</span>
-            <input v-model="serverUrl" type="url" placeholder="https://vault.example.com" required autofocus />
+            <span class="label">Vaultwarden 地址</span>
+            <NInput
+              v-model:value="serverUrl"
+              size="large"
+              placeholder="https://vault.example.com"
+              autofocus
+              :input-props="{ spellcheck: false, autocapitalize: 'off' }"
+            />
           </label>
           <label class="field">
-            <span>账号邮箱</span>
-            <input v-model="email" type="email" autocomplete="username" required />
+            <span class="label">账号邮箱</span>
+            <NInput v-model:value="email" size="large" placeholder="" :input-props="{ autocomplete: 'username', spellcheck: false }" />
           </label>
-          <p v-if="error" class="error">{{ error }}</p>
-          <div class="actions">
-            <button class="primary" type="submit" :disabled="busy">{{ busy ? '正在检查…' : '保存' }}</button>
-          </div>
+          <p v-if="error" class="callout error" role="alert">{{ error }}</p>
+          <NButton type="primary" size="large" attr-type="submit" block :loading="busy" :disabled="busy">
+            {{ busy ? '正在检查…' : '保存' }}
+          </NButton>
         </form>
       </template>
       <template v-else>
-        <p class="hint">{{ status.unlocked ? '保险库已解锁，输入主密码登录这个浏览器。' : '输入主密码解锁保险库。' }}</p>
+        <p class="lead">{{ status.unlocked ? '保险库已解锁，输入主密码登录这个浏览器。' : '输入主密码解锁保险库。' }}</p>
         <LoginForm submit-label="登录" :retry-after="status.loginRetryAfter" @done="emit('done')" />
       </template>
-      <footer class="hint">版本 {{ status.version }}</footer>
     </section>
+    <footer class="hint">版本 {{ status.version }}</footer>
   </main>
 </template>
 
 <style scoped>
-.auth { height: 100%; display: flex; align-items: center; justify-content: center; padding: 20px; }
-.card { width: min(400px, 100%); background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 28px; }
-h1 { margin: 0 0 8px; font-size: 22px; letter-spacing: 0.02em; }
-.card > .hint { margin: 0 0 18px; }
-.actions { display: flex; justify-content: flex-end; margin-top: 16px; }
-footer { margin-top: 20px; }
+.auth { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; padding: 20px; overflow: auto; }
+.card {
+  width: min(380px, 100%);
+  background: var(--panel);
+  border-radius: 18px;
+  padding: 34px 30px 28px;
+  box-shadow: var(--shadow);
+  animation: rise 0.35s var(--ease) both;
+}
+.brand { display: flex; flex-direction: column; align-items: center; gap: 12px; margin-bottom: 14px; }
+.brand svg { filter: drop-shadow(0 6px 14px rgba(0, 100, 210, 0.35)); }
+h1 { margin: 0; font-size: 21px; font-weight: 600; letter-spacing: 0.01em; }
+.lead { margin: 0 0 22px; text-align: center; color: var(--muted); font-size: 13px; }
+@keyframes rise { from { opacity: 0; transform: translateY(8px) scale(0.985); } }
 </style>

@@ -1,9 +1,15 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
+import { NButton, NInput, NModal } from 'naive-ui'
+import { CircleArrowUp, TriangleExclamationPoint, X } from '@lucide/vue'
+import { useConfirm } from '../ui'
+import IconBtn from './IconBtn.vue'
 import { api, ApiError, type NodeInfo, type RelaySummary } from '../api'
 
 defineProps<{ online: boolean }>()
 const emit = defineEmits<{ close: []; changed: [] }>()
+const confirm = useConfirm()
+const show = ref(true)
 
 const nodes = ref<NodeInfo[]>([])
 const relay = ref<RelaySummary | null>(null)
@@ -76,9 +82,9 @@ function enroll() {
   })
 }
 
-function remove(n: NodeInfo) {
+async function remove(n: NodeInfo) {
   const extra = n.self ? '本机会停止充当出口。' : '那台机器上的 Agent 之后无法再被连接，需要重新登记。'
-  if (!window.confirm(`移除出口节点"${n.name}"？${extra}`)) return
+  if (!(await confirm({ title: `移除出口节点"${n.name}"？`, content: extra, confirmText: '移除', danger: true }))) return
   run(async () => {
     await api.deleteNode(n.id)
   })
@@ -86,111 +92,125 @@ function remove(n: NodeInfo) {
 </script>
 
 <template>
-  <div class="backdrop" @mousedown.self="emit('close')">
-    <div class="dialog wide" @keydown.esc="emit('close')">
-      <h2>节点与中继</h2>
-      <p class="hint">
-        连不到的内网主机，可以经另一台装了 Agent 的机器（出口节点）转发。两台 Agent 都只向 Relay 发起出站连接，
-        Relay 只转发密文，看不到目标地址、用户名和终端内容。
-      </p>
-
-      <h3>Relay</h3>
-      <form @submit.prevent="saveRelay">
-        <label class="field">
-          <span>地址</span>
-          <input v-model="url" placeholder="wss://relay.example.com" spellcheck="false" :disabled="!online" />
-        </label>
-        <label class="field">
-          <span>令牌<template v-if="tokenSet"> · 已设置，留空表示不改</template></span>
-          <input v-model="token" type="password" autocomplete="new-password" :disabled="!online" />
-        </label>
+  <NModal v-model:show="show" @after-leave="emit('close')">
+    <div class="dialog wide" role="dialog" aria-modal="true">
+      <header>
+        <h2>节点与中继</h2>
+        <button type="button" class="icon-btn" aria-label="关闭" @click="show = false"><X :size="16" /></button>
+      </header>
+      <div class="body">
         <p class="hint">
-          令牌在 Relay 首次启动时生成，写在它的 <code>relay.toml</code> 里，也会在日志里打印一次。
-          <a href="#" @click.prevent="editHeaders = !editHeaders">附加请求头</a>
-          <template v-if="headerNames.length">（已设置：{{ headerNames.join('、') }}）</template>
+          连不到的内网主机，可以经另一台装了 Agent 的机器（出口节点）转发。两台 Agent 都只向 Relay 发起出站连接，
+          Relay 只转发密文，看不到目标地址、用户名和终端内容。
         </p>
-        <label v-if="editHeaders" class="field">
-          <span>附加请求头 · 每行一条"名称: 值"，例如 Cloudflare Access 的服务令牌。保存后会替换原有的全部请求头</span>
-          <textarea v-model="headersText" rows="3" spellcheck="false" placeholder="CF-Access-Client-Id: …" />
-        </label>
-        <div class="line">
-          <span v-if="relay?.connected" class="ok">● 已连通 · Relay 版本 {{ relay.version || '未知' }}</span>
-          <span v-else-if="relay?.configured" class="error">● 连不上：{{ relay.error || '未知原因' }}</span>
-          <span v-else class="muted">尚未配置</span>
-          <span class="spacer" />
-          <button class="primary" type="submit" :disabled="busy || !online || !loaded">测试并保存</button>
-        </div>
-        <p v-if="relay?.updateAvailable" class="warn">
-          Relay 有新版本 {{ relay.latest }}。在部署它的机器上执行
-          <code>docker compose pull webssh &amp;&amp; docker compose up -d webssh</code> 升级。
-        </p>
-      </form>
 
-      <h3>出口节点</h3>
-      <table v-if="nodes.length">
-        <tbody>
-          <tr v-for="n in nodes" :key="n.id">
-            <td><span class="dot" :class="{ on: n.online }" /></td>
-            <td>
+        <h3>Relay</h3>
+        <form @submit.prevent="saveRelay">
+          <label class="field">
+            <span class="label">地址</span>
+            <NInput v-model:value="url" class="mono-input" placeholder="wss://relay.example.com" :disabled="!online" :input-props="{ spellcheck: false }" />
+          </label>
+          <div class="field">
+            <span class="label">令牌<template v-if="tokenSet"> · 已设置，留空表示不改</template></span>
+            <NInput
+              v-model:value="token"
+              type="password"
+              placeholder=""
+              show-password-on="click"
+              :disabled="!online"
+              :input-props="{ autocomplete: 'new-password' }"
+            />
+          </div>
+          <p class="hint">
+            令牌在 Relay 首次启动时生成，写在它的 <code>relay.toml</code> 里，也会在日志里打印一次。
+            <button type="button" class="link" @click="editHeaders = !editHeaders">附加请求头</button>
+            <template v-if="headerNames.length">（已设置：{{ headerNames.join('、') }}）</template>
+          </p>
+          <div v-if="editHeaders" class="field">
+            <span class="label">附加请求头 · 每行一条"名称: 值"，例如 Cloudflare Access 的服务令牌。保存后会替换原有的全部请求头</span>
+            <NInput
+              v-model:value="headersText"
+              type="textarea"
+              class="mono-input"
+              :rows="3"
+              placeholder="CF-Access-Client-Id: …"
+              :input-props="{ spellcheck: false }"
+            />
+          </div>
+          <div class="line">
+            <span v-if="relay?.connected" class="state"><span class="dot ok" />已连通 · Relay 版本 {{ relay.version || '未知' }}</span>
+            <span v-else-if="relay?.configured" class="state error"><span class="dot bad" />连不上：{{ relay.error || '未知原因' }}</span>
+            <span v-else class="state muted"><span class="dot" />尚未配置</span>
+            <span class="spacer" />
+            <NButton type="primary" attr-type="submit" :loading="busy" :disabled="busy || !online || !loaded">测试并保存</NButton>
+          </div>
+          <p v-if="relay?.updateAvailable" class="callout">
+            <CircleArrowUp :size="15" />
+            <span>
+              Relay 有新版本 {{ relay.latest }}。在部署它的机器上执行
+              <code>docker compose pull webssh &amp;&amp; docker compose up -d webssh</code> 升级。
+            </span>
+          </p>
+        </form>
+
+        <h3>出口节点</h3>
+        <ul v-if="nodes.length" class="nodes">
+          <li v-for="n in nodes" :key="n.id">
+            <span class="dot" :class="{ ok: n.online }" />
+            <div class="who">
               <div>{{ n.name }}<span v-if="n.self" class="tag">本机</span></div>
-              <div class="mono muted small" :title="'节点公钥指纹'">{{ n.fingerprint }}</div>
-            </td>
-            <td class="muted small">{{ n.online ? `在线${n.version ? ' · ' + n.version : ''}` : '离线' }}</td>
-            <td><button class="ghost" :disabled="busy || !online" @click="remove(n)">移除</button></td>
-          </tr>
-        </tbody>
-      </table>
-      <p v-else class="muted">还没有出口节点。</p>
+              <div class="mono muted" title="节点公钥指纹">{{ n.fingerprint }}</div>
+            </div>
+            <span class="muted small">{{ n.online ? `在线${n.version ? ' · ' + n.version : ''}` : '离线' }}</span>
+            <IconBtn label="移除" small danger :disabled="busy || !online" @click="remove(n)"><X :size="14" /></IconBtn>
+          </li>
+        </ul>
+        <p v-else class="none muted">还没有出口节点。</p>
 
-      <p v-if="relay?.exit?.needsReenroll" class="warn">
-        本机的出口节点登记已失效（被移除，或账号隧道密钥已更换），别的 Agent 连不上它。请重新登记。
-      </p>
-      <p v-else-if="relay?.exit && !relay.exit.connected" class="warn">
-        本机是出口节点，但现在没有连上 Relay{{ relay.exit.error ? '：' + relay.exit.error : '' }}。
-      </p>
-      <form class="line" @submit.prevent="enroll">
-        <input
-          v-model="nodeName"
-          :placeholder="relay?.exit ? `重新登记本机（当前名称：${relay.exit.name}）` : '给本机起个名字，例如 家里的 NAS'"
-          maxlength="64"
-          :disabled="!online || !relay?.configured"
-        />
-        <button type="submit" :disabled="busy || !online || !relay?.configured || !nodeName.trim()">
-          {{ relay?.exit ? '重新登记本机' : '把本机登记为出口节点' }}
-        </button>
-      </form>
-      <p class="hint">
-        登记后，同一个账号的其他 Agent 可以经本机访问本机能连到的任何地址。
-        <template v-if="!online">当前离线，不能修改。</template>
-        <template v-else-if="!relay?.configured">先保存 Relay 设置。</template>
-      </p>
+        <p v-if="relay?.exit?.needsReenroll" class="callout warn">
+          <TriangleExclamationPoint :size="15" />
+          本机的出口节点登记已失效（被移除，或账号隧道密钥已更换），别的 Agent 连不上它。请重新登记。
+        </p>
+        <p v-else-if="relay?.exit && !relay.exit.connected" class="callout warn">
+          <TriangleExclamationPoint :size="15" />
+          本机是出口节点，但现在没有连上 Relay{{ relay.exit.error ? '：' + relay.exit.error : '' }}。
+        </p>
+        <form class="line" @submit.prevent="enroll">
+          <NInput
+            v-model:value="nodeName"
+            :placeholder="relay?.exit ? `重新登记本机（当前名称：${relay.exit.name}）` : '给本机起个名字，例如 家里的 NAS'"
+            :maxlength="64"
+            :disabled="!online || !relay?.configured"
+          />
+          <NButton attr-type="submit" :disabled="busy || !online || !relay?.configured || !nodeName.trim()">
+            {{ relay?.exit ? '重新登记本机' : '把本机登记为出口节点' }}
+          </NButton>
+        </form>
+        <p class="hint">
+          登记后，同一个账号的其他 Agent 可以经本机访问本机能连到的任何地址。
+          <template v-if="!online">当前离线，不能修改。</template>
+          <template v-else-if="!relay?.configured">先保存 Relay 设置。</template>
+        </p>
 
-      <p v-if="note" class="ok">{{ note }}</p>
-      <p v-if="error" class="error">{{ error }}</p>
-      <div class="actions">
-        <button type="button" @click="emit('close')">关闭</button>
+        <p v-if="note" class="callout ok">{{ note }}</p>
+        <p v-if="error" class="callout error" role="alert">{{ error }}</p>
       </div>
+      <footer>
+        <NButton @click="show = false">关闭</NButton>
+      </footer>
     </div>
-  </div>
+  </NModal>
 </template>
 
 <style scoped>
-.wide { width: min(640px, 94vw); }
-h3 { margin: 18px 0 8px; font-size: 13px; color: var(--muted); font-weight: 600; }
-.line { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
-.line input { flex: 1; }
-.spacer { flex: 1; }
-.hint { margin: 0 0 10px; }
-table { width: 100%; border-collapse: collapse; margin-bottom: 8px; }
-td { padding: 6px 6px; border-top: 1px solid var(--line); vertical-align: middle; }
-td:first-child { width: 14px; }
-td:last-child { width: 1%; white-space: nowrap; }
-.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
-.dot.on { background: var(--ok); }
-.tag { margin-left: 8px; font-size: 11px; padding: 0 6px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); }
-.small { font-size: 12px; }
-.muted { color: var(--muted); }
-.ok { color: var(--ok); }
-code { font-family: var(--mono); font-size: 12px; }
-textarea { width: 100%; font-family: var(--mono); font-size: 12px; }
+.line { display: flex; align-items: center; gap: 8px; margin: 8px 0 12px; }
+.state { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; }
+.nodes { list-style: none; margin: 0 0 12px; padding: 0 12px; border-radius: 10px; background: var(--hover); }
+.nodes li { display: flex; align-items: center; gap: 12px; padding: 10px 0; }
+.nodes li + li { border-top: 1px solid var(--line); }
+.who { flex: 1; min-width: 0; font-size: 13px; }
+.who .mono { font-size: 11px; }
+.tag { margin-left: 8px; font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); }
+.small { font-size: 12px; white-space: nowrap; }
+.none { padding: 14px; border-radius: 10px; background: var(--hover); font-size: 13px; text-align: center; }
 </style>

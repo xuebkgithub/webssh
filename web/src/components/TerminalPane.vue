@@ -3,6 +3,7 @@ import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { streamURL } from '../api'
+import { MONO, terminalTheme } from '../theme'
 
 // 一个终端标签页：把 xterm.js 附着到 Agent 里的会话。
 // 帧格式见 docs/接口与协议.md 第 4 节。
@@ -148,12 +149,12 @@ function copySelection() {
 
 onMounted(() => {
   term = new Terminal({
-    fontFamily: "ui-monospace, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace",
+    fontFamily: MONO,
     fontSize: 13,
     cursorBlink: true,
     scrollback: 10000,
     allowProposedApi: false,
-    theme: { background: '#0e1116', foreground: '#d9dee7', cursor: '#5aa9ff', selectionBackground: '#2c4a70' },
+    theme: terminalTheme.value,
   })
   fit = new FitAddon()
   term.loadAddon(fit)
@@ -194,6 +195,11 @@ watch(
   },
 )
 
+// 界面主题切换时，终端配色跟着换。
+watch(terminalTheme, (theme) => {
+  term.options.theme = theme
+})
+
 onBeforeUnmount(() => {
   disposed = true
   window.clearTimeout(retryTimer)
@@ -217,12 +223,17 @@ defineExpose({ reattach, focus: () => term.focus() })
 </template>
 
 <style scoped>
-.pane { position: absolute; inset: 0; display: flex; flex-direction: column; }
-.term { flex: 1; min-height: 0; padding: 6px 0 0 8px; }
+.pane { position: absolute; inset: 0; display: flex; flex-direction: column; background: var(--surface); }
+.term { flex: 1; min-height: 0; padding: 8px 0 0 12px; }
 .banner {
-  display: flex; align-items: center; gap: 12px;
-  padding: 6px 12px; border-top: 1px solid var(--line);
-  background: var(--panel); color: var(--warn); font-size: 13px;
+  display: flex; align-items: center; gap: 8px;
+  margin: 0 10px 10px; padding: 8px 8px 8px 14px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--warn) 12%, var(--panel));
+  box-shadow: 0 0 0 1px var(--line);
+  color: var(--warn); font-size: 13px;
+  animation: banner-in 0.2s var(--ease) both;
 }
 .banner span { flex: 1; }
+@keyframes banner-in { from { opacity: 0; transform: translateY(6px); } }
 </style>

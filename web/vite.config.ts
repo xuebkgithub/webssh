@@ -8,7 +8,7 @@ const agent = process.env.WEBSSH_AGENT ?? 'http://127.0.0.1:8722'
 export default defineConfig({
   plugins: [vue()],
   // public/.gitkeep 会被复制进 dist，保证没构建前端时 Go 的嵌入目录也存在。
-  build: { outDir: 'dist', emptyOutDir: true, chunkSizeWarningLimit: 900 },
+  build: { outDir: 'dist', emptyOutDir: true, chunkSizeWarningLimit: 1000 },
   server: {
     proxy: {
       '/api': { target: agent, ws: true, changeOrigin: true, headers: { Origin: agent } },

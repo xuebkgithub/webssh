@@ -1,9 +1,22 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
+import { NButton, NInputNumber, NModal, NSwitch } from 'naive-ui'
+import { LoaderCircle, Monitor, Moon, Sun, X } from '@lucide/vue'
+import { setThemeMode, themeMode, type ThemeMode } from '../theme'
+import { useConfirm } from '../ui'
 import { api, ApiError, type Settings, type UpdateInfo } from '../api'
 
 const props = defineProps<{ update?: UpdateInfo; sessions: number }>()
 const emit = defineEmits<{ close: []; changed: [] }>()
+const confirm = useConfirm()
+const show = ref(true)
+
+// 外观只影响这个浏览器，选了立刻生效，不需要点保存。
+const themes: { value: ThemeMode; label: string; icon: typeof Sun }[] = [
+  { value: 'system', label: '跟随系统', icon: Monitor },
+  { value: 'light', label: '浅色', icon: Sun },
+  { value: 'dark', label: '深色', icon: Moon },
+]
 const settings = ref<Settings | null>(null)
 const error = ref('')
 const note = ref('')
@@ -34,8 +47,8 @@ async function checkUpdate() {
 }
 
 async function applyUpdate() {
-  const warn = props.sessions > 0 ? `有 ${props.sessions} 个终端会话，更新会把它们全部断开。` : ''
-  if (!window.confirm(`${warn}现在安装 ${props.update?.latest} 并重启 Agent？`)) return
+  const warn = props.sessions > 0 ? `有 ${props.sessions} 个终端会话，更新会把它们全部断开。` : undefined
+  if (!(await confirm({ title: `现在安装 ${props.update?.latest} 并重启 Agent？`, content: warn, confirmText: '安装并重启', danger: props.sessions > 0 }))) return
   try {
     await api.applyUpdate()
     updateNote.value = '正在安装并重启，页面稍后会自动恢复…'
@@ -62,7 +75,7 @@ async function save() {
     if (before.port !== settings.value.port) {
       note.value = `端口已改为 ${settings.value.port}，请用新地址重新打开页面。`
     } else {
-      emit('close')
+      show.value = false
     }
   } catch (e) {
     error.value = (e as ApiError).message
@@ -73,72 +86,148 @@ async function save() {
 </script>
 
 <template>
-  <div class="backdrop" @mousedown.self="emit('close')">
-    <form class="dialog" @submit.prevent="save" @keydown.esc="emit('close')">
-      <h2>设置</h2>
-      <template v-if="settings">
-        <label class="toggle">
-          <input v-model="settings.lan" type="checkbox" />
-          <span>允许局域网内的其他设备访问</span>
-        </label>
-        <p class="hint">
-          打开后监听所有网卡，其他设备用 http://本机IP:{{ settings.port }} 访问，主密码登录。
-          走的是 HTTP，主密码和终端内容在局域网内是明文，只在你信任的网络里打开。
-        </p>
-        <div class="row">
-          <label class="field">
-            <span>端口</span>
-            <input v-model.number="settings.port" type="number" min="1024" max="65535" />
-          </label>
-          <label class="field">
-            <span>空闲多久自动锁定（分钟，0 为不锁定）</span>
-            <input v-model.number="settings.autoLockMinutes" type="number" min="0" max="1440" />
-          </label>
+  <NModal v-model:show="show" @after-leave="emit('close')">
+    <div class="dialog" role="dialog" aria-modal="true"><form @submit.prevent="save">
+      <header>
+        <h2>设置</h2>
+        <button type="button" class="icon-btn" aria-label="关闭" @click="show = false"><X :size="16" /></button>
+      </header>
+      <div class="body">
+        <h3>外观</h3>
+        <div class="segmented" role="radiogroup" aria-label="主题">
+          <button
+            v-for="t in themes"
+            :key="t.value"
+            type="button"
+            role="radio"
+            :aria-checked="themeMode === t.value"
+            :class="{ on: themeMode === t.value }"
+            @click="setThemeMode(t.value)"
+          >
+            <component :is="t.icon" :size="14" />
+            {{ t.label }}
+          </button>
         </div>
-        <label class="field">
-          <span>无人查看的终端会话保留多久（分钟）</span>
-          <input v-model.number="settings.sessionKeepMinutes" type="number" min="1" max="10080" />
-        </label>
-        <label class="toggle">
-          <input v-model="settings.autoUpdate" type="checkbox" />
-          <span>自动更新</span>
-        </label>
-        <p class="hint">每 6 小时检查一次。没有终端会话时自动安装并重启；有会话时只下载，等你点"立即更新"。</p>
-        <div class="update">
-          <span>
-            当前版本 {{ update?.current ?? '未知' }}
-            <template v-if="update?.available"> · 新版本 {{ update.latest }}{{ update.staged ? '（已下载）' : '' }}</template>
-          </span>
-          <button type="button" :disabled="checking" @click="checkUpdate">{{ checking ? '检查中…' : '检查更新' }}</button>
-          <button v-if="update?.staged" type="button" class="primary" @click="applyUpdate">立即更新</button>
-        </div>
-        <p v-if="update?.rolledBack" class="warn">上次更新到 {{ update.rolledBack }} 后无法启动，已自动回滚。这个版本不会再安装。</p>
-        <p v-if="updateNote || update?.error" class="hint">{{ updateNote || update?.error }}</p>
-        <dl>
-          <dt>Vaultwarden</dt>
-          <dd>{{ settings.serverUrl }}</dd>
-          <dt>账号</dt>
-          <dd>{{ settings.email }}</dd>
-          <dt>数据目录</dt>
-          <dd class="mono">{{ settings.dataDir }}</dd>
-        </dl>
-      </template>
-      <p v-if="note" class="warn">{{ note }}</p>
-      <p v-if="error" class="error">{{ error }}</p>
-      <div class="actions">
-        <button type="button" @click="emit('close')">关闭</button>
-        <button class="primary" type="submit" :disabled="busy || !settings">保存</button>
+
+        <template v-if="settings">
+          <h3>访问</h3>
+          <div class="setting">
+            <div>
+              <div class="title">允许局域网内的其他设备访问</div>
+              <p class="hint">
+                打开后监听所有网卡，其他设备用 http://本机IP:{{ settings.port }} 访问，主密码登录。
+                走的是 HTTP，主密码和终端内容在局域网内是明文，只在你信任的网络里打开。
+              </p>
+            </div>
+            <NSwitch v-model:value="settings.lan" />
+          </div>
+          <div class="setting">
+            <div class="title">端口</div>
+            <NInputNumber
+              :value="settings.port"
+              :min="1024"
+              :max="65535"
+              :show-button="false"
+              class="num"
+              @update:value="(v: number | null) => v !== null && (settings!.port = v)"
+            />
+          </div>
+
+          <h3>会话</h3>
+          <div class="setting">
+            <div>
+              <div class="title">空闲自动锁定</div>
+              <p class="hint">分钟，0 为不锁定</p>
+            </div>
+            <NInputNumber
+              :value="settings.autoLockMinutes"
+              :min="0"
+              :max="1440"
+              :show-button="false"
+              class="num"
+              @update:value="(v: number | null) => v !== null && (settings!.autoLockMinutes = v)"
+            />
+          </div>
+          <div class="setting">
+            <div>
+              <div class="title">无人查看的终端会话保留</div>
+              <p class="hint">分钟</p>
+            </div>
+            <NInputNumber
+              :value="settings.sessionKeepMinutes"
+              :min="1"
+              :max="10080"
+              :show-button="false"
+              class="num"
+              @update:value="(v: number | null) => v !== null && (settings!.sessionKeepMinutes = v)"
+            />
+          </div>
+
+          <h3>更新</h3>
+          <div class="setting">
+            <div>
+              <div class="title">自动更新</div>
+              <p class="hint">每 6 小时检查一次。没有终端会话时自动安装并重启；有会话时只下载，等你点"立即更新"。</p>
+            </div>
+            <NSwitch v-model:value="settings.autoUpdate" />
+          </div>
+          <div class="setting">
+            <div>
+              <div class="title">当前版本 {{ update?.current ?? '未知' }}</div>
+              <p v-if="update?.available" class="hint new">新版本 {{ update.latest }}{{ update.staged ? '（已下载）' : '' }}</p>
+              <p v-if="updateNote || update?.error" class="hint">{{ updateNote || update?.error }}</p>
+            </div>
+            <div class="btns">
+              <NButton size="small" :loading="checking" :disabled="checking" @click="checkUpdate">{{ checking ? '检查中…' : '检查更新' }}</NButton>
+              <NButton v-if="update?.staged" size="small" type="primary" @click="applyUpdate">立即更新</NButton>
+            </div>
+          </div>
+          <p v-if="update?.rolledBack" class="callout warn">上次更新到 {{ update.rolledBack }} 后无法启动，已自动回滚。这个版本不会再安装。</p>
+
+          <h3>关于</h3>
+          <dl>
+            <dt>Vaultwarden</dt>
+            <dd>{{ settings.serverUrl }}</dd>
+            <dt>账号</dt>
+            <dd>{{ settings.email }}</dd>
+            <dt>数据目录</dt>
+            <dd class="mono">{{ settings.dataDir }}</dd>
+          </dl>
+        </template>
+        <p v-else-if="!error" class="loading hint"><LoaderCircle :size="16" class="spin" />正在读取设置…</p>
+        <p v-if="note" class="callout warn">{{ note }}</p>
+        <p v-if="error" class="callout error" role="alert">{{ error }}</p>
       </div>
-    </form>
-  </div>
+      <footer>
+        <NButton @click="show = false">关闭</NButton>
+        <NButton type="primary" attr-type="submit" :loading="busy" :disabled="busy || !settings">保存</NButton>
+      </footer>
+    </form></div>
+  </NModal>
 </template>
 
 <style scoped>
-.toggle { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
-.update { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 13px; }
-.update span { flex: 1; }
-.hint { margin: 0 0 14px; }
-dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 4px 0 0; font-size: 13px; }
+.segmented { display: flex; gap: 2px; padding: 3px; border-radius: 10px; background: var(--hover); }
+.segmented button {
+  flex: 1; display: flex; align-items: center; justify-content: center; gap: 6px; height: 28px;
+  border: 0; border-radius: 7px; background: transparent; color: var(--muted);
+  font: inherit; font-size: 13px; cursor: pointer; transition: background 0.15s var(--ease), color 0.15s var(--ease);
+}
+.segmented button:hover { color: var(--text); }
+.segmented button.on { background: var(--panel); color: var(--text); box-shadow: 0 0 0 1px var(--line), 0 1px 3px rgba(0, 0, 0, 0.18); }
+:root[data-theme='dark'] .segmented button.on { background: var(--active); }
+.segmented button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+.setting { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 9px 0; }
+.setting + .setting { border-top: 1px solid var(--line); }
+.setting .title { font-size: 13px; }
+.setting .hint { margin: 2px 0 0; }
+.setting .new { color: var(--accent); }
+.setting > :last-child { flex: none; }
+.num { width: 96px; }
+.btns { display: flex; gap: 8px; }
+dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; margin: 0 0 8px; font-size: 13px; }
 dt { color: var(--muted); }
 dd { margin: 0; word-break: break-all; }
+.loading { display: flex; align-items: center; gap: 8px; padding: 20px 0; }
 </style>

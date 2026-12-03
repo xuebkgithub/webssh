@@ -1,7 +1,32 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, h, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch, type Component, type Ref } from 'vue'
+import { NButton, NDropdown, NInput, NModal, NScrollbar, useMessage, type DropdownOption, type InputInst } from 'naive-ui'
+import {
+  ChevronRight,
+  CircleArrowUp,
+  CircleCheck,
+  CircleX,
+  FolderPlus,
+  LoaderCircle,
+  Lock,
+  Network,
+  PanelLeft,
+  Pencil,
+  Play,
+  Plus,
+  RefreshCw,
+  Search,
+  Server,
+  Settings,
+  SquareTerminal,
+  Trash,
+  X,
+} from '@lucide/vue'
 import { api, ApiError, type Asset, type ConnectStep, type Folder, type NodeInfo, type PathChoice, type Status } from '../api'
+import { useConfirm } from '../ui'
+import AppLogo from './AppLogo.vue'
 import AssetDialog from './AssetDialog.vue'
+import IconBtn from './IconBtn.vue'
 import LoginForm from './LoginForm.vue'
 import NodesDialog from './NodesDialog.vue'
 import SettingsDialog from './SettingsDialog.vue'
@@ -9,6 +34,8 @@ import TerminalPane, { type PaneState } from './TerminalPane.vue'
 
 const props = defineProps<{ status: Status; unreachable: boolean }>()
 const emit = defineEmits<{ refresh: [] }>()
+const message = useMessage()
+const confirm = useConfirm()
 
 interface Tab {
   id: string
@@ -29,7 +56,6 @@ const tabs = ref<Tab[]>([])
 const activeTab = ref('')
 const panes = new Map<string, InstanceType<typeof TerminalPane>>()
 const connecting = ref('') // 正在连接的资产 ID
-const notice = ref('')
 const syncing = ref(false)
 const stage = ref<HTMLElement>()
 
@@ -46,17 +72,141 @@ const hostKeyPrompt = ref<{
 } | null>(null)
 const failure = ref<{ asset: Asset; code: string; message: string; steps: ConnectStep[] } | null>(null)
 
-function flash(msg: string) {
-  notice.value = msg
-  window.setTimeout(() => {
-    if (notice.value === msg) notice.value = ''
-  }, 6000)
+// 对话框关闭时有一小段退场动效，这期间内容还要画着，所以留住最后一次的值。
+function sticky<T>(src: Ref<T | null>) {
+  const last = shallowRef(src.value) as Ref<T | null>
+  watch(src, (v) => v && (last.value = v), { flush: 'sync' })
+  return last
 }
+const hostKeyView = sticky(hostKeyPrompt)
+const failureView = sticky(failure)
+
+// ---- 侧栏：宽屏可折叠、可拖拽调宽；窄屏变成盖在终端上的抽屉 ----
+
+const SIDE_MIN = 220
+const SIDE_MAX = 480
+const SIDE_DEFAULT = 280
+
+function readStore(key: string) {
+  try {
+    return localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+function writeStore(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value)
+  } catch {
+    /* 存不下就只在本次打开期间生效 */
+  }
+}
+
+const narrowQuery = window.matchMedia('(max-width: 720px)')
+const narrow = ref(narrowQuery.matches)
+const onNarrow = (e: MediaQueryListEvent) => (narrow.value = e.matches)
+narrowQuery.addEventListener('change', onNarrow)
+onBeforeUnmount(() => narrowQuery.removeEventListener('change', onNarrow))
+
+const storedWidth = Number(readStore('webssh.sideWidth'))
+const sideWidth = ref(storedWidth >= SIDE_MIN && storedWidth <= SIDE_MAX ? storedWidth : SIDE_DEFAULT)
+const sideOpen = ref(readStore('webssh.sideOpen') !== '0')
+const drawerOpen = ref(true)
+const dragging = ref(false)
+const sideVisible = computed(() => (narrow.value ? drawerOpen.value : sideOpen.value))
+
+function toggleSide() {
+  if (narrow.value) drawerOpen.value = !drawerOpen.value
+  else {
+    sideOpen.value = !sideOpen.value
+    writeStore('webssh.sideOpen', sideOpen.value ? '1' : '0')
+  }
+}
+
+function startResize(ev: PointerEvent) {
+  const handle = ev.currentTarget as HTMLElement
+  handle.setPointerCapture(ev.pointerId)
+  dragging.value = true
+  const move = (e: PointerEvent) => {
+    sideWidth.value = Math.min(SIDE_MAX, Math.max(SIDE_MIN, Math.round(e.clientX)))
+  }
+  const stop = () => {
+    dragging.value = false
+    handle.removeEventListener('pointermove', move)
+    handle.removeEventListener('pointerup', stop)
+    handle.removeEventListener('pointercancel', stop)
+    writeStore('webssh.sideWidth', String(sideWidth.value))
+  }
+  handle.addEventListener('pointermove', move)
+  handle.addEventListener('pointerup', stop)
+  handle.addEventListener('pointercancel', stop)
+}
+
+function resetWidth() {
+  sideWidth.value = SIDE_DEFAULT
+  writeStore('webssh.sideWidth', String(SIDE_DEFAULT))
+}
+
+// ---- 右键菜单 ----
+
+interface MenuItem {
+  key: string
+  label: string
+  icon: Component
+  action: () => void
+  disabled?: boolean
+  danger?: boolean
+}
+const menu = reactive({ show: false, x: 0, y: 0 })
+const menuOptions = shallowRef<DropdownOption[]>([])
+let menuActions: Record<string, () => void> = {}
+
+function openMenu(ev: MouseEvent, items: MenuItem[]) {
+  ev.preventDefault()
+  menu.show = false
+  menuActions = Object.fromEntries(items.map((i) => [i.key, i.action]))
+  menuOptions.value = items.map((i) => ({
+    key: i.key,
+    label: i.label,
+    disabled: i.disabled,
+    icon: () => h(i.icon, { size: 14 }),
+    props: i.danger && !i.disabled ? { style: 'color: var(--danger)' } : undefined,
+  }))
+  nextTick(() => {
+    menu.x = ev.clientX
+    menu.y = ev.clientY
+    menu.show = true
+  })
+}
+
+function onMenuSelect(key: string) {
+  menu.show = false
+  menuActions[key]?.()
+}
+
+function assetMenu(ev: MouseEvent, a: Asset) {
+  openMenu(ev, [
+    { key: 'connect', label: '连接', icon: Play, action: () => connect(a), disabled: !!connecting.value },
+    { key: 'edit', label: '编辑', icon: Pencil, action: () => (editing.value = a) },
+    { key: 'delete', label: '删除', icon: Trash, action: () => removeAsset(a), disabled: !props.status.online, danger: true },
+  ])
+}
+
+function groupMenu(ev: MouseEvent, g: { id: string; name: string }) {
+  if (!g.id) return
+  const off = !props.status.online
+  openMenu(ev, [
+    { key: 'rename', label: '重命名', icon: Pencil, action: () => renameFolder(g.id, g.name), disabled: off },
+    { key: 'delete', label: '删除分组', icon: Trash, action: () => removeFolder(g.id, g.name), disabled: off, danger: true },
+  ])
+}
+
+// ---- 数据 ----
 
 function report(e: unknown) {
   const err = e as ApiError
   if (err.code === 'UNAUTHORIZED' || err.code === 'VAULT_LOCKED') emit('refresh')
-  else flash(err.message)
+  else message.error(err.message, { duration: 0, closable: true })
 }
 
 async function load() {
@@ -154,7 +304,8 @@ async function connect(asset: Asset, acceptHostKey?: string, path?: string) {
       detail: '',
     })
     activeTab.value = session.id
-    if (warning) flash(warning)
+    if (warning) message.warning(warning, { duration: 8000, closable: true })
+    if (narrow.value) drawerOpen.value = false
     // 主机公钥或自动找到的出口节点可能刚写回条目。
     if (acceptHostKey || (session.path !== 'direct' && !asset.exitNode)) load()
   } catch (e) {
@@ -199,7 +350,11 @@ function retry() {
 }
 
 async function closeTab(tab: Tab) {
-  if (tab.state === 'open' && !window.confirm(`关闭"${tab.title}"会结束这个 SSH 会话，确定吗？`)) return
+  if (
+    tab.state === 'open' &&
+    !(await confirm({ title: `关闭"${tab.title}"？`, content: '这会结束这个 SSH 会话。', confirmText: '关闭会话', danger: true }))
+  )
+    return
   try {
     await api.closeSession(tab.id)
   } catch {
@@ -213,7 +368,7 @@ async function closeTab(tab: Tab) {
 
 function reconnect(tab: Tab) {
   const asset = assets.value.find((a) => a.id === tab.assetId)
-  if (!asset) return flash('这条资产已不存在')
+  if (!asset) return void message.error('这条资产已不存在')
   const i = tabs.value.indexOf(tab)
   tabs.value.splice(i, 1)
   api.closeSession(tab.id).catch(() => {})
@@ -228,11 +383,11 @@ function pathLabel(t: Tab) {
 const relayHint = computed(() => {
   const r = props.status.relay
   if (!r?.configured) return null
-  if (!r.connected) return { cls: 'warn', text: '● Relay 连不上', title: r.error ?? '' }
-  if (r.exit?.needsReenroll) return { cls: 'warn', text: '● 本机出口需重新登记', title: '' }
-  if (r.exit && !r.exit.connected) return { cls: 'warn', text: '● 本机出口未上线', title: r.exit.error ?? '' }
+  if (!r.connected) return { cls: 'warn', text: 'Relay 连不上', title: r.error ?? '' }
+  if (r.exit?.needsReenroll) return { cls: 'warn', text: '本机出口需重新登记', title: '' }
+  if (r.exit && !r.exit.connected) return { cls: 'warn', text: '本机出口未上线', title: r.exit.error ?? '' }
   const exit = r.exit ? ` · 本机出口在线${r.exit.tunnels ? `（${r.exit.tunnels} 条隧道）` : ''}` : ''
-  return { cls: 'ok', text: `● Relay 已连通${exit}`, title: `在线节点 ${r.nodesOnline ?? 0} 个` }
+  return { cls: 'ok', text: `Relay 已连通${exit}`, title: `在线节点 ${r.nodesOnline ?? 0} 个` }
 })
 
 async function sync() {
@@ -249,37 +404,65 @@ async function sync() {
 }
 
 async function lock() {
-  if (!window.confirm('锁定后所有浏览器都需要重新输入主密码。已打开的 SSH 会话会保留。')) return
+  if (!(await confirm({ title: '锁定保险库？', content: '锁定后所有浏览器都需要重新输入主密码。已打开的 SSH 会话会保留。', confirmText: '锁定' }))) return
   await api.lock().catch(() => {})
   emit('refresh')
 }
 
-async function addFolder() {
-  const name = window.prompt('新分组的名称')
-  if (!name?.trim()) return
-  try {
-    await api.createFolder(name.trim())
-    await load()
-  } catch (e) {
-    report(e)
-  }
+// 新建分组和改名共用一个输入框对话框。id 为空表示新建。
+const folderDlg = reactive({ show: false, id: '', name: '', original: '', busy: false })
+const folderInput = ref<InputInst>()
+function focusFolderInput() {
+  folderInput.value?.focus()
+  folderInput.value?.select()
 }
 
-async function renameFolder(id: string, current: string) {
-  const name = window.prompt('分组名称', current)
-  if (!name?.trim() || name === current) return
+// 对话框打开后把焦点放到该放的地方：输入框，或者不会造成后果的那个按钮。
+const hostKeyCancel = ref<{ $el: HTMLElement }>()
+const failureOk = ref<{ $el: HTMLElement }>()
+
+function addFolder() {
+  Object.assign(folderDlg, { show: true, id: '', name: '', original: '' })
+}
+
+function renameFolder(id: string, current: string) {
+  Object.assign(folderDlg, { show: true, id, name: current, original: current })
+}
+
+async function submitFolder() {
+  const name = folderDlg.name.trim()
+  if (!name || folderDlg.busy) return
+  if (folderDlg.id && name === folderDlg.original) {
+    folderDlg.show = false
+    return
+  }
+  folderDlg.busy = true
   try {
-    await api.renameFolder(id, name.trim())
+    if (folderDlg.id) await api.renameFolder(folderDlg.id, name)
+    else await api.createFolder(name)
+    folderDlg.show = false
     await load()
   } catch (e) {
     report(e)
+  } finally {
+    folderDlg.busy = false
   }
 }
 
 async function removeFolder(id: string, name: string) {
-  if (!window.confirm(`删除分组"${name}"？其中的资产会变为未分组。`)) return
+  if (!(await confirm({ title: `删除分组"${name}"？`, content: '其中的资产会变为未分组。', confirmText: '删除', danger: true }))) return
   try {
     await api.deleteFolder(id)
+    await load()
+  } catch (e) {
+    report(e)
+  }
+}
+
+async function removeAsset(a: Asset) {
+  if (!(await confirm({ title: `删除"${a.name}"？`, content: '条目会移入 Vaultwarden 的回收站。', confirmText: '删除', danger: true }))) return
+  try {
+    await api.deleteAsset(a.id)
     await load()
   } catch (e) {
     report(e)
@@ -295,79 +478,116 @@ const lastSync = computed(() => {
   if (!props.status.lastSync) return '尚未同步'
   return new Date(props.status.lastSync).toLocaleTimeString()
 })
+
+// 有会话在跑的资产，在列表里点亮。
+const liveAssets = computed(() => new Set(tabs.value.filter((t) => t.state === 'open').map((t) => t.assetId)))
 </script>
 
 <template>
-  <div class="bench">
-    <aside class="side">
-      <header>
-        <strong>WebSSH</strong>
-        <span class="spacer" />
-        <button class="ghost" title="从 Vaultwarden 同步" :disabled="syncing || !status.unlocked" @click="sync">
-          {{ syncing ? '同步中' : '同步' }}
-        </button>
-        <button class="ghost" title="出口节点与 Relay" :disabled="!status.unlocked" @click="showNodes = true">节点</button>
-        <button class="ghost" title="设置" @click="showSettings = true">设置</button>
-        <button class="ghost" title="锁定保险库" @click="lock">锁定</button>
-      </header>
-      <div class="tools">
-        <input v-model="search" type="search" placeholder="搜索名称、地址、用户名" />
-        <button title="新建资产" :disabled="!status.unlocked" @click="editing = null">新建</button>
-      </div>
-      <nav class="tree">
-        <section v-for="g in groups" :key="g.id">
-          <div class="group" @click="toggle(g.id)">
-            <span class="caret">{{ collapsed.has(g.id) ? '▸' : '▾' }}</span>
-            <span class="gname">{{ g.name }}</span>
-            <span class="count">{{ g.assets.length }}</span>
-            <template v-if="g.id">
-              <button class="ghost mini" title="重命名" @click.stop="renameFolder(g.id, g.name)">改名</button>
-              <button class="ghost mini" title="删除分组" @click.stop="removeFolder(g.id, g.name)">删除</button>
-            </template>
-          </div>
-          <ul v-if="!collapsed.has(g.id)">
-            <li
-              v-for="a in g.assets"
-              :key="a.id"
-              :class="{ busy: connecting === a.id }"
-              tabindex="0"
-              @dblclick="connect(a)"
-              @keydown.enter="connect(a)"
-            >
-              <div class="meta">
-                <div class="name">{{ a.name }}</div>
-                <div class="addr">{{ a.username }}@{{ a.host }}<template v-if="a.port !== 22">:{{ a.port }}</template></div>
+  <div class="bench" :class="{ closed: !sideVisible, narrow, dragging }" :style="{ '--side-w': sideWidth + 'px' }">
+    <div v-if="narrow && sideVisible" class="scrim" @click="drawerOpen = false" />
+    <aside class="side" :inert="!sideVisible">
+      <div class="side-inner">
+        <header>
+          <AppLogo :size="22" />
+          <strong>WebSSH</strong>
+          <span class="spacer" />
+          <IconBtn label="从 Vaultwarden 同步" :disabled="syncing || !status.unlocked" @click="sync">
+            <RefreshCw :size="16" :class="{ spin: syncing }" />
+          </IconBtn>
+          <IconBtn label="出口节点与 Relay" :disabled="!status.unlocked" @click="showNodes = true"><Network :size="16" /></IconBtn>
+          <IconBtn label="设置" @click="showSettings = true"><Settings :size="16" /></IconBtn>
+          <IconBtn label="锁定保险库" @click="lock"><Lock :size="16" /></IconBtn>
+        </header>
+        <div class="tools">
+          <NInput v-model:value="search" size="small" round clearable placeholder="搜索名称、地址、用户名">
+            <template #prefix><Search :size="14" /></template>
+          </NInput>
+          <IconBtn label="新建资产" accent :disabled="!status.unlocked" @click="editing = null"><Plus :size="16" /></IconBtn>
+        </div>
+        <NScrollbar class="tree">
+          <nav>
+            <section v-for="g in groups" :key="g.id">
+              <div
+                class="group"
+                role="button"
+                tabindex="0"
+                :aria-expanded="!collapsed.has(g.id)"
+                @click="toggle(g.id)"
+                @keydown.enter.self="toggle(g.id)"
+                @contextmenu="groupMenu($event, g)"
+              >
+                <ChevronRight :size="14" class="caret" :class="{ open: !collapsed.has(g.id) }" />
+                <span class="gname">{{ g.name }}</span>
+                <span class="count">{{ g.assets.length }}</span>
+                <span v-if="g.id" class="row-actions" @click.stop>
+                  <IconBtn label="重命名" small :disabled="!status.online" @click="renameFolder(g.id, g.name)"><Pencil :size="13" /></IconBtn>
+                  <IconBtn label="删除分组" small danger :disabled="!status.online" @click="removeFolder(g.id, g.name)">
+                    <Trash :size="13" />
+                  </IconBtn>
+                </span>
               </div>
-              <button class="ghost mini" @click.stop="editing = a">编辑</button>
-              <button class="mini" :disabled="!!connecting" @click.stop="connect(a)">
-                {{ connecting === a.id ? '连接中' : '连接' }}
-              </button>
-            </li>
-            <li v-if="!g.assets.length" class="empty">{{ search ? '没有匹配的资产' : '还没有资产' }}</li>
-          </ul>
-        </section>
-        <button class="ghost add-group" :disabled="!status.unlocked || !status.online" @click="addFolder">＋ 新建分组</button>
-        <p v-if="unreadable" class="warn pad">有 {{ unreadable }} 条保险库条目无法读取（加密格式不受支持或密文损坏）。</p>
-      </nav>
+              <ul v-if="!collapsed.has(g.id)">
+                <li
+                  v-for="a in g.assets"
+                  :key="a.id"
+                  :class="{ busy: connecting === a.id }"
+                  tabindex="0"
+                  @dblclick="connect(a)"
+                  @keydown.enter.self="connect(a)"
+                  @contextmenu="assetMenu($event, a)"
+                >
+                  <span class="avatar" :class="{ live: liveAssets.has(a.id) }">
+                    <LoaderCircle v-if="connecting === a.id" :size="15" class="spin" />
+                    <Server v-else :size="15" />
+                  </span>
+                  <div class="meta">
+                    <div class="name">{{ a.name }}</div>
+                    <div class="addr">{{ a.username }}@{{ a.host }}<template v-if="a.port !== 22">:{{ a.port }}</template></div>
+                  </div>
+                  <span class="row-actions" @dblclick.stop>
+                    <IconBtn label="编辑" small @click="editing = a"><Pencil :size="13" /></IconBtn>
+                    <IconBtn label="连接" small :disabled="!!connecting" @click="connect(a)"><Play :size="13" /></IconBtn>
+                  </span>
+                </li>
+                <li v-if="!g.assets.length" class="empty">{{ search ? '没有匹配的资产' : '还没有资产' }}</li>
+              </ul>
+            </section>
+            <p v-if="unreadable" class="callout warn pad">有 {{ unreadable }} 条保险库条目无法读取（加密格式不受支持或密文损坏）。</p>
+          </nav>
+        </NScrollbar>
+        <div class="side-foot">
+          <button class="add-group" :disabled="!status.unlocked || !status.online" @click="addFolder">
+            <FolderPlus :size="15" />
+            新建分组
+          </button>
+        </div>
+      </div>
+      <div v-if="!narrow" class="resizer" title="拖拽调整宽度，双击复位" @pointerdown.prevent="startResize" @dblclick="resetWidth" />
     </aside>
 
     <main class="main">
-      <div v-if="tabs.length" class="tabs" role="tablist">
-        <div
-          v-for="t in tabs"
-          :key="t.id"
-          class="tab"
-          role="tab"
-          :class="{ active: t.id === activeTab }"
-          :aria-selected="t.id === activeTab"
-          :title="t.detail"
-          @click="activeTab = t.id"
-          @auxclick.middle="closeTab(t)"
-        >
-          <span class="dot" :class="t.state" />
-          <span class="title">{{ t.title }}</span>
-          <span class="path" :class="{ relay: t.path !== 'direct' }">{{ pathLabel(t) }}</span>
-          <button class="ghost mini" title="关闭会话" @click.stop="closeTab(t)">×</button>
+      <div class="topbar">
+        <IconBtn :label="sideVisible ? '收起侧栏' : '展开侧栏'" @click="toggleSide"><PanelLeft :size="16" /></IconBtn>
+        <div class="tabs" role="tablist">
+          <div
+            v-for="t in tabs"
+            :key="t.id"
+            class="tab"
+            role="tab"
+            tabindex="0"
+            :class="{ active: t.id === activeTab }"
+            :aria-selected="t.id === activeTab"
+            :title="t.detail"
+            @click="activeTab = t.id"
+            @keydown.enter.self="activeTab = t.id"
+            @auxclick.middle="closeTab(t)"
+          >
+            <span class="dot" :class="{ ok: t.state === 'open', warn: t.state === 'connecting', bad: t.state === 'exited' || t.state === 'lost' }" />
+            <span class="title">{{ t.title }}</span>
+            <span class="path" :class="{ relay: t.path !== 'direct' }">{{ pathLabel(t) }}</span>
+            <button class="icon-btn small close" aria-label="关闭会话" title="关闭会话" @click.stop="closeTab(t)"><X :size="13" /></button>
+          </div>
         </div>
       </div>
       <div ref="stage" class="stage">
@@ -379,32 +599,63 @@ const lastSync = computed(() => {
             @state="(s, d) => ((t.state = s), (t.detail = d))"
           >
             <template #banner-actions>
-              <button v-if="t.state === 'exited' || t.state === 'lost'" @click="reconnect(t)">重新连接</button>
-              <button v-if="t.state === 'exited' || t.state === 'lost'" @click="closeTab(t)">关闭标签</button>
+              <template v-if="t.state === 'exited' || t.state === 'lost'">
+                <NButton size="small" type="primary" @click="reconnect(t)">重新连接</NButton>
+                <NButton size="small" quaternary @click="closeTab(t)">关闭标签</NButton>
+              </template>
             </template>
           </TerminalPane>
         </div>
         <div v-if="!tabs.length" class="welcome">
-          <p>双击左侧的资产，或选中后按回车，打开终端。</p>
-          <p class="hint">复制：选中后按 Ctrl+Shift+C（macOS 用 ⌘C）。粘贴：Ctrl+Shift+V（macOS 用 ⌘V）。</p>
+          <span class="art"><SquareTerminal :size="34" :stroke-width="1.5" /></span>
+          <template v-if="status.unlocked && !assets.length">
+            <h2>还没有资产</h2>
+            <p>添加第一台主机，凭据会保存在你的 Vaultwarden 保险库里。</p>
+            <NButton type="primary" @click="editing = null">
+              <template #icon><Plus :size="16" /></template>
+              新建资产
+            </NButton>
+          </template>
+          <template v-else>
+            <h2>打开一个终端</h2>
+            <p>双击左侧的资产，或选中后按回车。</p>
+          </template>
+          <p class="keys">
+            复制 <kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>C</kbd> · 粘贴 <kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>V</kbd>
+            <span class="muted">（macOS 用 ⌘C / ⌘V）</span>
+          </p>
         </div>
       </div>
       <footer class="statusbar">
-        <span :class="status.online ? 'ok' : 'warn'">{{ status.online ? '● 在线' : '● 离线（只读）' }}</span>
-        <span>上次同步 {{ lastSync }}</span>
-        <a v-if="relayHint" href="#" :class="relayHint.cls" :title="relayHint.title" @click.prevent="showNodes = true">{{ relayHint.text }}</a>
-        <a v-if="status.relay?.updateAvailable" href="#" class="upd" @click.prevent="showNodes = true">Relay 有新版本 {{ status.relay.latest }}</a>
-        <span v-if="unreachable" class="error">连不上 Agent</span>
-        <span v-if="notice" class="warn notice">{{ notice }}</span>
-        <span class="spacer" />
-        <span>{{ status.email }}</span>
-        <span v-if="status.lan" class="warn">局域网访问已打开</span>
-        <a v-if="status.update?.available" href="#" class="upd" @click.prevent="showSettings = true">
-          有新版本 {{ status.update.latest }}
+        <span class="item"><span class="dot" :class="status.online ? 'ok' : 'warn'" />{{ status.online ? '在线' : '离线（只读）' }}</span>
+        <span class="item">上次同步 {{ lastSync }}</span>
+        <a v-if="relayHint" href="#" class="item" :title="relayHint.title" @click.prevent="showNodes = true">
+          <span class="dot" :class="relayHint.cls" />{{ relayHint.text }}
         </a>
-        <span>v{{ status.version }}</span>
+        <a v-if="status.relay?.updateAvailable" href="#" class="item upd" @click.prevent="showNodes = true">
+          <CircleArrowUp :size="13" />Relay 有新版本 {{ status.relay.latest }}
+        </a>
+        <span v-if="unreachable" class="item bad"><span class="dot bad" />连不上 Agent</span>
+        <span class="spacer" />
+        <span v-if="status.lan" class="item lan">局域网访问已打开</span>
+        <a v-if="status.update?.available" href="#" class="item upd" @click.prevent="showSettings = true">
+          <CircleArrowUp :size="13" />有新版本 {{ status.update.latest }}
+        </a>
+        <span class="item email">{{ status.email }}</span>
+        <span class="item">v{{ status.version }}</span>
       </footer>
     </main>
+
+    <NDropdown
+      trigger="manual"
+      placement="bottom-start"
+      :show="menu.show"
+      :x="menu.x"
+      :y="menu.y"
+      :options="menuOptions"
+      @select="onMenuSelect"
+      @clickoutside="menu.show = false"
+    />
 
     <AssetDialog
       v-if="editing !== undefined"
@@ -422,7 +673,6 @@ const lastSync = computed(() => {
       @close="showSettings = false"
       @changed="emit('refresh')"
     />
-
     <NodesDialog
       v-if="showNodes"
       :online="status.online"
@@ -430,129 +680,248 @@ const lastSync = computed(() => {
       @changed="emit('refresh')"
     />
 
-    <div v-if="hostKeyPrompt" class="backdrop">
-      <div class="dialog" role="alertdialog">
-        <h2>首次连接：确认主机指纹</h2>
-        <p>
-          还没有信任过 <strong>{{ hostKeyPrompt.asset.name }}</strong>（{{ hostKeyPrompt.asset.host }}:{{ hostKeyPrompt.asset.port }}）。
-          请核对下面的指纹与主机上的一致。确认前不会发送密码或私钥。
-        </p>
-        <p class="mono fp">{{ hostKeyPrompt.fingerprint }}</p>
-        <p class="route">
-          这是<strong>{{ hostKeyPrompt.pathName }}</strong>看到的主机。
-          <template v-if="hostKeyPrompt.choices.length > 1">
-            改用：
-            <button
-              v-for="c in hostKeyPrompt.choices.filter((c) => c.path !== hostKeyPrompt!.path)"
-              :key="c.path"
-              class="mini"
-              :disabled="!!connecting"
-              @click="choosePath(c.path)"
-            >
-              {{ c.name }}
-            </button>
-          </template>
-        </p>
-        <p class="hint">在主机上执行 <code>for f in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf $f; done</code> 会列出它的几个指纹，其中一个应与上面相同。确认后公钥会保存到保险库。</p>
-        <div class="actions">
-          <button @click="hostKeyPrompt = null">取消</button>
-          <button class="primary" :disabled="!!connecting" @click="acceptHostKey">指纹一致，信任并连接</button>
+    <NModal v-model:show="folderDlg.show" :auto-focus="false" @after-enter="focusFolderInput">
+      <div class="dialog narrow" role="dialog" aria-modal="true"><form @submit.prevent="submitFolder">
+        <header><h2>{{ folderDlg.id ? '重命名分组' : '新建分组' }}</h2></header>
+        <div class="body">
+          <NInput ref="folderInput" v-model:value="folderDlg.name" placeholder="分组名称" :maxlength="64" />
+        </div>
+        <footer>
+          <NButton @click="folderDlg.show = false">取消</NButton>
+          <NButton type="primary" attr-type="submit" :loading="folderDlg.busy" :disabled="!folderDlg.name.trim()">
+            {{ folderDlg.id ? '保存' : '新建' }}
+          </NButton>
+        </footer>
+      </form></div>
+    </NModal>
+
+    <NModal :show="!!hostKeyPrompt" :mask-closable="false" :auto-focus="false" @after-enter="hostKeyCancel?.$el.focus()" @update:show="(v: boolean) => v || (hostKeyPrompt = null)">
+      <div v-if="hostKeyView" class="dialog" role="alertdialog" aria-modal="true">
+        <header><h2>首次连接：确认主机指纹</h2></header>
+        <div class="body">
+          <p>
+            还没有信任过 <strong>{{ hostKeyView.asset.name }}</strong>（{{ hostKeyView.asset.host }}:{{ hostKeyView.asset.port }}）。
+            请核对下面的指纹与主机上的一致。确认前不会发送密码或私钥。
+          </p>
+          <p class="mono fp">{{ hostKeyView.fingerprint }}</p>
+          <p class="route">
+            <span>这是<strong>{{ hostKeyView.pathName }}</strong>看到的主机。</span>
+            <template v-if="hostKeyView.choices.length > 1">
+              <span class="muted">改用</span>
+              <NButton
+                v-for="c in hostKeyView.choices.filter((c) => c.path !== hostKeyView!.path)"
+                :key="c.path"
+                size="tiny"
+                :disabled="!!connecting"
+                @click="choosePath(c.path)"
+              >
+                {{ c.name }}
+              </NButton>
+            </template>
+          </p>
+          <p class="hint">
+            在主机上执行 <code>for f in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf $f; done</code>
+            会列出它的几个指纹，其中一个应与上面相同。确认后公钥会保存到保险库。
+          </p>
+        </div>
+        <footer>
+          <NButton ref="hostKeyCancel" @click="hostKeyPrompt = null">取消</NButton>
+          <NButton type="primary" :disabled="!!connecting" :loading="!!connecting" @click="acceptHostKey">指纹一致，信任并连接</NButton>
+        </footer>
+      </div>
+    </NModal>
+
+    <NModal :show="!!failure" :auto-focus="false" @after-enter="failureOk?.$el.focus()" @update:show="(v: boolean) => v || (failure = null)">
+      <div v-if="failureView" class="dialog" role="alertdialog" aria-modal="true">
+        <header><h2>连接 {{ failureView.asset.name }} 失败</h2></header>
+        <div class="body">
+          <p :class="failureView.code === 'HOST_KEY_MISMATCH' ? 'callout error' : ''">{{ failureView.message }}</p>
+          <p v-if="failureView.code === 'HOST_KEY_MISMATCH'" class="hint">
+            可能是主机重装过系统，也可能是当前网络里有另一台地址相同的机器，或有人在冒充这台主机。
+            确认是主机自己换了密钥后，在资产的编辑界面里勾选"不再信任"，再重新连接。
+          </p>
+          <p class="hint mono">
+            {{ failureView.asset.username }}@{{ failureView.asset.host }}:{{ failureView.asset.port }} · 错误码 {{ failureView.code }}
+          </p>
+          <ol v-if="failureView.steps.length" class="steps">
+            <li v-for="(st, i) in failureView.steps" :key="i" :class="st.ok ? 'pass' : 'fail'">
+              <CircleCheck v-if="st.ok" :size="15" />
+              <CircleX v-else :size="15" />
+              <span><strong>{{ st.name }}</strong>：{{ st.message }}</span>
+            </li>
+          </ol>
+        </div>
+        <footer>
+          <NButton quaternary @click="((editing = failure!.asset), (failure = null))">编辑资产</NButton>
+          <span class="spacer" />
+          <NButton @click="retry">重试</NButton>
+          <NButton ref="failureOk" type="primary" @click="failure = null">知道了</NButton>
+        </footer>
+      </div>
+    </NModal>
+
+    <NModal :show="!status.unlocked" :mask-closable="false" :close-on-esc="false">
+      <div class="dialog narrow" role="dialog" aria-modal="true">
+        <header>
+          <Lock :size="16" class="muted" />
+          <h2>保险库已锁定</h2>
+        </header>
+        <div class="body locked">
+          <p class="hint">已打开的终端仍然可用。查看资产或打开新连接需要重新输入主密码。</p>
+          <LoginForm submit-label="解锁" :retry-after="status.loginRetryAfter" @done="emit('refresh')" />
         </div>
       </div>
-    </div>
-
-    <div v-if="failure" class="backdrop" @mousedown.self="failure = null">
-      <div class="dialog" role="alertdialog">
-        <h2>连接 {{ failure.asset.name }} 失败</h2>
-        <p :class="failure.code === 'HOST_KEY_MISMATCH' ? 'error' : ''">{{ failure.message }}</p>
-        <p v-if="failure.code === 'HOST_KEY_MISMATCH'" class="hint">
-          可能是主机重装过系统，也可能是当前网络里有另一台地址相同的机器，或有人在冒充这台主机。
-          确认是主机自己换了密钥后，在资产的编辑界面里勾选"不再信任"，再重新连接。
-        </p>
-        <p class="hint">
-          {{ failure.asset.username }}@{{ failure.asset.host }}:{{ failure.asset.port }} · 错误码 {{ failure.code }}
-        </p>
-        <ol v-if="failure.steps.length" class="steps">
-          <li v-for="(st, i) in failure.steps" :key="i" :class="st.ok ? 'ok' : 'bad'">
-            <strong>{{ st.name }}</strong>：{{ st.message }}
-          </li>
-        </ol>
-        <div class="actions">
-          <button @click="((editing = failure.asset), (failure = null))">编辑资产</button>
-          <button @click="retry">重试</button>
-          <button class="primary" @click="failure = null">知道了</button>
-        </div>
-      </div>
-    </div>
-
-    <div v-if="!status.unlocked" class="backdrop">
-      <div class="dialog">
-        <h2>保险库已锁定</h2>
-        <p class="hint">已打开的终端仍然可用。查看资产或打开新连接需要重新输入主密码。</p>
-        <LoginForm submit-label="解锁" :retry-after="status.loginRetryAfter" @done="emit('refresh')" />
-      </div>
-    </div>
+    </NModal>
   </div>
 </template>
 
 <style scoped>
-.bench { height: 100%; display: flex; }
-.spacer { flex: 1; }
-.side { width: 290px; flex: none; display: flex; flex-direction: column; background: var(--panel); border-right: 1px solid var(--line); }
-.side header { display: flex; align-items: center; padding: 10px 8px 6px 14px; }
-.tools { display: flex; gap: 6px; padding: 4px 10px 10px; }
-.tools button { flex: none; }
-.tree { flex: 1; overflow-y: auto; padding-bottom: 10px; }
-.group { display: flex; align-items: center; gap: 6px; padding: 5px 10px; color: var(--muted); font-size: 12px; cursor: pointer; user-select: none; }
-.group .gname { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.group .mini { visibility: hidden; }
-.group:hover .mini { visibility: visible; }
-.caret { width: 10px; }
-.count { opacity: 0.7; }
-ul { list-style: none; margin: 0; padding: 0; }
-li { display: flex; align-items: center; gap: 4px; padding: 6px 10px 6px 26px; cursor: default; }
-li:hover, li:focus-visible { background: var(--panel-2); outline: none; }
-li.busy { opacity: 0.6; }
-li .meta { flex: 1; min-width: 0; }
-li .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-li .addr { color: var(--muted); font: 12px var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-li .ghost { visibility: hidden; }
-li:hover .ghost, li:focus-within .ghost { visibility: visible; }
-li.empty { color: var(--muted); font-size: 12px; }
-.mini { padding: 2px 8px; font-size: 12px; }
-.add-group { margin: 8px 10px 0; font-size: 12px; }
-.pad { padding: 8px 14px; }
+.bench { position: relative; height: 100%; display: flex; }
 
-.main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-.tabs { display: flex; overflow-x: auto; background: var(--panel); border-bottom: 1px solid var(--line); }
-.tab { display: flex; align-items: center; gap: 8px; padding: 7px 6px 7px 12px; border-right: 1px solid var(--line); cursor: pointer; white-space: nowrap; color: var(--muted); }
-.tab.active { background: var(--bg); color: var(--text); box-shadow: inset 0 2px 0 var(--accent); }
-.tab .path { font-size: 11px; padding: 0 6px; border: 1px solid var(--line); border-radius: 999px; }
-.tab .path.relay { border-color: var(--accent); color: var(--accent); }
-.route { font-size: 13px; }
-.route .mini { margin-left: 6px; }
-.steps { margin: 0 0 12px; padding-left: 20px; font-size: 13px; }
-.steps li { margin: 3px 0; list-style: decimal; display: list-item; padding: 0; cursor: auto; }
-.steps li:hover { background: none; }
-.steps .bad { color: var(--warn); }
-.steps .ok { color: var(--ok); }
-.statusbar a.ok, .statusbar a.warn { text-decoration: none; }
-.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
-.dot.open { background: var(--ok); }
-.dot.connecting { background: var(--warn); }
-.dot.exited, .dot.lost { background: var(--danger); }
+/* 侧栏 */
+.side {
+  position: relative; flex: none; width: var(--side-w); overflow: hidden;
+  background: var(--side);
+  backdrop-filter: blur(24px) saturate(1.6);
+  -webkit-backdrop-filter: blur(24px) saturate(1.6);
+  transition: width 0.22s var(--ease);
+}
+.side-inner { width: var(--side-w); height: 100%; display: flex; flex-direction: column; }
+.bench.closed .side { width: 0; }
+.bench.dragging .side, .bench.dragging .main { transition: none; }
+.bench.dragging { cursor: col-resize; user-select: none; }
+.resizer { position: absolute; top: 0; right: 0; bottom: 0; width: 6px; cursor: col-resize; z-index: 2; }
+.resizer::after { content: ''; position: absolute; top: 0; bottom: 0; right: 2px; width: 2px; border-radius: 2px; background: transparent; transition: background 0.15s; }
+.resizer:hover::after, .bench.dragging .resizer::after { background: var(--accent); }
+
+.side header { display: flex; align-items: center; gap: 2px; padding: 12px 8px 8px 14px; }
+.side header strong { margin-left: 8px; font-size: 14px; font-weight: 600; letter-spacing: 0.01em; }
+.tools { display: flex; align-items: center; gap: 8px; padding: 4px 10px 10px 12px; }
+.tree { flex: 1; min-height: 0; }
+.tree nav { padding: 0 8px 8px; }
+.group {
+  display: flex; align-items: center; gap: 4px; height: 28px; margin-top: 6px; padding: 0 4px 0 6px;
+  border-radius: 7px; color: var(--muted); font-size: 12px; font-weight: 600;
+  cursor: pointer; user-select: none;
+}
+.group:hover { color: var(--text); }
+.group:focus-visible, li:focus-visible, .tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.gname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.count { flex: 1; margin-left: 4px; color: var(--faint); font-weight: 500; font-variant-numeric: tabular-nums; }
+.caret { flex: none; transition: transform 0.18s var(--ease); }
+.caret.open { transform: rotate(90deg); }
+.row-actions { display: flex; gap: 2px; opacity: 0; transition: opacity 0.12s; }
+.group:hover .row-actions, .group:focus-within .row-actions, li:hover .row-actions, li:focus-within .row-actions { opacity: 1; }
+
+ul { list-style: none; margin: 0; padding: 0; }
+li {
+  display: flex; align-items: center; gap: 10px; padding: 6px 6px 6px 8px;
+  border-radius: 9px; cursor: default; outline: none;
+  transition: background 0.12s var(--ease);
+}
+li:hover, li:focus-within { background: var(--hover); }
+li:active { background: var(--active); }
+li.busy { opacity: 0.7; }
+.avatar {
+  position: relative; flex: none; display: flex; align-items: center; justify-content: center;
+  width: 30px; height: 30px; border-radius: 8px;
+  background: var(--hover); color: var(--muted);
+}
+.avatar.live { background: var(--accent-soft); color: var(--accent); }
+.avatar.live::after {
+  content: ''; position: absolute; right: -2px; bottom: -2px; width: 8px; height: 8px; border-radius: 50%;
+  background: var(--ok); box-shadow: 0 0 0 2px var(--win);
+}
+.meta { flex: 1; min-width: 0; }
+.name { font-size: 13px; font-weight: 500; line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.addr { color: var(--muted); font: 11.5px/1.4 var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+li.empty { padding: 6px 8px 6px 24px; color: var(--faint); font-size: 12px; }
+li.empty:hover { background: none; }
+.pad { margin: 12px 0 0; }
+.side-foot { padding: 6px 10px 10px; }
+.add-group {
+  display: flex; align-items: center; gap: 8px; width: 100%; height: 30px; padding: 0 8px;
+  border: 0; border-radius: 8px; background: transparent; color: var(--muted);
+  font: inherit; font-size: 13px; cursor: pointer; transition: background 0.12s, color 0.12s;
+}
+.add-group:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.add-group:disabled { opacity: 0.45; cursor: default; }
+.add-group:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+/* 主内容区：一张浮在窗口底色上的卡片 */
+.main {
+  flex: 1; min-width: 0; display: flex; flex-direction: column;
+  margin: 8px 8px 8px 0; border-radius: 12px; overflow: hidden;
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--line), 0 4px 18px rgba(0, 0, 0, 0.12);
+  transition: margin 0.22s var(--ease);
+}
+.bench.closed .main { margin-left: 8px; }
+.topbar { flex: none; display: flex; align-items: center; gap: 6px; height: 44px; padding: 0 8px; border-bottom: 1px solid var(--line); }
+.tabs { flex: 1; min-width: 0; display: flex; gap: 4px; overflow-x: auto; scrollbar-width: none; }
+.tabs::-webkit-scrollbar { display: none; }
+.tab {
+  flex: none; display: flex; align-items: center; gap: 8px; height: 30px; max-width: 260px; padding: 0 4px 0 10px;
+  border-radius: 8px; color: var(--muted); font-size: 13px; white-space: nowrap; cursor: pointer; user-select: none;
+  transition: background 0.15s var(--ease), color 0.15s var(--ease);
+  animation: tab-in 0.2s var(--ease) both;
+}
+.tab:hover { background: var(--hover); }
+.tab.active { background: var(--active); color: var(--text); }
+.tab .title { overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
+.tab .path { flex: none; font-size: 11px; line-height: 17px; padding: 0 7px; border-radius: 999px; background: var(--hover); color: var(--muted); }
+.tab .path.relay { background: var(--accent-soft); color: var(--accent); }
+.tab .close { opacity: 0; }
+.tab:hover .close, .tab.active .close, .tab .close:focus-visible { opacity: 1; }
+@keyframes tab-in { from { opacity: 0; transform: translateY(3px); } }
+
 .stage { flex: 1; min-height: 0; position: relative; }
 .layer { position: absolute; inset: 0; }
-.welcome { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; color: var(--muted); text-align: center; padding: 20px; }
-.statusbar { display: flex; gap: 16px; align-items: center; padding: 4px 12px; font-size: 12px; color: var(--muted); background: var(--panel); border-top: 1px solid var(--line); white-space: nowrap; overflow: hidden; }
-.statusbar .ok { color: var(--ok); }
-.notice { overflow: hidden; text-overflow: ellipsis; }
-.upd { color: var(--accent); }
-.fp { font-size: 14px; padding: 10px 12px; background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); }
-code { font-family: var(--mono); font-size: 12px; }
-
-@media (max-width: 720px) {
-  .bench { flex-direction: column; }
-  .side { width: auto; max-height: 40%; border-right: 0; border-bottom: 1px solid var(--line); }
+.welcome { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 24px; text-align: center; color: var(--muted); }
+.welcome .art {
+  display: flex; align-items: center; justify-content: center; width: 72px; height: 72px; margin-bottom: 10px;
+  border-radius: 20px; background: var(--hover); color: var(--faint);
 }
+.welcome h2 { margin: 0; font-size: 16px; font-weight: 600; color: var(--text); }
+.welcome p { margin: 0 0 10px; font-size: 13px; }
+.welcome .keys { margin-top: 18px; font-size: 12px; }
+kbd {
+  display: inline-block; min-width: 20px; margin: 0 2px; padding: 0 5px;
+  border-radius: 5px; background: var(--hover); box-shadow: inset 0 -1px 0 var(--line-strong);
+  font: 11px/18px var(--sans); color: var(--text);
+}
+
+.statusbar {
+  flex: none; display: flex; align-items: center; gap: 16px; height: 28px; padding: 0 12px;
+  border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden;
+}
+.statusbar .item { display: inline-flex; align-items: center; gap: 6px; color: inherit; }
+.statusbar .dot { width: 7px; height: 7px; box-shadow: none; }
+.statusbar a.item:hover { color: var(--text); text-decoration: none; }
+.statusbar .upd { color: var(--accent); }
+.statusbar .bad { color: var(--danger); }
+.statusbar .lan { color: var(--warn); }
+.statusbar .email { overflow: hidden; text-overflow: ellipsis; }
+
+/* 对话框里的零件 */
+.fp { padding: 12px 14px; border-radius: var(--radius); background: var(--hover); font-size: 13px; user-select: all; }
+.route { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; }
+.steps { list-style: none; margin: 4px 0 6px; padding: 10px 12px; border-radius: var(--radius); background: var(--hover); font-size: 13px; }
+.steps li { display: flex; align-items: flex-start; gap: 8px; padding: 3px 0; border-radius: 0; cursor: auto; }
+.steps li:hover, .steps li:active { background: none; }
+.steps li svg { flex: none; margin-top: 2px; }
+.steps .pass svg { color: var(--ok); }
+.steps .fail { color: var(--warn); }
+.locked { padding-bottom: 20px !important; }
+
+.scrim { position: absolute; inset: 0; z-index: 9; background: var(--scrim); }
+.bench.narrow .side {
+  position: absolute; z-index: 10; top: 0; bottom: 0; left: 0; width: min(320px, 86vw);
+  --side-w: min(320px, 86vw);
+  background: var(--panel); box-shadow: var(--shadow);
+  transition: transform 0.24s var(--ease);
+}
+.bench.narrow.closed .side { width: min(320px, 86vw); transform: translateX(-105%); box-shadow: none; }
+.bench.narrow .main { margin: 0; border-radius: 0; box-shadow: none; }
+.bench.narrow .statusbar .email, .bench.narrow .statusbar .lan { display: none; }
 </style>
