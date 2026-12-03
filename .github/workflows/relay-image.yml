@@ -1,0 +1,41 @@
+name: Relay image
+
+# 打 v主.次.修订 的标签时，构建 Relay 的多架构镜像并推送到 ghcr.io。
+# 用 CI 自带的仓库令牌，不需要额外的密钥。
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: 版本号与标签
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+          echo "MINOR=${v%.*}" >> "$GITHUB_ENV"
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: VERSION=${{ env.VERSION }}
+          tags: |
+            ghcr.io/xuebkgithub/webssh-relay:latest
+            ghcr.io/xuebkgithub/webssh-relay:${{ env.VERSION }}
+            ghcr.io/xuebkgithub/webssh-relay:${{ env.MINOR }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/xuebkgithub/webssh
+            org.opencontainers.image.version=${{ env.VERSION }}

@@ -1,0 +1,397 @@
+// Package relay 实现 Relay Server：登记在线的出口节点，把发起端和出口节点的
+// 两条 WebSocket 对接起来，原样转发二进制帧。它看不到目标地址和任何明文。
+// 协议见 docs/接口与协议.md 第 5 节。
+package relay
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+// 协议版本。Relay 兼容当前和上一个版本。
+const (
+	Proto    = 1
+	MinProto = 1
+
+	HeaderProto = "X-WebSSH-Proto"
+	HeaderNode  = "X-WebSSH-Node"
+
+	pingInterval = 25 * time.Second
+	pingTimeout  = 50 * time.Second // 加上间隔共 75 秒无响应视为断开
+	pairTimeout  = 10 * time.Second
+)
+
+// Config 是 Relay 的运行参数。
+type Config struct {
+	Token          string
+	MaxConnections int           // 同时存在的配对连接上限
+	IdleTimeout    time.Duration // 单条配对连接无数据多久后关闭
+	TrustedProxy   bool          // 是否信任 CF-Connecting-IP 请求头
+}
+
+// Server 的状态全部在内存里。
+type Server struct {
+	Version string
+	// Latest 返回查到的最新版本（没有或没查过返回空）。
+	Latest func() string
+
+	cfg Config
+	log *slog.Logger
+
+	mu      sync.Mutex
+	nodes   map[string]*node
+	waiting map[string]*pairing
+	active  atomic.Int32
+}
+
+type node struct {
+	id      string
+	conn    *websocket.Conn
+	cancel  context.CancelFunc
+	since   time.Time
+	version string
+}
+
+type pairing struct {
+	nodeID string
+	ready  chan *websocket.Conn // 出口节点拨入的数据连接
+	done   chan struct{}        // 转发结束
+}
+
+// New 创建 Relay。
+func New(cfg Config, log *slog.Logger) *Server {
+	if cfg.MaxConnections <= 0 {
+		cfg.MaxConnections = 64
+	}
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = 10 * time.Minute
+	}
+	return &Server{cfg: cfg, log: log, nodes: map[string]*node{}, waiting: map[string]*pairing{}}
+}
+
+// Handler 返回 HTTP 处理器。
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("ok\n"))
+	})
+	mux.HandleFunc("GET /v1/nodes", s.guard(s.handleNodes))
+	mux.HandleFunc("GET /v1/control", s.guard(s.handleControl))
+	mux.HandleFunc("GET /v1/connect", s.guard(s.handleConnect))
+	mux.HandleFunc("GET /v1/accept", s.guard(s.handleAccept))
+	return mux
+}
+
+func (s *Server) clientIP(r *http.Request) string {
+	if s.cfg.TrustedProxy {
+		if ip := r.Header.Get("CF-Connecting-IP"); ip != "" {
+			return ip
+		}
+	}
+	return r.RemoteAddr
+}
+
+func (s *Server) latest() string {
+	if s.Latest == nil {
+		return ""
+	}
+	return s.Latest()
+}
+
+func writeErr(w http.ResponseWriter, status int, code, msg string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(map[string]any{"code": code, "message": msg, "proto": Proto, "minProto": MinProto})
+}
+
+// guard 校验令牌和协议版本。令牌只从请求头读取，不放 URL。
+func (s *Server) guard(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || subtle.ConstantTimeCompare([]byte(tok), []byte(s.cfg.Token)) != 1 {
+			s.log.Warn("令牌错误", "ip", s.clientIP(r), "path", r.URL.Path)
+			writeErr(w, http.StatusUnauthorized, "UNAUTHORIZED", "令牌不正确")
+			return
+		}
+		p, err := strconv.Atoi(r.Header.Get(HeaderProto))
+		if err != nil || p < MinProto || p > Proto {
+			who := "Agent"
+			if err == nil && p > Proto {
+				who = "Relay"
+			}
+			writeErr(w, http.StatusUpgradeRequired, "PROTO_UNSUPPORTED", "协议版本不兼容，请先更新 "+who)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	online := make([]map[string]any, 0, len(s.nodes))
+	for _, n := range s.nodes {
+		online = append(online, map[string]any{"id": n.id, "since": n.since, "version": n.version})
+	}
+	s.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	json.NewEncoder(w).Encode(map[string]any{"version": s.Version, "latest": s.latest(), "proto": Proto, "nodes": online})
+}
+
+func validID(id string) bool {
+	if len(id) < 4 || len(id) > 64 {
+		return false
+	}
+	for _, c := range id {
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// keepalive 定时发 ping，超时无响应就取消连接。需要另有协程在读这条连接。
+func keepalive(ctx context.Context, cancel context.CancelFunc, c *websocket.Conn) {
+	t := time.NewTicker(pingInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			pctx, pc := context.WithTimeout(ctx, pingTimeout)
+			err := c.Ping(pctx)
+			pc()
+			if err != nil {
+				cancel()
+				return
+			}
+		}
+	}
+}
+
+// handleControl 是出口节点的长连接：上报在线、接收"有人要连你"的通知。
+func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
+	id := r.Header.Get(HeaderNode)
+	if !validID(id) {
+		writeErr(w, http.StatusBadRequest, "BAD_REQUEST", "节点 ID 无效")
+		return
+	}
+	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true, CompressionMode: websocket.CompressionDisabled})
+	if err != nil {
+		return
+	}
+	defer c.CloseNow()
+	c.SetReadLimit(4096)
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	n := &node{id: id, conn: c, cancel: cancel, since: time.Now()}
+	s.mu.Lock()
+	if old := s.nodes[id]; old != nil {
+		old.cancel() // 同一节点重复上线，新连接顶替旧连接
+	}
+	s.nodes[id] = n
+	s.mu.Unlock()
+	s.log.Info("节点上线", "node", id, "ip", s.clientIP(r))
+	defer func() {
+		s.mu.Lock()
+		if s.nodes[id] == n {
+			delete(s.nodes, id)
+		}
+		s.mu.Unlock()
+		s.log.Info("节点下线", "node", id)
+	}()
+
+	hello, _ := json.Marshal(map[string]any{"t": "hello", "proto": Proto, "version": s.Version, "latest": s.latest()})
+	if c.Write(ctx, websocket.MessageText, hello) != nil {
+		return
+	}
+	go keepalive(ctx, cancel, c)
+	for {
+		_, data, err := c.Read(ctx)
+		if err != nil {
+			return
+		}
+		var m struct {
+			T       string `json:"t"`
+			Conn    string `json:"conn"`
+			Version string `json:"version"`
+		}
+		if json.Unmarshal(data, &m) != nil {
+			continue
+		}
+		switch m.T {
+		case "hello":
+			s.mu.Lock()
+			n.version = m.Version
+			s.mu.Unlock()
+		case "reject":
+			s.mu.Lock()
+			if p := s.waiting[m.Conn]; p != nil && p.nodeID == id {
+				delete(s.waiting, m.Conn)
+				close(p.ready)
+			}
+			s.mu.Unlock()
+		}
+	}
+}
+
+// handleConnect 由发起端调用：通知目标节点拨入，然后把两条连接对接。
+func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
+	nodeID := r.URL.Query().Get("node")
+	s.mu.Lock()
+	n := s.nodes[nodeID]
+	s.mu.Unlock()
+	if n == nil {
+		writeErr(w, http.StatusNotFound, "NODE_OFFLINE", "出口节点不在线")
+		return
+	}
+	if int(s.active.Add(1)) > s.cfg.MaxConnections {
+		s.active.Add(-1)
+		writeErr(w, http.StatusTooManyRequests, "RELAY_BUSY", "中继连接数已达上限")
+		return
+	}
+	defer s.active.Add(-1)
+
+	a, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true, CompressionMode: websocket.CompressionDisabled})
+	if err != nil {
+		return
+	}
+	defer a.CloseNow()
+
+	idb := make([]byte, 16)
+	rand.Read(idb)
+	connID := hex.EncodeToString(idb)
+	p := &pairing{nodeID: nodeID, ready: make(chan *websocket.Conn, 1), done: make(chan struct{})}
+	s.mu.Lock()
+	s.waiting[connID] = p
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.waiting, connID)
+		s.mu.Unlock()
+		close(p.done)
+	}()
+
+	msg, _ := json.Marshal(map[string]any{"t": "incoming", "conn": connID})
+	wctx, wc := context.WithTimeout(r.Context(), 5*time.Second)
+	err = n.conn.Write(wctx, websocket.MessageText, msg)
+	wc()
+	if err != nil {
+		a.Close(websocket.StatusCode(4404), "NODE_OFFLINE")
+		return
+	}
+	var b *websocket.Conn
+	select {
+	case b = <-p.ready:
+	case <-time.After(pairTimeout):
+	case <-r.Context().Done():
+		return
+	}
+	if b == nil {
+		a.Close(websocket.StatusCode(4408), "NODE_NO_ANSWER")
+		return
+	}
+	s.log.Info("连接已对接", "node", nodeID, "ip", s.clientIP(r))
+	start := time.Now()
+	up, down := s.pipe(r.Context(), a, b)
+	s.log.Info("连接结束", "node", nodeID, "seconds", int(time.Since(start).Seconds()), "bytes_to_node", up, "bytes_from_node", down)
+}
+
+// handleAccept 由出口节点调用，带上通知里的连接 ID。
+func (s *Server) handleAccept(w http.ResponseWriter, r *http.Request) {
+	connID := r.URL.Query().Get("conn")
+	s.mu.Lock()
+	p := s.waiting[connID]
+	if p != nil && p.nodeID != r.Header.Get(HeaderNode) {
+		p = nil
+	}
+	delete(s.waiting, connID)
+	s.mu.Unlock()
+	if p == nil {
+		writeErr(w, http.StatusNotFound, "CONN_GONE", "连接不存在或已超时")
+		return
+	}
+	b, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true, CompressionMode: websocket.CompressionDisabled})
+	if err != nil {
+		close(p.ready)
+		return
+	}
+	p.ready <- b
+	// 这条连接由 handleConnect 那边转发，这里等到转发结束再返回。
+	select {
+	case <-p.done:
+	case <-r.Context().Done():
+	}
+	b.CloseNow()
+}
+
+// pipe 在两条连接之间原样转发二进制帧，任一端关闭则另一端也关闭。
+// 返回两个方向转发的字节数。
+func (s *Server) pipe(parent context.Context, a, b *websocket.Conn) (aToB, bToA int64) {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	a.SetReadLimit(1 << 20)
+	b.SetReadLimit(1 << 20)
+	var lastActive atomic.Int64
+	lastActive.Store(time.Now().UnixNano())
+
+	copyFrames := func(dst, src *websocket.Conn, n *int64) {
+		defer cancel()
+		for {
+			typ, data, err := src.Read(ctx)
+			if err != nil {
+				return
+			}
+			if typ != websocket.MessageBinary {
+				continue
+			}
+			lastActive.Store(time.Now().UnixNano())
+			wctx, wc := context.WithTimeout(ctx, 30*time.Second)
+			err = dst.Write(wctx, websocket.MessageBinary, data)
+			wc()
+			if err != nil {
+				return
+			}
+			atomic.AddInt64(n, int64(len(data)))
+		}
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); copyFrames(b, a, &aToB) }()
+	go func() { defer wg.Done(); copyFrames(a, b, &bToA) }()
+	go keepalive(ctx, cancel, a)
+	go keepalive(ctx, cancel, b)
+	go func() {
+		t := time.NewTicker(min(30*time.Second, s.cfg.IdleTimeout/2))
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if time.Since(time.Unix(0, lastActive.Load())) > s.cfg.IdleTimeout {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	<-ctx.Done()
+	a.CloseNow()
+	b.CloseNow()
+	wg.Wait()
+	return atomic.LoadInt64(&aToB), atomic.LoadInt64(&bToA)
+}

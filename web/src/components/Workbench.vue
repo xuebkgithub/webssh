@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
-import { api, ApiError, type Asset, type Folder, type Status } from '../api'
+import { api, ApiError, type Asset, type ConnectStep, type Folder, type NodeInfo, type PathChoice, type Status } from '../api'
 import AssetDialog from './AssetDialog.vue'
 import LoginForm from './LoginForm.vue'
+import NodesDialog from './NodesDialog.vue'
 import SettingsDialog from './SettingsDialog.vue'
 import TerminalPane, { type PaneState } from './TerminalPane.vue'
 
@@ -14,6 +15,7 @@ interface Tab {
   assetId: string
   title: string
   path: string
+  pathName: string
   state: PaneState
   detail: string
 }
@@ -33,8 +35,16 @@ const stage = ref<HTMLElement>()
 
 const editing = ref<Asset | null | undefined>(undefined) // undefined 关闭，null 新建
 const showSettings = ref(false)
-const hostKeyPrompt = ref<{ asset: Asset; fingerprint: string; hostKey: string } | null>(null)
-const failure = ref<{ asset: Asset; code: string; message: string } | null>(null)
+const showNodes = ref(false)
+const nodes = ref<NodeInfo[]>([])
+const hostKeyPrompt = ref<{
+  asset: Asset
+  fingerprint: string
+  path: string
+  pathName: string
+  choices: PathChoice[]
+} | null>(null)
+const failure = ref<{ asset: Asset; code: string; message: string; steps: ConnectStep[] } | null>(null)
 
 function flash(msg: string) {
   notice.value = msg
@@ -59,6 +69,17 @@ async function load() {
   } catch (e) {
     report(e)
   }
+  loadNodes()
+}
+
+// 节点名单只用来显示名称和在线状态，取不到不影响别的功能。
+async function loadNodes() {
+  if (!props.status.unlocked) return
+  try {
+    nodes.value = (await api.nodes()).nodes
+  } catch {
+    /* 忽略 */
+  }
 }
 
 async function loadSessions() {
@@ -66,7 +87,7 @@ async function loadSessions() {
     const { sessions } = await api.sessions()
     for (const s of sessions) {
       if (!tabs.value.some((t) => t.id === s.id)) {
-        tabs.value.push({ id: s.id, assetId: s.assetId, title: s.title, path: s.path, state: 'connecting', detail: '' })
+        tabs.value.push({ id: s.id, assetId: s.assetId, title: s.title, path: s.path, pathName: s.pathName ?? '', state: 'connecting', detail: '' })
       }
     }
     if (!activeTab.value && tabs.value.length) activeTab.value = tabs.value[0].id
@@ -116,25 +137,42 @@ function estimateSize() {
   }
 }
 
-async function connect(asset: Asset, acceptHostKey?: string) {
+async function connect(asset: Asset, acceptHostKey?: string, path?: string) {
   if (connecting.value) return
   connecting.value = asset.id
   failure.value = null
   try {
     const { cols, rows } = estimateSize()
-    const { session, warning } = await api.openSession(asset.id, cols, rows, acceptHostKey)
-    tabs.value.push({ id: session.id, assetId: asset.id, title: session.title, path: session.path, state: 'connecting', detail: '' })
+    const { session, warning } = await api.openSession(asset.id, cols, rows, acceptHostKey, path)
+    tabs.value.push({
+      id: session.id,
+      assetId: asset.id,
+      title: session.title,
+      path: session.path,
+      pathName: session.pathName ?? '',
+      state: 'connecting',
+      detail: '',
+    })
     activeTab.value = session.id
     if (warning) flash(warning)
-    if (acceptHostKey) load()
+    // 主机公钥或自动找到的出口节点可能刚写回条目。
+    if (acceptHostKey || (session.path !== 'direct' && !asset.exitNode)) load()
   } catch (e) {
     const err = e as ApiError
     if (err.code === 'HOST_KEY_UNKNOWN') {
-      hostKeyPrompt.value = { asset, fingerprint: String(err.data.fingerprint), hostKey: String(err.data.hostKey ?? '') }
+      hostKeyPrompt.value = {
+        asset,
+        fingerprint: String(err.data.fingerprint),
+        path: String(err.data.path ?? 'direct'),
+        pathName: String(err.data.pathName ?? '直连'),
+        // 改选路径后重新取指纹时，沿用第一次给出的可选路径。
+        choices: (err.data.paths as PathChoice[] | undefined) ?? hostKeyPrompt.value?.choices ?? [],
+      }
     } else if (err.code === 'UNAUTHORIZED' || err.code === 'VAULT_LOCKED') {
       emit('refresh')
     } else {
-      failure.value = { asset, code: err.code, message: err.message }
+      hostKeyPrompt.value = null
+      failure.value = { asset, code: err.code, message: err.message, steps: (err.data.steps as ConnectStep[] | undefined) ?? [] }
     }
   } finally {
     connecting.value = ''
@@ -145,7 +183,19 @@ function acceptHostKey() {
   const p = hostKeyPrompt.value
   if (!p) return
   hostKeyPrompt.value = null
-  connect(p.asset, p.fingerprint)
+  connect(p.asset, p.fingerprint, p.path)
+}
+
+// 首次连接时改选路径：按新路径重新取一次指纹，不发送凭据。
+function choosePath(path: string) {
+  const p = hostKeyPrompt.value
+  if (!p || path === p.path) return
+  connect(p.asset, undefined, path)
+}
+
+function retry() {
+  const f = failure.value
+  if (f) connect(f.asset)
 }
 
 async function closeTab(tab: Tab) {
@@ -170,9 +220,20 @@ function reconnect(tab: Tab) {
   connect(asset)
 }
 
-function pathLabel(path: string) {
-  return path === 'direct' ? '直连' : `经 ${path}`
+function pathLabel(t: Tab) {
+  if (t.path === 'direct') return '直连'
+  return `经 ${t.pathName || nodes.value.find((n) => n.id === t.path)?.name || t.path}`
 }
+
+const relayHint = computed(() => {
+  const r = props.status.relay
+  if (!r?.configured) return null
+  if (!r.connected) return { cls: 'warn', text: '● Relay 连不上', title: r.error ?? '' }
+  if (r.exit?.needsReenroll) return { cls: 'warn', text: '● 本机出口需重新登记', title: '' }
+  if (r.exit && !r.exit.connected) return { cls: 'warn', text: '● 本机出口未上线', title: r.exit.error ?? '' }
+  const exit = r.exit ? ` · 本机出口在线${r.exit.tunnels ? `（${r.exit.tunnels} 条隧道）` : ''}` : ''
+  return { cls: 'ok', text: `● Relay 已连通${exit}`, title: `在线节点 ${r.nodesOnline ?? 0} 个` }
+})
 
 async function sync() {
   syncing.value = true
@@ -245,6 +306,7 @@ const lastSync = computed(() => {
         <button class="ghost" title="从 Vaultwarden 同步" :disabled="syncing || !status.unlocked" @click="sync">
           {{ syncing ? '同步中' : '同步' }}
         </button>
+        <button class="ghost" title="出口节点与 Relay" :disabled="!status.unlocked" @click="showNodes = true">节点</button>
         <button class="ghost" title="设置" @click="showSettings = true">设置</button>
         <button class="ghost" title="锁定保险库" @click="lock">锁定</button>
       </header>
@@ -304,7 +366,7 @@ const lastSync = computed(() => {
         >
           <span class="dot" :class="t.state" />
           <span class="title">{{ t.title }}</span>
-          <span class="path">{{ pathLabel(t.path) }}</span>
+          <span class="path" :class="{ relay: t.path !== 'direct' }">{{ pathLabel(t) }}</span>
           <button class="ghost mini" title="关闭会话" @click.stop="closeTab(t)">×</button>
         </div>
       </div>
@@ -315,7 +377,6 @@ const lastSync = computed(() => {
             :session-id="t.id"
             :active="t.id === activeTab"
             @state="(s, d) => ((t.state = s), (t.detail = d))"
-            @status="(p) => (t.path = p)"
           >
             <template #banner-actions>
               <button v-if="t.state === 'exited' || t.state === 'lost'" @click="reconnect(t)">重新连接</button>
@@ -331,6 +392,8 @@ const lastSync = computed(() => {
       <footer class="statusbar">
         <span :class="status.online ? 'ok' : 'warn'">{{ status.online ? '● 在线' : '● 离线（只读）' }}</span>
         <span>上次同步 {{ lastSync }}</span>
+        <a v-if="relayHint" href="#" :class="relayHint.cls" :title="relayHint.title" @click.prevent="showNodes = true">{{ relayHint.text }}</a>
+        <a v-if="status.relay?.updateAvailable" href="#" class="upd" @click.prevent="showNodes = true">Relay 有新版本 {{ status.relay.latest }}</a>
         <span v-if="unreachable" class="error">连不上 Agent</span>
         <span v-if="notice" class="warn notice">{{ notice }}</span>
         <span class="spacer" />
@@ -348,6 +411,7 @@ const lastSync = computed(() => {
       :asset="editing"
       :folders="folders"
       :online="status.online"
+      :nodes="nodes"
       @close="editing = undefined"
       @saved="onSaved"
     />
@@ -359,6 +423,13 @@ const lastSync = computed(() => {
       @changed="emit('refresh')"
     />
 
+    <NodesDialog
+      v-if="showNodes"
+      :online="status.online"
+      @close="((showNodes = false), loadNodes())"
+      @changed="emit('refresh')"
+    />
+
     <div v-if="hostKeyPrompt" class="backdrop">
       <div class="dialog" role="alertdialog">
         <h2>首次连接：确认主机指纹</h2>
@@ -367,10 +438,25 @@ const lastSync = computed(() => {
           请核对下面的指纹与主机上的一致。确认前不会发送密码或私钥。
         </p>
         <p class="mono fp">{{ hostKeyPrompt.fingerprint }}</p>
+        <p class="route">
+          这是<strong>{{ hostKeyPrompt.pathName }}</strong>看到的主机。
+          <template v-if="hostKeyPrompt.choices.length > 1">
+            改用：
+            <button
+              v-for="c in hostKeyPrompt.choices.filter((c) => c.path !== hostKeyPrompt!.path)"
+              :key="c.path"
+              class="mini"
+              :disabled="!!connecting"
+              @click="choosePath(c.path)"
+            >
+              {{ c.name }}
+            </button>
+          </template>
+        </p>
         <p class="hint">在主机上执行 <code>for f in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf $f; done</code> 会列出它的几个指纹，其中一个应与上面相同。确认后公钥会保存到保险库。</p>
         <div class="actions">
           <button @click="hostKeyPrompt = null">取消</button>
-          <button class="primary" @click="acceptHostKey">指纹一致，信任并连接</button>
+          <button class="primary" :disabled="!!connecting" @click="acceptHostKey">指纹一致，信任并连接</button>
         </div>
       </div>
     </div>
@@ -384,10 +470,16 @@ const lastSync = computed(() => {
           确认是主机自己换了密钥后，在资产的编辑界面里勾选"不再信任"，再重新连接。
         </p>
         <p class="hint">
-          {{ failure.asset.username }}@{{ failure.asset.host }}:{{ failure.asset.port }} · 直连 · 错误码 {{ failure.code }}
+          {{ failure.asset.username }}@{{ failure.asset.host }}:{{ failure.asset.port }} · 错误码 {{ failure.code }}
         </p>
+        <ol v-if="failure.steps.length" class="steps">
+          <li v-for="(st, i) in failure.steps" :key="i" :class="st.ok ? 'ok' : 'bad'">
+            <strong>{{ st.name }}</strong>：{{ st.message }}
+          </li>
+        </ol>
         <div class="actions">
           <button @click="((editing = failure.asset), (failure = null))">编辑资产</button>
+          <button @click="retry">重试</button>
           <button class="primary" @click="failure = null">知道了</button>
         </div>
       </div>
@@ -436,6 +528,15 @@ li.empty { color: var(--muted); font-size: 12px; }
 .tab { display: flex; align-items: center; gap: 8px; padding: 7px 6px 7px 12px; border-right: 1px solid var(--line); cursor: pointer; white-space: nowrap; color: var(--muted); }
 .tab.active { background: var(--bg); color: var(--text); box-shadow: inset 0 2px 0 var(--accent); }
 .tab .path { font-size: 11px; padding: 0 6px; border: 1px solid var(--line); border-radius: 999px; }
+.tab .path.relay { border-color: var(--accent); color: var(--accent); }
+.route { font-size: 13px; }
+.route .mini { margin-left: 6px; }
+.steps { margin: 0 0 12px; padding-left: 20px; font-size: 13px; }
+.steps li { margin: 3px 0; list-style: decimal; display: list-item; padding: 0; cursor: auto; }
+.steps li:hover { background: none; }
+.steps .bad { color: var(--warn); }
+.steps .ok { color: var(--ok); }
+.statusbar a.ok, .statusbar a.warn { text-decoration: none; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
 .dot.open { background: var(--ok); }
 .dot.connecting { background: var(--warn); }

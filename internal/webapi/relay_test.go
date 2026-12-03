@@ -1,0 +1,304 @@
+package webapi
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"net/http"
+
+	"golang.org/x/crypto/ssh"
+
+	"github.com/xuebkgithub/webssh/internal/config"
+	"github.com/xuebkgithub/webssh/internal/relay"
+	"github.com/xuebkgithub/webssh/internal/sshx"
+	"github.com/xuebkgithub/webssh/internal/sshx/sshtest"
+	"github.com/xuebkgithub/webssh/internal/vault/vaulttest"
+)
+
+func harnessAt(t *testing.T, dir string) *harness {
+	t.Helper()
+	cfg, err := config.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := New(cfg, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	api.Version = "test"
+	api.Start()
+	ts := httptest.NewServer(api.Handler())
+	t.Cleanup(func() { ts.Close(); api.Close() })
+	jar, _ := cookiejar.New(nil)
+	return &harness{t: t, api: api, ts: ts, http: &http.Client{Jar: jar, Timeout: 60 * time.Second}}
+}
+
+func eventually(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for i := 0; i < 200; i++ {
+		if ok() {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("等待超时: " + what)
+}
+
+func unreachable(context.Context, string, time.Duration) (net.Conn, error) {
+	return nil, fmt.Errorf("%w: 模拟不在同一网络", sshx.ErrUnreachable)
+}
+
+func assetByID(h *harness, id string) map[string]any {
+	for _, a := range h.must("GET", "/assets", nil)["assets"].([]any) {
+		if m := a.(map[string]any); m["id"] == id {
+			return m
+		}
+	}
+	h.t.Fatalf("找不到资产 %s", id)
+	return nil
+}
+
+// 两台 Agent 用同一个账号：home 登记为出口节点，away 经 Relay 连到只有 home 能到的主机。
+func TestRelayEndToEnd(t *testing.T) {
+	base := vaulttest.LocalServer(t)
+	const password = "master password 中继"
+	email := vaulttest.Register(t, base, password)
+	sshd := sshtest.Start(t, "host-pw", nil)
+	host, portStr, _ := strings.Cut(sshd.Addr, ":")
+	var port int
+	fmt.Sscan(portStr, &port)
+	fp := ssh.FingerprintSHA256(sshd.HostKey.PublicKey())
+
+	const token = "relay-token-0123456789"
+	rs := relay.New(relay.Config{Token: token}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	rs.Version = "0.1.0"
+	rs.Latest = func() string { return "0.2.0" }
+	rts := httptest.NewUnstartedServer(rs.Handler())
+	tracked := &trackingListener{Listener: rts.Listener}
+	rts.Listener = tracked
+	rts.Start()
+	defer rts.Close()
+	relayURL := "ws" + strings.TrimPrefix(rts.URL, "http")
+
+	homeDir := t.TempDir()
+	home, away := harnessAt(t, homeDir), harnessAt(t, t.TempDir())
+	for _, h := range []*harness{home, away} {
+		h.must("POST", "/setup", map[string]any{"serverUrl": base, "email": email})
+		h.must("POST", "/login", map[string]any{"password": password})
+	}
+
+	// 没配置 Relay 时不能登记；令牌不对的设置不会被保存。
+	home.expect("POST", "/nodes/enroll", map[string]any{"name": "家里"}, 409, "RELAY_UNAVAILABLE")
+	home.expect("PUT", "/relay", map[string]any{"url": relayURL, "token": "wrong-token-000000"}, 502, "RELAY_UNAVAILABLE")
+	home.expect("PUT", "/relay", map[string]any{"url": "ftp://x", "token": token}, 400, "BAD_REQUEST")
+	home.must("PUT", "/relay", map[string]any{"url": rts.URL, "token": token})
+	got := home.must("GET", "/relay", nil)
+	if got["url"] != relayURL || got["tokenSet"] != true || strings.Contains(fmt.Sprint(got), token) {
+		t.Fatalf("Relay 设置: %v", got)
+	}
+
+	// 登记出口节点：本机留下节点文件，保险库里多一个节点。
+	enrolled := home.must("POST", "/nodes/enroll", map[string]any{"name": "家里"})
+	nodeID := enrolled["node"].(map[string]any)["id"].(string)
+	if fi, err := os.Stat(filepath.Join(homeDir, "node.json")); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("节点文件: %v %v", fi, err)
+	}
+	local, _ := os.ReadFile(filepath.Join(homeDir, "node.json"))
+	if strings.Contains(string(local), "host-pw") || strings.Contains(string(local), password) {
+		t.Fatal("节点文件里不应有任何凭据")
+	}
+	away.must("POST", "/sync", nil)
+	eventually(t, "节点上线", func() bool {
+		nodes := away.must("GET", "/nodes", nil)
+		list := nodes["nodes"].([]any)
+		return len(list) == 1 && list[0].(map[string]any)["online"] == true && list[0].(map[string]any)["self"] == false
+	})
+	st := away.must("GET", "/status", nil)["relay"].(map[string]any)
+	if st["configured"] != true || st["connected"] != true || st["updateAvailable"] != true {
+		t.Fatalf("状态里的 Relay: %v", st)
+	}
+	if self := home.must("GET", "/nodes", nil)["nodes"].([]any)[0].(map[string]any); self["self"] != true {
+		t.Fatalf("home 应认出自己: %v", self)
+	}
+
+	// away 所在的网络到不了目标主机。
+	away.api.dialDirect = unreachable
+	mk := func(name, route string) string {
+		return away.must("POST", "/assets", map[string]any{"name": name, "host": host, "port": port,
+			"username": "u", "password": "host-pw", "route": route})["id"].(string)
+	}
+
+	// B01 + B07：自动路由，直连不通，经出口节点；首次连接确认指纹，节点被记回条目。
+	id := mk("内网主机", "auto")
+	unknown := away.expect("POST", "/sessions", map[string]any{"assetId": id}, 409, "HOST_KEY_UNKNOWN")
+	if unknown["fingerprint"] != fp || unknown["path"] != nodeID || unknown["pathName"] != "经 家里" {
+		t.Fatalf("%v", unknown)
+	}
+	if sshd.AuthAttempts.Load() != 0 {
+		t.Fatal("确认指纹前不应发送凭据")
+	}
+	res := away.must("POST", "/sessions", map[string]any{"assetId": id, "cols": 80, "rows": 24, "acceptHostKey": fp, "path": nodeID})
+	sess := res["session"].(map[string]any)
+	if sess["path"] != nodeID || sess["pathName"] != "家里" {
+		t.Fatalf("会话路径: %v", sess)
+	}
+	ws := away.stream(sess["id"].(string))
+	send(t, ws, "via relay\n")
+	_, msgs := readUntil(t, ws, "echo:via relay")
+	if msgs[0]["path"] != nodeID {
+		t.Fatalf("status: %v", msgs)
+	}
+	if a := assetByID(away, id); a["exitNode"] != nodeID || a["hostKey"] == "" {
+		t.Fatalf("出口节点和主机公钥应写回条目: %v", a)
+	}
+	if away.api.ActiveTunnels() != 1 || home.api.ActiveTunnels() != 1 {
+		t.Fatalf("隧道数: away=%d home=%d", away.api.ActiveTunnels(), home.api.ActiveTunnels())
+	}
+
+	// 第二条会话复用同一条隧道，步骤里能看到先试直连、再走节点。
+	away.api.paths.forget(id)
+	res = away.must("POST", "/sessions", map[string]any{"assetId": id})
+	steps := res["steps"].([]any)
+	if len(steps) != 2 || steps[0].(map[string]any)["ok"] != false || steps[1].(map[string]any)["ok"] != true {
+		t.Fatalf("步骤: %v", steps)
+	}
+	if away.api.ActiveTunnels() != 1 {
+		t.Fatal("应复用隧道")
+	}
+
+	// B02：回到同一网络后自动改为直连。
+	away.api.dialDirect = sshx.DialTCP
+	away.api.paths.forget(id)
+	res = away.must("POST", "/sessions", map[string]any{"assetId": id})
+	if p := res["session"].(map[string]any)["path"]; p != "direct" {
+		t.Fatalf("同一网络应直连: %v", p)
+	}
+
+	// B06：当前网络里同一地址上是另一台主机 → 指纹不一致，自动改走出口节点，不向冒牌主机发送凭据。
+	impostor := sshtest.Start(t, "host-pw", nil)
+	away.api.dialDirect = func(ctx context.Context, _ string, d time.Duration) (net.Conn, error) {
+		return sshx.DialTCP(ctx, impostor.Addr, d)
+	}
+	away.api.paths.forget(id)
+	res = away.must("POST", "/sessions", map[string]any{"assetId": id})
+	if p := res["session"].(map[string]any)["path"]; p != nodeID {
+		t.Fatalf("指纹不一致时应改走出口节点: %v", p)
+	}
+	if impostor.AuthAttempts.Load() != 0 {
+		t.Fatal("不应向指纹不一致的主机发送凭据")
+	}
+	// 只许直连的资产：没有别的路可走，停止并告警。
+	h := away.must("PATCH", "/assets/"+id, map[string]any{"route": "direct"})
+	_ = h
+	away.expect("POST", "/sessions", map[string]any{"assetId": id}, 409, "HOST_KEY_MISMATCH")
+	if impostor.AuthAttempts.Load() != 0 {
+		t.Fatal("不应向指纹不一致的主机发送凭据")
+	}
+
+	// 只经出口节点的资产不做直连探测。
+	only := mk("只走中继", "relay")
+	calls := 0
+	away.api.dialDirect = func(context.Context, string, time.Duration) (net.Conn, error) {
+		calls++
+		return unreachable(nil, "", 0)
+	}
+	away.expect("POST", "/sessions", map[string]any{"assetId": only}, 409, "HOST_KEY_UNKNOWN")
+	if calls != 0 {
+		t.Fatal("route=relay 不应尝试直连")
+	}
+
+	// 密码错误：立即停止，不换路径重试。
+	bad := away.must("POST", "/assets", map[string]any{"name": "密码错", "host": host, "port": port,
+		"username": "u", "password": "nope", "hostKey": sshx.FormatHostKey(sshd.HostKey.PublicKey())})["id"].(string)
+	before := sshd.AuthAttempts.Load()
+	away.expect("POST", "/sessions", map[string]any{"assetId": bad}, 502, "AUTH_FAILED")
+	if n := sshd.AuthAttempts.Load() - before; n != 1 {
+		t.Fatalf("认证尝试 %d 次，应为 1 次", n)
+	}
+
+	// B05：出口节点重启后不输入主密码自动上线。
+	home.ts.Close()
+	home.api.Close()
+	eventually(t, "节点下线", func() bool {
+		return away.must("GET", "/nodes", nil)["nodes"].([]any)[0].(map[string]any)["online"] == false
+	})
+	away.api.dialDirect = unreachable
+	offline := away.expect("POST", "/sessions", map[string]any{"assetId": only, "acceptHostKey": fp, "path": nodeID}, 502, "NODE_OFFLINE")
+	if offline["steps"] == nil {
+		t.Fatalf("失败时应带诊断步骤: %v", offline)
+	}
+	home2 := harnessAt(t, homeDir)
+	if home2.must("GET", "/status", nil)["unlocked"] != false {
+		t.Fatal("重启后的出口节点应处于未解锁状态")
+	}
+	eventually(t, "节点重新上线", func() bool {
+		return away.must("GET", "/nodes", nil)["nodes"].([]any)[0].(map[string]any)["online"] == true
+	})
+	res = away.must("POST", "/sessions", map[string]any{"assetId": only, "acceptHostKey": fp, "path": nodeID})
+	ws2 := away.stream(res["session"].(map[string]any)["id"].(string))
+	send(t, ws2, "after restart\n")
+	readUntil(t, ws2, "echo:after restart")
+
+	// B09：Relay 重启（所有连接被掐断）→ 中继终端收到断开通知；出口节点自动重连；重新连接即可恢复。
+	tracked.killAll()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for {
+		_, data, err := ws2.Read(ctx)
+		if err != nil {
+			t.Fatalf("没有收到断开通知: %v", err)
+		}
+		if strings.Contains(string(data), `"t":"exit"`) {
+			break
+		}
+	}
+	eventually(t, "出口节点重连", func() bool {
+		n := away.must("GET", "/nodes", nil)["nodes"].([]any)[0].(map[string]any)
+		return n["online"] == true && away.api.ActiveTunnels() == 0
+	})
+	res = away.must("POST", "/sessions", map[string]any{"assetId": only})
+	ws3 := away.stream(res["session"].(map[string]any)["id"].(string))
+	send(t, ws3, "reconnected\n")
+	readUntil(t, ws3, "echo:reconnected")
+
+	// 移除节点。
+	away.must("DELETE", "/nodes/"+nodeID, nil)
+	if n := away.must("GET", "/nodes", nil)["nodes"].([]any); len(n) != 0 {
+		t.Fatalf("节点应已移除: %v", n)
+	}
+	away.expect("POST", "/sessions", map[string]any{"assetId": only, "acceptHostKey": fp, "path": nodeID}, 502, "NODE_OFFLINE")
+}
+
+// trackingListener 记下所有接入的连接，用来模拟 Relay 重启时连接全部中断。
+type trackingListener struct {
+	net.Listener
+	mu    sync.Mutex
+	conns []net.Conn
+}
+
+func (l *trackingListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err == nil {
+		l.mu.Lock()
+		l.conns = append(l.conns, c)
+		l.mu.Unlock()
+	}
+	return c, err
+}
+
+func (l *trackingListener) killAll() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, c := range l.conns {
+		c.Close()
+	}
+	l.conns = nil
+}

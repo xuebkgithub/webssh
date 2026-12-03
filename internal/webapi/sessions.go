@@ -40,6 +40,8 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) err
 		Cols          int    `json:"cols"`
 		Rows          int    `json:"rows"`
 		AcceptHostKey string `json:"acceptHostKey"`
+		// Path 指定路径："direct" 或出口节点 ID。为空时按资产的路由设置自动选择。
+		Path string `json:"path"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		return err
@@ -55,29 +57,21 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) err
 	if !ok {
 		return vault.ErrNotFound
 	}
-	if a.Route == asset.RouteRelay {
-		return &apiError{Status: http.StatusNotImplemented, Code: "RELAY_UNAVAILABLE", Message: "这条资产指定经出口节点连接，中继功能尚未实现"}
-	}
 	known := a.HostKey
 	if known == "" {
 		known = s.hostKeys.get(a.ID)
 	}
-
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
-	conn, err := sshx.DialTCP(ctx, a.Addr(), 10*time.Second)
-	if err != nil {
-		return err
-	}
-	target := sshx.Target{User: a.Username, Password: a.Password, PrivateKey: a.PrivateKey,
-		Passphrase: a.Passphrase, KnownHostKey: known}
+	accept := ""
 	if known == "" {
-		target.AcceptFingerprint = in.AcceptHostKey
+		accept = in.AcceptHostKey
 	}
-	client, presented, err := sshx.Connect(ctx, conn, a.Addr(), target)
+	res, err := s.connectAsset(ctx, a, known, accept, in.Path)
 	if err != nil {
 		return err
 	}
+	client, presented := res.client, res.presented
 	shell, err := sshx.StartShell(client, in.Cols, in.Rows)
 	if err != nil {
 		client.Close()
@@ -85,22 +79,35 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) err
 	}
 
 	var warning string
-	if known == "" {
-		// 刚确认的公钥：先记在本机，再写回保险库；写不回去（离线等）就留到下次同步。
-		s.hostKeys.set(a.ID, presented)
-		it.SetField(asset.FieldHostKey, presented, vault.FieldText)
+	// 自动找到的出口节点记回条目，下次不用再逐个探测。
+	learnedNode := res.node != "" && a.ExitNode == ""
+	if known == "" || learnedNode {
+		if known == "" {
+			// 刚确认的公钥：先记在本机，再写回保险库；写不回去（离线等）就留到下次同步。
+			s.hostKeys.set(a.ID, presented)
+			it.SetField(asset.FieldHostKey, presented, vault.FieldText)
+		}
+		if learnedNode {
+			it.SetField(asset.FieldExitNode, res.node, vault.FieldText)
+		}
 		sctx, scancel := context.WithTimeout(context.Background(), 20*time.Second)
 		if _, err := v.SaveItem(sctx, it); err != nil {
-			warning = "主机公钥已记在本机，联网同步后会写回保险库"
-			s.log.Warn("主机公钥暂时无法写回保险库", "asset", a.ID, "err", err)
-		} else {
+			if known == "" {
+				warning = "主机公钥已记在本机，联网同步后会写回保险库"
+			}
+			s.log.Warn("主机公钥或出口节点暂时无法写回保险库", "asset", a.ID, "err", err)
+		} else if known == "" {
 			s.hostKeys.set(a.ID, "")
 		}
 		scancel()
 	}
 
-	sess := s.sessions.Add(shell, session.Meta{AssetID: a.ID, Title: a.Name, Path: "direct", Cols: in.Cols, Rows: in.Rows})
-	out := map[string]any{"session": sess.Info()}
+	path := "direct"
+	if res.node != "" {
+		path = res.node
+	}
+	sess := s.sessions.Add(shell, session.Meta{AssetID: a.ID, Title: a.Name, Path: path, PathName: res.nodeName, Cols: in.Cols, Rows: in.Rows})
+	out := map[string]any{"session": sess.Info(), "steps": res.steps}
 	if warning != "" {
 		out["warning"] = warning
 	}

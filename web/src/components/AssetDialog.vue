@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, reactive, ref } from 'vue'
-import { api, ApiError, type Asset, type AssetInput, type Folder } from '../api'
+import { api, ApiError, type Asset, type AssetInput, type Folder, type NodeInfo } from '../api'
 
-const props = defineProps<{ asset: Asset | null; folders: Folder[]; online: boolean }>()
+const props = defineProps<{ asset: Asset | null; folders: Folder[]; online: boolean; nodes: NodeInfo[] }>()
 const emit = defineEmits<{ close: []; saved: [] }>()
 
 const editing = computed(() => props.asset !== null)
@@ -14,6 +14,7 @@ const form = reactive({
   folderId: props.asset?.folderId ?? '',
   notes: props.asset?.notes ?? '',
   route: props.asset?.route ?? 'auto',
+  exitNode: props.asset?.exitNode ?? '',
   password: '',
   privateKey: '',
   passphrase: '',
@@ -40,6 +41,7 @@ async function save() {
     folderId: form.folderId,
     notes: form.notes,
     route: form.route,
+    exitNode: form.route === 'direct' ? undefined : form.exitNode,
     password: secret('password'),
     privateKey: secret('privateKey'),
     passphrase: secret('passphrase'),
@@ -137,7 +139,17 @@ async function remove() {
         <select v-model="form.route">
           <option value="auto">自动</option>
           <option value="direct">只直连</option>
-          <option value="relay" disabled>只经出口节点（中继功能尚未实现）</option>
+          <option value="relay">只经出口节点</option>
+        </select>
+      </label>
+      <label v-if="form.route !== 'direct'" class="field">
+        <span>出口节点 · 留空则自动探测，连通后会记住</span>
+        <select v-model="form.exitNode">
+          <option value="">自动探测</option>
+          <option v-for="n in nodes" :key="n.id" :value="n.id">{{ n.name }}{{ n.self ? '（本机）' : '' }}{{ n.online ? '' : ' · 离线' }}</option>
+          <option v-if="form.exitNode && !nodes.some((n) => n.id === form.exitNode)" :value="form.exitNode">
+            {{ form.exitNode }}（已不在节点名单里）
+          </option>
         </select>
       </label>
       <label class="field">

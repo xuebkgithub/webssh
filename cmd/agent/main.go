@@ -214,6 +214,8 @@ func run(dataDir string, log *slog.Logger) error {
 	api.Version = version
 	api.Updater = upd
 	defer api.Close()
+	// 本机若登记过出口节点，这里不需要主密码就上线。
+	api.Start()
 
 	srv := &http.Server{Handler: api.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	l := &listener{srv: srv, cfg: cfg, log: log}
@@ -265,13 +267,13 @@ func updateLoop(upd *update.Updater, cfg *config.Store, api *webapi.Server, log 
 			case info.Available:
 				if err := upd.Download(ctx); err != nil {
 					log.Warn("下载更新失败", "version", info.Latest, "err", err)
-				} else if api.Sessions().Active() == 0 {
+				} else if api.Sessions().Active() == 0 && api.ActiveTunnels() == 0 {
 					log.Info("安装更新并重启", "from", version, "to", info.Latest)
 					if err := upd.Apply(ctx); err != nil {
 						log.Error("安装更新失败", "err", err)
 					}
 				} else {
-					log.Info("新版本已下载，有活动会话，等待用户确认", "version", info.Latest)
+					log.Info("新版本已下载，有活动会话或中继隧道，等待用户确认", "version", info.Latest)
 				}
 			}
 			cancel()

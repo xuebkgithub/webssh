@@ -10,7 +10,50 @@ export interface UpdateInfo {
   rolledBack?: string
 }
 
+export interface RelaySummary {
+  configured: boolean
+  connected: boolean
+  version?: string
+  latest?: string
+  updateAvailable?: boolean
+  nodesOnline?: number
+  error?: string
+  // 本机登记为出口节点时才有。
+  exit?: { nodeId: string; name: string; connected: boolean; tunnels: number; error?: string; needsReenroll: boolean }
+}
+
+export interface NodeInfo {
+  id: string
+  name: string
+  enrolledAt: string
+  fingerprint: string
+  online: boolean
+  version?: string
+  self: boolean
+}
+
+export interface RelaySettings {
+  url: string
+  tokenSet: boolean
+  headerNames: string[]
+}
+
+// 连接过程中的一步，用于诊断。
+export interface ConnectStep {
+  path: string
+  name: string
+  ok: boolean
+  code?: string
+  message: string
+}
+
+export interface PathChoice {
+  path: string
+  name: string
+}
+
 export interface Status {
+  relay?: RelaySummary
   configured: boolean
   authenticated: boolean
   unlocked: boolean
@@ -49,6 +92,7 @@ export interface AssetInput {
   folderId?: string
   notes?: string
   route?: string
+  exitNode?: string
   password?: string | null
   privateKey?: string | null
   passphrase?: string | null
@@ -65,6 +109,7 @@ export interface SessionInfo {
   assetId: string
   title: string
   path: string
+  pathName?: string
   cols: number
   rows: number
   createdAt: string
@@ -135,8 +180,20 @@ export const api = {
   renameFolder: (id: string, name: string) => call<Folder>('PATCH', `/folders/${id}`, { name }),
   deleteFolder: (id: string) => call('DELETE', `/folders/${id}`),
   sessions: () => call<{ sessions: SessionInfo[] }>('GET', '/sessions'),
-  openSession: (assetId: string, cols: number, rows: number, acceptHostKey?: string) =>
-    call<{ session: SessionInfo; warning?: string }>('POST', '/sessions', { assetId, cols, rows, acceptHostKey }),
+  openSession: (assetId: string, cols: number, rows: number, acceptHostKey?: string, path?: string) =>
+    call<{ session: SessionInfo; warning?: string; steps?: ConnectStep[] }>('POST', '/sessions', {
+      assetId,
+      cols,
+      rows,
+      acceptHostKey,
+      path,
+    }),
+  nodes: () => call<{ nodes: NodeInfo[]; relay: RelaySummary }>('GET', '/nodes'),
+  enrollNode: (name: string) => call<{ node: { id: string; name: string } }>('POST', '/nodes/enroll', { name }),
+  deleteNode: (id: string) => call('DELETE', `/nodes/${id}`),
+  relay: () => call<RelaySettings>('GET', '/relay'),
+  saveRelay: (url: string, token: string | null, headers: Record<string, string> | null) =>
+    call<{ relay: RelaySummary }>('PUT', '/relay', { url, token, headers }),
   closeSession: (id: string) => call('DELETE', `/sessions/${id}`),
   settings: () => call<Settings>('GET', '/settings'),
   saveSettings: (s: Partial<Settings>) => call<Settings>('PUT', '/settings', s),

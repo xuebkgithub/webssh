@@ -11,7 +11,7 @@ export type PaneState = 'connecting' | 'open' | 'exited' | 'lost'
 const props = defineProps<{ sessionId: string; active: boolean }>()
 const emit = defineEmits<{
   state: [state: PaneState, detail: string]
-  status: [path: string, truncated: boolean]
+  status: [truncated: boolean]
 }>()
 
 const host = ref<HTMLDivElement>()
@@ -79,7 +79,7 @@ function attach() {
     if (typeof ev.data === 'string') {
       const msg = JSON.parse(ev.data)
       if (msg.t === 'status') {
-        emit('status', msg.path, !!msg.truncated)
+        emit('status', !!msg.truncated)
         emit('state', 'open', '')
         if (msg.truncated) term.write('\x1b[2m[更早的输出已被覆盖]\x1b[0m\r\n')
         // 附着后发一次尺寸，Agent 会让全屏程序重绘。

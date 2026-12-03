@@ -1,0 +1,6 @@
+# 只把构建 Relay 需要的东西送进构建上下文；凭据和私钥一律不进。
+*
+!go.mod
+!go.sum
+!cmd/relay
+!internal

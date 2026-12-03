@@ -1,0 +1,180 @@
+// Package node 管理中继相关的两份数据：保险库里的配置条目 webssh:config（Relay 地址、
+// 账号隧道私钥、出口节点名单），以及本机作为出口节点时保存的本地文件。
+// 约定见 docs/接口与协议.md 第 2 节和 docs/架构方案.md 第 4 节。
+package node
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"github.com/xuebkgithub/webssh/internal/tunnel"
+	"github.com/xuebkgithub/webssh/internal/vault"
+)
+
+// ConfigItemName 是配置条目（安全笔记）的名称。
+const ConfigItemName = "webssh:config"
+
+// ErrBadConfig 表示配置条目的内容无法解析。为避免覆盖用户数据，此时拒绝写入。
+var ErrBadConfig = errors.New("node: 保险库里的 webssh:config 内容无法解析")
+
+// Entry 是一个登记过的出口节点。
+type Entry struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	HostKey    string `json:"hostKey"`
+	EnrolledAt string `json:"enrolledAt"`
+}
+
+// Account 是配置条目的内容。
+type Account struct {
+	Version   int                `json:"version"`
+	Relay     tunnel.RelayConfig `json:"relay"`
+	TunnelKey string             `json:"tunnelKey"`
+	Nodes     []Entry            `json:"nodes"`
+
+	itemID string
+	extra  map[string]json.RawMessage // 不认识的字段，写回时原样保留
+}
+
+// Node 按 ID 查找节点。
+func (a *Account) Node(id string) (Entry, bool) {
+	for _, n := range a.Nodes {
+		if n.ID == id {
+			return n, true
+		}
+	}
+	return Entry{}, false
+}
+
+// Signer 返回账号隧道私钥。
+func (a *Account) Signer() (ssh.Signer, error) {
+	if strings.TrimSpace(a.TunnelKey) == "" {
+		return nil, tunnel.ErrNotConfigured
+	}
+	s, err := ssh.ParsePrivateKey([]byte(strings.TrimSpace(a.TunnelKey) + "\n"))
+	if err != nil {
+		return nil, fmt.Errorf("%w: 账号隧道私钥无法解析", ErrBadConfig)
+	}
+	return s, nil
+}
+
+// TunnelPub 返回账号隧道公钥（authorized_keys 格式），没有密钥时为空。
+func (a *Account) TunnelPub() string {
+	s, err := a.Signer()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(s.PublicKey())))
+}
+
+// LoadAccount 从已解锁的保险库读配置条目。条目不存在时返回空配置。
+func LoadAccount(v *vault.Vault) (*Account, error) {
+	items, err := v.Items()
+	if err != nil {
+		return nil, err
+	}
+	a := &Account{Version: 1}
+	for _, it := range items {
+		if it.Type != vault.CipherSecureNote || it.Name != ConfigItemName || it.Deleted {
+			continue
+		}
+		if it.Unreadable != "" {
+			return nil, fmt.Errorf("%w: %s", ErrBadConfig, it.Unreadable)
+		}
+		a.itemID = it.ID
+		if strings.TrimSpace(it.Notes) == "" {
+			return a, nil
+		}
+		if err := json.Unmarshal([]byte(it.Notes), &a.extra); err != nil {
+			return nil, ErrBadConfig
+		}
+		if err := json.Unmarshal([]byte(it.Notes), a); err != nil {
+			return nil, ErrBadConfig
+		}
+		for _, k := range []string{"version", "relay", "tunnelKey", "nodes"} {
+			delete(a.extra, k)
+		}
+		return a, nil
+	}
+	return a, nil
+}
+
+// Save 把配置写回保险库，条目不存在则新建。
+func (a *Account) Save(ctx context.Context, v *vault.Vault) error {
+	if a.Version == 0 {
+		a.Version = 1
+	}
+	if a.Nodes == nil {
+		a.Nodes = []Entry{}
+	}
+	out := map[string]any{}
+	for k, raw := range a.extra {
+		out[k] = raw
+	}
+	out["version"], out["relay"], out["tunnelKey"], out["nodes"] = a.Version, a.Relay, a.TunnelKey, a.Nodes
+	body, err := json.MarshalIndent(out, "", "  ")
+	if err != nil {
+		return err
+	}
+	it := vault.Item{Type: vault.CipherSecureNote, Name: ConfigItemName}
+	if a.itemID != "" {
+		if it, err = v.Item(a.itemID); err != nil {
+			return err
+		}
+	}
+	it.Notes = string(body)
+	saved, err := v.SaveItem(ctx, it)
+	if err != nil {
+		return err
+	}
+	a.itemID = saved.ID
+	return nil
+}
+
+// EnsureTunnelKey 在没有账号隧道密钥时生成一把。返回是否生成了新的。
+func (a *Account) EnsureTunnelKey() (bool, error) {
+	if strings.TrimSpace(a.TunnelKey) != "" {
+		return false, nil
+	}
+	key, _, err := newKey("webssh tunnel")
+	if err != nil {
+		return false, err
+	}
+	a.TunnelKey = key
+	return true, nil
+}
+
+// newKey 生成 Ed25519 密钥，返回 OpenSSH 格式私钥和公钥行。
+func newKey(comment string) (private, public string, err error) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return "", "", err
+	}
+	block, err := ssh.MarshalPrivateKey(priv, comment)
+	if err != nil {
+		return "", "", err
+	}
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		return "", "", err
+	}
+	return string(pem.EncodeToMemory(block)), strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub))), nil
+}
+
+func newNodeID() string {
+	b := make([]byte, 6)
+	rand.Read(b)
+	return "n-" + hex.EncodeToString(b)
+}
+
+func now() string { return time.Now().UTC().Format(time.RFC3339) }

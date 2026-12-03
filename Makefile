@@ -3,9 +3,9 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null | sed "s/^v/
 LDFLAGS := -s -w -X main.version=$(VERSION)
 PLATFORMS := darwin/amd64 darwin/arm64 linux/amd64 linux/arm64 windows/amd64 windows/arm64
 
-.PHONY: all web agent test cross clean
+.PHONY: all web agent relay relay-image test cross clean
 
-all: web agent
+all: web agent relay
 
 # 构建前端，产物在 web/dist，由 Go 嵌入。
 web:
@@ -13,6 +13,13 @@ web:
 
 agent:
 	CGO_ENABLED=0 go build -trimpath -ldflags '$(LDFLAGS)' -o bin/webssh-agent ./cmd/agent
+
+relay:
+	CGO_ENABLED=0 go build -trimpath -ldflags '$(LDFLAGS)' -o bin/webssh-relay ./cmd/relay
+
+# 本机架构的 Relay 镜像，用来在本地试跑。正式的多架构镜像由 CI 构建。
+relay-image:
+	docker build --build-arg VERSION=$(VERSION) -t webssh-relay:dev .
 
 # 集成测试需要本机的临时 Vaultwarden 容器，没有启动时自动跳过。
 test:

@@ -1,0 +1,325 @@
+package webapi
+
+import (
+	"context"
+	"errors"
+	"net"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"github.com/xuebkgithub/webssh/internal/asset"
+	"github.com/xuebkgithub/webssh/internal/node"
+	"github.com/xuebkgithub/webssh/internal/sshx"
+	"github.com/xuebkgithub/webssh/internal/tunnel"
+)
+
+const (
+	// 有出口节点可退时，直连只探测这么久。
+	directProbe = 1500 * time.Millisecond
+	directWait  = 10 * time.Second
+	pathTTL     = 3 * time.Minute
+)
+
+// pathCache 记住每条资产上次成功的路径，几分钟内有效；本机网络变化时全部作废。
+type pathCache struct {
+	mu  sync.Mutex
+	sig string
+	m   map[string]cachedPath
+}
+
+type cachedPath struct {
+	node string // 空表示直连
+	at   time.Time
+}
+
+func newPathCache() *pathCache { return &pathCache{m: map[string]cachedPath{}} }
+
+// netSignature 概括本机当前的网络：所有非回环网卡地址。
+func netSignature() string {
+	addrs, _ := net.InterfaceAddrs()
+	var out []string
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok && !n.IP.IsLoopback() && !n.IP.IsLinkLocalUnicast() {
+			out = append(out, n.String())
+		}
+	}
+	sort.Strings(out)
+	return strings.Join(out, ",")
+}
+
+func (c *pathCache) get(assetID string) (nodeID string, ok bool) {
+	sig := netSignature()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if sig != c.sig {
+		c.sig, c.m = sig, map[string]cachedPath{}
+		return "", false
+	}
+	p, ok := c.m[assetID]
+	if !ok || time.Since(p.at) > pathTTL {
+		delete(c.m, assetID)
+		return "", false
+	}
+	return p.node, true
+}
+
+func (c *pathCache) put(assetID, nodeID string) {
+	sig := netSignature()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if sig != c.sig {
+		c.sig, c.m = sig, map[string]cachedPath{}
+	}
+	c.m[assetID] = cachedPath{node: nodeID, at: time.Now()}
+}
+
+func (c *pathCache) forget(assetID string) {
+	c.mu.Lock()
+	delete(c.m, assetID)
+	c.mu.Unlock()
+}
+
+// diagStep 是连接过程中的一步，失败时连同错误一起返回给界面。
+type diagStep struct {
+	Path    string `json:"path"` // "direct" 或出口节点 ID
+	Name    string `json:"name"` // "直连" 或节点名称
+	OK      bool   `json:"ok"`
+	Code    string `json:"code,omitempty"`
+	Message string `json:"message"`
+}
+
+type connectResult struct {
+	client    *ssh.Client
+	presented string
+	node      string // 空表示直连
+	nodeName  string
+	steps     []diagStep
+}
+
+// connectAsset 按 docs/架构方案.md 第 5 节的顺序选择路径并完成 SSH 登录。
+// wantPath 非空时只走指定的路径（"direct" 或节点 ID）。
+// 主机公钥校验总在发送凭据之前；认证失败立即停止，不换路径重试。
+func (s *Server) connectAsset(ctx context.Context, a asset.Asset, known, accept, wantPath string) (*connectResult, error) {
+	acc, accErr := s.account()
+	if acc == nil {
+		acc = &node.Account{}
+	}
+	self := s.node.NodeID()
+	nodeName := func(id string) string {
+		if n, ok := acc.Node(id); ok {
+			return n.Name
+		}
+		return id
+	}
+
+	route := a.Route
+	if route == "" {
+		route = asset.RouteAuto
+	}
+	forced := ""
+	switch {
+	case wantPath == "direct":
+		route = asset.RouteDirect
+	case wantPath != "":
+		route, forced = asset.RouteRelay, wantPath
+	case a.ExitNode != "" && a.ExitNode == self:
+		// 本机就是这条资产的出口节点。
+		route = asset.RouteDirect
+	}
+
+	// 可用的出口节点，按尝试顺序。
+	var candidates []string
+	var candErr error
+	if route != asset.RouteDirect {
+		switch {
+		case accErr != nil:
+			candErr = accErr
+		case forced != "":
+			candidates = []string{forced}
+		case a.ExitNode != "" && a.ExitNode != self:
+			candidates = []string{a.ExitNode}
+		case !acc.Relay.Configured():
+			candErr = tunnel.ErrNotConfigured
+		default:
+			// 没有指定出口节点：向所有在线的节点探测。
+			qctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			rs, err := s.refreshRelay(qctx)
+			cancel()
+			if err != nil {
+				candErr = err
+				break
+			}
+			for _, n := range rs.Nodes {
+				if _, ok := acc.Node(n.ID); ok && n.ID != self {
+					candidates = append(candidates, n.ID)
+				}
+			}
+			if len(candidates) == 0 {
+				candErr = tunnel.ErrNodeOffline
+			}
+		}
+	}
+
+	res := &connectResult{}
+	try := func(nodeID string, timeout time.Duration) error {
+		var conn net.Conn
+		var err error
+		step := diagStep{Path: "direct", Name: "直连"}
+		if nodeID == "" {
+			conn, err = s.dialDirect(ctx, a.Addr(), timeout)
+		} else {
+			step.Path, step.Name = nodeID, "经 "+nodeName(nodeID)
+			conn, err = s.dialer.Dial(ctx, nodeID, a.Addr())
+		}
+		var presented string
+		var client *ssh.Client
+		if err == nil {
+			client, presented, err = sshx.Connect(ctx, conn, a.Addr(), sshx.Target{User: a.Username, Password: a.Password,
+				PrivateKey: a.PrivateKey, Passphrase: a.Passphrase, KnownHostKey: known, AcceptFingerprint: accept})
+		}
+		if err != nil {
+			e := s.toAPIError(err)
+			step.Code, step.Message = e.Code, e.Message
+			res.steps = append(res.steps, step)
+			return err
+		}
+		step.OK, step.Message = true, "已连接"
+		res.steps = append(res.steps, step)
+		res.client, res.presented, res.node = client, presented, nodeID
+		if nodeID != "" {
+			res.nodeName = nodeName(nodeID)
+		}
+		return nil
+	}
+
+	// stops 判断这个错误是否应该立即停止，不再换路径。
+	var mismatch, last error
+	stops := func(err error, nodeID string) bool {
+		var hk *sshx.HostKeyError
+		switch {
+		case errors.As(err, &hk):
+			if hk.Mismatch {
+				// 多半是“别的网络里有相同的私网地址”，换一条路径再比对。此时没有发送过凭据。
+				mismatch = err
+				return false
+			}
+			return true // 首次连接：交给用户确认指纹
+		case errors.Is(err, sshx.ErrAuthFailed), errors.Is(err, sshx.ErrNoCredential), errors.Is(err, sshx.ErrBadPrivateKey),
+			errors.Is(err, tunnel.ErrTunnelAuth), errors.Is(err, tunnel.ErrProtoMismatch), ctx.Err() != nil:
+			return true
+		}
+		return false
+	}
+	finish := func(err error, nodeID string) (*connectResult, error) {
+		s.paths.forget(a.ID)
+		e := *s.toAPIError(err)
+		extra := map[string]any{}
+		for k, v := range e.Extra {
+			extra[k] = v
+		}
+		// 只试了直连时，错误本身已经说清楚了；涉及出口节点时把每一步都带上。
+		if len(res.steps) > 1 || (len(res.steps) == 1 && res.steps[0].Path != "direct") {
+			extra["steps"] = res.steps
+		}
+		if e.Code == "HOST_KEY_UNKNOWN" {
+			extra["path"], extra["pathName"] = "direct", "直连"
+			if nodeID != "" {
+				extra["path"], extra["pathName"] = nodeID, "经 "+nodeName(nodeID)
+			}
+			if wantPath == "" {
+				extra["paths"] = s.pathChoices(ctx, acc, a, self)
+			}
+		}
+		e.Extra = extra
+		return nil, &e
+	}
+
+	order := []string{"direct", "relay"}
+	switch route {
+	case asset.RouteDirect:
+		order = []string{"direct"}
+	case asset.RouteRelay:
+		order = []string{"relay"}
+	default:
+		if cached, ok := s.paths.get(a.ID); ok && cached != "" && len(candidates) > 0 {
+			// 上次是经出口节点连通的，这次先走它。
+			order = []string{"relay", "direct"}
+			for i, c := range candidates {
+				if c == cached {
+					candidates[0], candidates[i] = candidates[i], candidates[0]
+				}
+			}
+		}
+	}
+	for _, kind := range order {
+		if kind == "direct" {
+			timeout := directWait
+			if route == asset.RouteAuto && len(candidates) > 0 {
+				timeout = directProbe
+			}
+			err := try("", timeout)
+			if err == nil {
+				s.paths.put(a.ID, "")
+				return res, nil
+			}
+			if stops(err, "") {
+				return finish(err, "")
+			}
+			last = err
+			continue
+		}
+		if len(candidates) == 0 {
+			// 只有在必须走中继，或直连已经失败时，才把“没有出口节点”当作错误报出来。
+			if route == asset.RouteRelay {
+				return finish(candErr, "")
+			}
+			continue
+		}
+		for _, id := range candidates {
+			err := try(id, 0)
+			if err == nil {
+				s.paths.put(a.ID, id)
+				return res, nil
+			}
+			if stops(err, id) {
+				return finish(err, id)
+			}
+			last = err
+		}
+	}
+	if mismatch != nil {
+		// 所有路径都试过了，指纹仍然对不上：停止并告警。
+		return finish(mismatch, "")
+	}
+	if last == nil {
+		last = candErr
+	}
+	return finish(last, "")
+}
+
+// pathChoices 列出首次连接时可以选的路径，供用户在确认指纹时改选。
+func (s *Server) pathChoices(ctx context.Context, acc *node.Account, a asset.Asset, self string) []map[string]any {
+	out := []map[string]any{}
+	if a.Route != asset.RouteRelay {
+		out = append(out, map[string]any{"path": "direct", "name": "直连"})
+	}
+	if a.Route == asset.RouteDirect || !acc.Relay.Configured() {
+		return out
+	}
+	s.relay.mu.Lock()
+	rs := s.relay.status
+	s.relay.mu.Unlock()
+	if rs == nil {
+		return out
+	}
+	for _, n := range rs.Nodes {
+		if e, ok := acc.Node(n.ID); ok && n.ID != self {
+			out = append(out, map[string]any{"path": n.ID, "name": "经 " + e.Name})
+		}
+	}
+	return out
+}

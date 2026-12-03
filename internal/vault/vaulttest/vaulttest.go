@@ -85,16 +85,23 @@ func Register(t *testing.T, base, password string) (email string) {
 
 	post := func(path string, body any) string {
 		raw, _ := json.Marshal(body)
-		resp, err := http.Post(base+path, "application/json", bytes.NewReader(raw))
-		if err != nil {
-			t.Fatal(err)
+		// 注册接口有自己的频率限制，几个测试接连注册时会碰到，等一等再试。
+		for attempt := 0; ; attempt++ {
+			resp, err := http.Post(base+path, "application/json", bytes.NewReader(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusTooManyRequests && attempt < 30 {
+				time.Sleep(2 * time.Second)
+				continue
+			}
+			if resp.StatusCode/100 != 2 {
+				t.Fatalf("%s 失败 %d: %.300s", path, resp.StatusCode, out)
+			}
+			return string(out)
 		}
-		defer resp.Body.Close()
-		out, _ := io.ReadAll(resp.Body)
-		if resp.StatusCode/100 != 2 {
-			t.Fatalf("%s 失败 %d: %.300s", path, resp.StatusCode, out)
-		}
-		return string(out)
 	}
 	token := strings.Trim(strings.TrimSpace(post("/identity/accounts/register/send-verification-email",
 		map[string]string{"email": email, "name": "test"})), `"`)

@@ -21,8 +21,10 @@ import (
 	"time"
 
 	"github.com/xuebkgithub/webssh/internal/config"
+	"github.com/xuebkgithub/webssh/internal/node"
 	"github.com/xuebkgithub/webssh/internal/session"
 	"github.com/xuebkgithub/webssh/internal/sshx"
+	"github.com/xuebkgithub/webssh/internal/tunnel"
 	"github.com/xuebkgithub/webssh/internal/update"
 	"github.com/xuebkgithub/webssh/internal/vault"
 )
@@ -42,6 +44,8 @@ type Server struct {
 	Version string
 	// OnListenChange 在局域网开关变化后被调用，由入口程序重新绑定监听地址。
 	OnListenChange func()
+	// Busy 返回 true 时本机暂不接受新的中继隧道（例如正在安装更新）。
+	Busy func() bool
 	// Updater 为 nil 时更新相关的接口返回"不可用"。
 	Updater Updater
 
@@ -50,6 +54,12 @@ type Server struct {
 	static   fs.FS
 	log      *slog.Logger
 	hostKeys *pendingHostKeys
+	node     *node.Manager  // 本机作为出口节点
+	dialer   *tunnel.Dialer // 经出口节点拨号
+	paths    *pathCache
+	relay    relayState
+	// dialDirect 是直连拨号，测试里替换它来模拟“连不上”或“同一地址上是另一台主机”。
+	dialDirect func(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error)
 
 	mu           sync.Mutex
 	vault        *vault.Vault
@@ -72,19 +82,41 @@ func New(cfg *config.Store, static fs.FS, log *slog.Logger) *Server {
 	s.sessions = session.NewManager(func() time.Duration {
 		return time.Duration(max(cfg.Get().SessionKeepMinutes, 1)) * time.Minute
 	})
+	s.node = node.Open(cfg.Path("node.json"), log)
+	s.node.Busy = func() bool { return s.Busy != nil && s.Busy() }
+	s.dialer = &tunnel.Dialer{Relay: s.relayConfig, TunnelKey: s.tunnelSigner, NodeKey: s.nodeHostKey}
+	s.paths = newPathCache()
+	s.dialDirect = sshx.DialTCP
 	s.openVault()
 	go s.background()
 	return s
 }
 
+// Start 启动需要联网的后台角色：本机若已登记为出口节点，就连上 Relay。
+// 自检等一次性用途不调用它。
+func (s *Server) Start() {
+	s.node.Start(s.Version)
+	go s.relayLoop()
+}
+
 // Close 结束所有会话和后台任务。
 func (s *Server) Close() {
+	select {
+	case <-s.stop:
+		return // 已经关过
+	default:
+	}
 	close(s.stop)
 	s.sessions.Shutdown()
+	s.dialer.Close()
+	s.node.Close()
 	if v := s.v(); v != nil {
 		v.Lock()
 	}
 }
+
+// ActiveTunnels 返回正在使用的中继隧道数量：本机发起的，加上本机作为出口替别人服务的。
+func (s *Server) ActiveTunnels() int { return s.dialer.Active() + s.node.Tunnels() }
 
 // Sessions 返回会话管理器（供更新等模块判断是否有活动会话）。
 func (s *Server) Sessions() *session.Manager { return s.sessions }
@@ -156,6 +188,7 @@ func (s *Server) syncAndFlush(ctx context.Context, v *vault.Vault) error {
 		return err
 	}
 	s.hostKeys.flush(ctx, v, s.log)
+	s.reconcileNode(v)
 	return nil
 }
 
@@ -194,6 +227,11 @@ func (s *Server) Handler() http.Handler {
 	api("POST /sessions", true, s.handleCreateSession)
 	api("DELETE /sessions/{id}", true, s.handleCloseSession)
 	api("GET /sessions/{id}/stream", true, s.handleStream)
+	api("GET /nodes", true, s.handleListNodes)
+	api("POST /nodes/enroll", true, s.handleEnrollNode)
+	api("DELETE /nodes/{id}", true, s.handleDeleteNode)
+	api("GET /relay", true, s.handleGetRelay)
+	api("PUT /relay", true, s.handlePutRelay)
 	api("GET /settings", true, s.handleGetSettings)
 	api("PUT /settings", true, s.handlePutSettings)
 	api("POST /update/check", true, s.handleUpdateCheck)
@@ -323,9 +361,24 @@ func (s *Server) toAPIError(err error) *apiError {
 	var hk *sshx.HostKeyError
 	var ve *vault.APIError
 	var tooBig *http.MaxBytesError
+	var te *tunnel.TargetError
 	switch {
 	case errors.As(err, &ae):
 		return ae
+	case errors.Is(err, tunnel.ErrNotConfigured):
+		return &apiError{Status: http.StatusConflict, Code: "RELAY_UNAVAILABLE", Message: "还没有配置 Relay，请先在“节点与中继”里填写"}
+	case errors.Is(err, tunnel.ErrNodeOffline):
+		return &apiError{Status: http.StatusBadGateway, Code: "NODE_OFFLINE", Message: "出口节点不在线"}
+	case errors.Is(err, tunnel.ErrTunnelAuth):
+		return &apiError{Status: http.StatusBadGateway, Code: "TUNNEL_AUTH_FAILED", Message: strings.TrimPrefix(err.Error(), "tunnel: ")}
+	case errors.Is(err, tunnel.ErrProtoMismatch):
+		return &apiError{Status: http.StatusBadGateway, Code: "PROTO_MISMATCH", Message: strings.TrimPrefix(err.Error(), "tunnel: ")}
+	case errors.Is(err, tunnel.ErrRelayUnavailable):
+		return &apiError{Status: http.StatusBadGateway, Code: "RELAY_UNAVAILABLE", Message: strings.TrimPrefix(err.Error(), "tunnel: ")}
+	case errors.As(err, &te):
+		return &apiError{Status: http.StatusBadGateway, Code: "NETWORK_UNREACHABLE", Message: "出口节点连不上这台主机（" + te.Reason + "）"}
+	case errors.Is(err, node.ErrBadConfig):
+		return &apiError{Status: http.StatusConflict, Code: "VAULT_ERROR", Message: "保险库里的 webssh:config 条目内容无法解析，请在官方客户端里检查或删除它"}
 	case errors.As(err, &tooBig):
 		return &apiError{Status: http.StatusRequestEntityTooLarge, Code: "BAD_REQUEST", Message: "请求体过大"}
 	case errors.Is(err, vault.ErrLocked):

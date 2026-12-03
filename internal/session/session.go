@@ -35,8 +35,10 @@ type Meta struct {
 	AssetID string `json:"assetId"`
 	Title   string `json:"title"`
 	Path    string `json:"path"` // "direct" 或出口节点 ID
-	Cols    int    `json:"cols"`
-	Rows    int    `json:"rows"`
+	// PathName 是出口节点的名称，直连时为空。
+	PathName string `json:"pathName,omitempty"`
+	Cols     int    `json:"cols"`
+	Rows     int    `json:"rows"`
 }
 
 // Info 是会话的对外状态。

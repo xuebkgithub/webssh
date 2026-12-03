@@ -1,6 +1,6 @@
 # WebSSH
 
-个人使用的轻量级 Web SSH 工作台。状态：阶段 0（Vaultwarden 接入验证）和阶段 1（单机 Agent）的功能已完成，部分验收项还需要在真实主机和其他系统上实测；阶段 2（中继）尚未开始。进度见[开发计划](docs/开发计划.md)。
+个人使用的轻量级 Web SSH 工作台。状态：阶段 0（Vaultwarden 接入验证）、阶段 1（单机 Agent）和阶段 2（中继）的功能都已写完，并在本机用自动化测试和浏览器联调过；经 Cloudflare Tunnel 的真实部署、跨网络的出口节点、Linux 和 Windows 上的安装还没有实测。进度见[开发计划](docs/开发计划.md)。
 
 - **Agent**：装在自己的电脑上，提供浏览器界面并执行 SSH；同时作为出口节点，让本账号的其他 Agent 经它连入所在网络。
 - **Relay Server**：对接两台 Agent 的连接，只转发密文。用 Docker 部署，经 Cloudflare Tunnel 对外。
@@ -11,10 +11,11 @@
 需要 Go 1.27、Node 25、pnpm 10。
 
 ```sh
-make all                 # 构建前端并嵌入，产出 bin/webssh-agent
+make all                 # 构建前端并嵌入，产出 bin/webssh-agent 和 bin/webssh-relay
 bin/webssh-agent         # 启动后在浏览器打开 http://127.0.0.1:8722
 make test                # 单元测试、集成测试、前端类型检查
 make cross               # 交叉编译六个平台的 Agent 到 dist/
+make relay-image         # 本机架构的 Relay 镜像 webssh-relay:dev
 ```
 
 日常使用时注册成登录自启：
@@ -36,22 +37,36 @@ docker run -d --name webssh-dev-vaultwarden -p 127.0.0.1:18480:80 \
 
 前端开发：先启动 Agent，再在 `web/` 下执行 `pnpm dev`。
 
+## 中继
+
+连不到的内网主机，经另一台装了 Agent 的机器（出口节点）转发。部署步骤见[部署与更新](docs/部署与更新.md)第 1 节，概括起来：
+
+1. 在一台长期开机的机器上用 `deploy/docker-compose.yml` 启动 Relay 和 cloudflared。Relay 首次启动会生成令牌，写在数据目录的 `relay.toml` 里，并在日志里打印一次。
+2. 在任意一台 Agent 的界面里点"节点"，填 Relay 地址和令牌，保存。设置存进保险库，同账号的其他 Agent 同步后自动拿到。
+3. 在内网里那台机器的 Agent 上点"把本机登记为出口节点"。之后它开机自动上线，不需要输入主密码。
+4. 其他 Agent 连接资产时，直连不通就自动经出口节点；标签上显示"直连"或"经 <节点名>"。
+
 ## 代码结构
 
 | 目录 | 内容 |
 |---|---|
 | `cmd/agent` | Agent 入口 |
+| `cmd/relay` | Relay 入口：读 `relay.toml`、健康检查、新版本提示 |
 | `cmd/vaultcheck` | 阶段 0 的验证工具，对 `dev.env` 里的账号做登录、读写和离线检查 |
 | `internal/vault` | Bitwarden 客户端、加解密、本地密文缓存 |
 | `internal/asset` | 条目与资产的互转 |
 | `internal/sshx` | SSH 连接、主机公钥校验、终端 |
 | `internal/session` | 会话保持、附着与重放、流量控制、空闲回收 |
 | `internal/webapi` | 本地 HTTP / WebSocket 接口、登录、安全校验 |
+| `internal/relay` | Relay 服务端：节点登记、配对转发、令牌、限额、心跳 |
+| `internal/tunnel` | Agent 间隧道：出口节点（服务端）、发起端拨号与复用 |
+| `internal/node` | 保险库里的配置条目 `webssh:config`、本机出口节点的登记与启动 |
 | `internal/config` | 本机配置文件 |
 | `internal/update` | 版本清单签名校验、下载、替换自身、回滚 |
 | `internal/service` | 注册和移除登录自启（launchd、systemd、计划任务） |
 | `cmd/release` | 发布工具：生成密钥、生成并签名版本清单 |
 | `web` | Vue 3 前端，构建产物嵌入 Agent |
+| `Dockerfile`、`deploy/` | Relay 镜像和 compose 示例 |
 
 ## 文档
 

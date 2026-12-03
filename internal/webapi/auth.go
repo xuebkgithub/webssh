@@ -38,8 +38,6 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) error {
 	out := map[string]any{
 		"configured": c.Configured(), "version": s.Version, "authenticated": s.authenticated(r),
 		"unlocked": false, "online": false, "lan": c.LAN,
-		// 中继在阶段 2 实现。
-		"relay": map[string]any{"configured": false, "connected": false},
 	}
 	if v := s.v(); v != nil {
 		st := v.Status()
@@ -47,6 +45,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) error {
 		if out["authenticated"] == true {
 			out["email"], out["serverUrl"] = c.Email, c.ServerURL
 			out["sessions"] = s.sessions.Active()
+			out["relay"] = s.relaySummary()
 			if s.Updater != nil {
 				out["update"] = s.Updater.Info()
 			}
@@ -181,6 +180,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) error {
 		if v.Status().Online {
 			s.hostKeys.flush(ctx, v, s.log)
 		}
+		s.reconcileNode(v)
+		s.refreshRelay(ctx)
 	}()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "online": v.Status().Online})
 	return nil

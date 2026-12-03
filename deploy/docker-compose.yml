@@ -1,0 +1,25 @@
+# WebSSH Relay + Cloudflare Tunnel。说明见 docs/部署与更新.md 第 1 节。
+#
+# Relay 的端口不发布到宿主机，只有同一个 compose 网络里的 cloudflared 能访问。
+# 在 Cloudflare 后台给这条隧道加一条公开主机名：<你的 Relay 域名> → http://relay:8080
+services:
+  relay:
+    image: ghcr.io/xuebkgithub/webssh-relay:latest
+    restart: unless-stopped
+    volumes:
+      # 容器以 UID 65532 运行。目录要先建好并交给它：
+      #   mkdir -p relay-data && sudo chown 65532:65532 relay-data
+      - ./relay-data:/data
+    environment:
+      WEBSSH_RELAY_LISTEN: "0.0.0.0:8080"
+      # 前面是 cloudflared，日志里的来源地址取 CF-Connecting-IP。
+      WEBSSH_RELAY_TRUSTED_PROXY: "true"
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: tunnel run
+    environment:
+      TUNNEL_TOKEN: "${TUNNEL_TOKEN:?在同目录的 .env 里填写 TUNNEL_TOKEN=<Cloudflare 后台创建隧道后得到的令牌>}"
+    depends_on:
+      - relay
