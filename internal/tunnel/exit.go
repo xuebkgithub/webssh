@@ -17,12 +17,13 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// Exit 是出口节点：对 Relay 保持一条出站控制连接，有人要连时再拨一条数据连接，
-// 在上面充当隧道的 SSH 服务端，替对方拨目标地址。
-// 它只需要本机保存的节点身份密钥、账号隧道公钥和 Relay 令牌，不需要主密码。
+// Exit 是出口节点：在每条进来的连接上充当隧道的 SSH 服务端，替对方拨目标地址。
+// 连接的来源有两种：Run 对 Relay 保持一条出站控制连接，有人要连时再拨一条数据
+// 连接；Listen 从一个监听器上接受连接。
+// 它只需要本机保存的节点身份密钥和账号隧道公钥（Relay 模式再加令牌），不需要主密码。
 type Exit struct {
 	NodeID    string
-	Relay     RelayConfig
+	Relay     RelayConfig   // 只有 Run 使用
 	HostKey   ssh.Signer    // 节点身份密钥
 	TunnelPub ssh.PublicKey // 只接受这一把账号隧道公钥
 	Deny      []*net.IPNet  // 禁止替别人访问的网段，可空
@@ -39,7 +40,8 @@ type Exit struct {
 	tunnels      atomic.Int32
 }
 
-// ExitStatus 是出口节点与 Relay 的连接状态。
+// ExitStatus 是出口节点的在线状态。Relay 模式下 Connected 表示控制连接在线，
+// 监听模式下表示正在接受连接。
 type ExitStatus struct {
 	Connected    bool   `json:"connected"`
 	RelayVersion string `json:"relayVersion,omitempty"`
@@ -152,17 +154,53 @@ func (e *Exit) control(ctx context.Context) error {
 	}
 }
 
-// serve 拨入数据连接，并在上面充当隧道的 SSH 服务端。
+// Listen 从 ln 上接受连接并在每条上提供隧道服务，直到 ctx 结束或 ln 出错。
+// 返回前关闭 ln。
+func (e *Exit) Listen(ctx context.Context, ln net.Listener) error {
+	stop := context.AfterFunc(ctx, func() { ln.Close() })
+	defer stop()
+	defer ln.Close()
+	e.mu.Lock()
+	e.connected, e.lastErr = true, ""
+	e.mu.Unlock()
+	e.Log.Info("出口节点在线", "node", e.NodeID, "addr", ln.Addr().String())
+	for {
+		nc, err := ln.Accept()
+		if err != nil {
+			e.mu.Lock()
+			e.connected = false
+			if ctx.Err() == nil {
+				e.lastErr = err.Error()
+			}
+			e.mu.Unlock()
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		if e.Busy != nil && e.Busy() {
+			nc.Close()
+			continue
+		}
+		go e.serveConn(ctx, nc)
+	}
+}
+
+// serve 拨入 Relay 的数据连接，并在上面提供隧道服务。
 func (e *Exit) serve(ctx context.Context, connID string) {
 	ws, err := dialWS(ctx, e.Relay, "/v1/accept", url.Values{"conn": {connID}}, e.NodeID)
 	if err != nil {
 		e.Log.Warn("拨入数据连接失败", "err", err)
 		return
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	nc := wsNetConn(ctx, ws)
+	e.serveConn(ctx, wsNetConn(ws))
+}
+
+// serveConn 在 nc 上充当隧道的 SSH 服务端，直到对端断开或 ctx 结束。它负责关闭 nc。
+func (e *Exit) serveConn(ctx context.Context, nc net.Conn) {
 	defer nc.Close()
+	stop := context.AfterFunc(ctx, func() { nc.Close() })
+	defer stop()
 
 	want := e.TunnelPub.Marshal()
 	cfg := &ssh.ServerConfig{

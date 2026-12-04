@@ -28,12 +28,21 @@ import (
 
 func harnessAt(t *testing.T, dir string) *harness {
 	t.Helper()
+	return harnessBuild(t, dir, nil)
+}
+
+// harnessBuild 在 dir 上起一个 Agent。prepare 在后台角色启动之前调用，用来替换依赖。
+func harnessBuild(t *testing.T, dir string, prepare func(*Server)) *harness {
+	t.Helper()
 	cfg, err := config.Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	api := New(cfg, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	api.Version = "test"
+	if prepare != nil {
+		prepare(api)
+	}
 	api.Start()
 	ts := httptest.NewServer(api.Handler())
 	t.Cleanup(func() { ts.Close(); api.Close() })
@@ -95,6 +104,13 @@ func TestRelayEndToEnd(t *testing.T) {
 		h.must("POST", "/login", map[string]any{"password": password})
 	}
 
+	// 默认的传输是 Tailscale：本机没入网时不能登记，也不会去碰 Relay。切到 Relay 后才是下面的行为。
+	home.expect("POST", "/nodes/enroll", map[string]any{"name": "家里"}, 409, "TAILNET_NOT_JOINED")
+	home.expect("PUT", "/transport", map[string]any{"transport": "carrier-pigeon"}, 400, "BAD_REQUEST")
+	if st := home.must("PUT", "/transport", map[string]any{"transport": "relay"})["relay"].(map[string]any); st["transport"] != "relay" {
+		t.Fatalf("切换传输方式后的状态: %v", st)
+	}
+
 	// 没配置 Relay 时不能登记；令牌不对的设置不会被保存。
 	home.expect("POST", "/nodes/enroll", map[string]any{"name": "家里"}, 409, "RELAY_UNAVAILABLE")
 	home.expect("PUT", "/relay", map[string]any{"url": relayURL, "token": "wrong-token-000000"}, 502, "RELAY_UNAVAILABLE")
@@ -147,7 +163,7 @@ func TestRelayEndToEnd(t *testing.T) {
 	}
 	res := away.must("POST", "/sessions", map[string]any{"assetId": id, "cols": 80, "rows": 24, "acceptHostKey": fp, "path": nodeID})
 	sess := res["session"].(map[string]any)
-	if sess["path"] != nodeID || sess["pathName"] != "家里" {
+	if sess["path"] != nodeID || sess["pathName"] != "家里" || sess["transport"] != "relay" {
 		t.Fatalf("会话路径: %v", sess)
 	}
 	ws := away.stream(sess["id"].(string))

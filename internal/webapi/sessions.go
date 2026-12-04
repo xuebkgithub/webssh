@@ -15,7 +15,7 @@ import (
 )
 
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) error {
-	writeJSON(w, http.StatusOK, map[string]any{"sessions": s.sessions.List()})
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": s.sessionViews(r.Context())})
 	return nil
 }
 
@@ -106,7 +106,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) err
 	if res.node != "" {
 		path = res.node
 	}
-	sess := s.sessions.Add(shell, session.Meta{AssetID: a.ID, Title: a.Name, Path: path, PathName: res.nodeName, Cols: in.Cols, Rows: in.Rows})
+	sess := s.sessions.Add(shell, session.Meta{AssetID: a.ID, Title: a.Name, Path: path, PathName: res.nodeName, Transport: res.transport, Cols: in.Cols, Rows: in.Rows})
 	out := map[string]any{"session": sess.Info(), "steps": res.steps}
 	if warning != "" {
 		out["warning"] = warning

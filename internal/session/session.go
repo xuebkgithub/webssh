@@ -37,8 +37,10 @@ type Meta struct {
 	Path    string `json:"path"` // "direct" 或出口节点 ID
 	// PathName 是出口节点的名称，直连时为空。
 	PathName string `json:"pathName,omitempty"`
-	Cols     int    `json:"cols"`
-	Rows     int    `json:"rows"`
+	// Transport 是经出口节点时 Agent 之间的传输方式："tailscale" 或 "relay"，直连时为空。
+	Transport string `json:"transport,omitempty"`
+	Cols      int    `json:"cols"`
+	Rows      int    `json:"rows"`
 }
 
 // Info 是会话的对外状态。

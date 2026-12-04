@@ -24,6 +24,7 @@ import (
 	"github.com/xuebkgithub/webssh/internal/node"
 	"github.com/xuebkgithub/webssh/internal/session"
 	"github.com/xuebkgithub/webssh/internal/sshx"
+	"github.com/xuebkgithub/webssh/internal/tsnode"
 	"github.com/xuebkgithub/webssh/internal/tunnel"
 	"github.com/xuebkgithub/webssh/internal/update"
 	"github.com/xuebkgithub/webssh/internal/vault"
@@ -56,8 +57,11 @@ type Server struct {
 	hostKeys *pendingHostKeys
 	node     *node.Manager  // 本机作为出口节点
 	dialer   *tunnel.Dialer // 经出口节点拨号
-	paths    *pathCache
-	relay    relayState
+	tailnet  tailnet        // 内嵌的 Tailscale 节点
+	// tailAddrs 记住拨过的出口节点的 tailnet 地址，保险库锁定后仍能查询会话的路径。
+	tailAddrs sync.Map
+	paths     *pathCache
+	relay     relayState
 	// dialDirect 是直连拨号，测试里替换它来模拟“连不上”或“同一地址上是另一台主机”。
 	dialDirect func(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error)
 
@@ -84,7 +88,8 @@ func New(cfg *config.Store, static fs.FS, log *slog.Logger) *Server {
 	})
 	s.node = node.Open(cfg.Path("node.json"), log)
 	s.node.Busy = func() bool { return s.Busy != nil && s.Busy() }
-	s.dialer = &tunnel.Dialer{Relay: s.relayConfig, TunnelKey: s.tunnelSigner, NodeKey: s.nodeHostKey}
+	s.setTailnet(tsnode.Open(cfg.Path("tailscale"), log))
+	s.dialer = &tunnel.Dialer{Transport: s.dialNode, TunnelKey: s.tunnelSigner, NodeKey: s.nodeHostKey}
 	s.paths = newPathCache()
 	s.dialDirect = sshx.DialTCP
 	s.openVault()
@@ -92,9 +97,14 @@ func New(cfg *config.Store, static fs.FS, log *slog.Logger) *Server {
 	return s
 }
 
-// Start 启动需要联网的后台角色：本机若已登记为出口节点，就连上 Relay。
-// 自检等一次性用途不调用它。
+// Start 启动需要联网的后台角色：本机加入过 Tailscale 网络就让内嵌节点上线；
+// 本机若已登记为出口节点，就开始提供隧道服务。自检等一次性用途不调用它。
 func (s *Server) Start() {
+	go func() {
+		if err := s.tailnet.Start(); err != nil {
+			s.log.Error("内嵌的 Tailscale 节点无法启动", "err", err)
+		}
+	}()
 	s.node.Start(s.Version)
 	go s.relayLoop()
 }
@@ -110,6 +120,7 @@ func (s *Server) Close() {
 	s.sessions.Shutdown()
 	s.dialer.Close()
 	s.node.Close()
+	s.tailnet.Close()
 	if v := s.v(); v != nil {
 		v.Lock()
 	}
@@ -230,6 +241,10 @@ func (s *Server) Handler() http.Handler {
 	api("GET /nodes", true, s.handleListNodes)
 	api("POST /nodes/enroll", true, s.handleEnrollNode)
 	api("DELETE /nodes/{id}", true, s.handleDeleteNode)
+	api("GET /tailnet", true, s.handleGetTailnet)
+	api("POST /tailnet/join", true, s.handleJoinTailnet)
+	api("POST /tailnet/leave", true, s.handleLeaveTailnet)
+	api("PUT /transport", true, s.handlePutTransport)
 	api("GET /relay", true, s.handleGetRelay)
 	api("PUT /relay", true, s.handlePutRelay)
 	api("GET /settings", true, s.handleGetSettings)
@@ -367,8 +382,12 @@ func (s *Server) toAPIError(err error) *apiError {
 		return ae
 	case errors.Is(err, tunnel.ErrNotConfigured):
 		return &apiError{Status: http.StatusConflict, Code: "RELAY_UNAVAILABLE", Message: "还没有配置 Relay，请先在“节点与中继”里填写"}
+	case errors.Is(err, tsnode.ErrNotJoined):
+		return &apiError{Status: http.StatusConflict, Code: "TAILNET_NOT_JOINED", Message: "本机还没有加入 Tailscale 网络，请先在“节点与中继”里加入"}
 	case errors.Is(err, tunnel.ErrNodeOffline):
-		return &apiError{Status: http.StatusBadGateway, Code: "NODE_OFFLINE", Message: "出口节点不在线"}
+		return &apiError{Status: http.StatusBadGateway, Code: "NODE_OFFLINE", Message: strings.TrimPrefix(err.Error(), "tunnel: ")}
+	case errors.Is(err, tunnel.ErrTunnelLost):
+		return &apiError{Status: http.StatusBadGateway, Code: "NODE_OFFLINE", Message: strings.TrimPrefix(err.Error(), "tunnel: ")}
 	case errors.Is(err, tunnel.ErrTunnelAuth):
 		return &apiError{Status: http.StatusBadGateway, Code: "TUNNEL_AUTH_FAILED", Message: strings.TrimPrefix(err.Error(), "tunnel: ")}
 	case errors.Is(err, tunnel.ErrProtoMismatch):

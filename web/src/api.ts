@@ -10,7 +10,22 @@ export interface UpdateInfo {
   rolledBack?: string
 }
 
+// 内嵌 Tailscale 节点的状态。
+export interface TailnetStatus {
+  state: 'off' | 'starting' | 'needsLogin' | 'running'
+  loginUrl?: string
+  name?: string
+  addr?: string
+  error?: string
+}
+
+export type Transport = 'tailscale' | 'relay'
+
 export interface RelaySummary {
+  // Agent 之间的传输方式，以及内嵌 Tailscale 节点的状态。
+  transport: Transport
+  tailnet: TailnetStatus
+  // 以下是 Relay 的状态。
   configured: boolean
   connected: boolean
   version?: string
@@ -30,6 +45,9 @@ export interface NodeInfo {
   online: boolean
   version?: string
   self: boolean
+  // 用 Tailscale 传输时才有：节点在 tailnet 里的地址，和本机此刻到它的路径。
+  tailnetAddr?: string
+  via?: string
 }
 
 export interface RelaySettings {
@@ -110,6 +128,9 @@ export interface SessionInfo {
   title: string
   path: string
   pathName?: string
+  // 经出口节点时 Agent 之间的传输方式；via 是经 Tailscale 时此刻的实际路径（"p2p"、"derp:<区域>"、"peer-relay"）。
+  transport?: Transport
+  via?: string
   cols: number
   rows: number
   createdAt: string
@@ -191,6 +212,10 @@ export const api = {
   nodes: () => call<{ nodes: NodeInfo[]; relay: RelaySummary }>('GET', '/nodes'),
   enrollNode: (name: string) => call<{ node: { id: string; name: string } }>('POST', '/nodes/enroll', { name }),
   deleteNode: (id: string) => call('DELETE', `/nodes/${id}`),
+  tailnet: () => call<TailnetStatus>('GET', '/tailnet'),
+  joinTailnet: () => call<TailnetStatus>('POST', '/tailnet/join'),
+  leaveTailnet: () => call<TailnetStatus>('POST', '/tailnet/leave'),
+  setTransport: (transport: Transport) => call<{ relay: RelaySummary }>('PUT', '/transport', { transport }),
   relay: () => call<RelaySettings>('GET', '/relay'),
   saveRelay: (url: string, token: string | null, headers: Record<string, string> | null) =>
     call<{ relay: RelaySummary }>('PUT', '/relay', { url, token, headers }),

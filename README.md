@@ -3,7 +3,7 @@
 个人使用的轻量级 Web SSH 工作台。状态：阶段 0（Vaultwarden 接入验证）、阶段 1（单机 Agent）和阶段 2（中继）的功能都已写完，v0.1.0 已发布，Relay 已经过 Cloudflare Tunnel 部署并连通。还没有实测的：两个 Agent 在不同网络时的中继、Linux 和 Windows 上的安装；目前经 Cloudflare 的延迟偏高。进度见[开发计划](docs/开发计划.md)。
 
 - **Agent**：装在自己的电脑上，提供浏览器界面并执行 SSH；同时作为出口节点，让本账号的其他 Agent 经它连入所在网络。
-- **Relay Server**：对接两台 Agent 的连接，只转发密文。用 Docker 部署，经 Cloudflare Tunnel 对外。
+- **Agent 之间的连接**：默认走内嵌的 Tailscale，两台 Agent 优先直连。自建的 **Relay Server**（Docker 部署，经 Cloudflare Tunnel 对外）保留为备用，默认禁用。
 - **保险库**：资产和凭据全部存为自建 Vaultwarden 里的加密条目。
 
 ## 构建与运行
@@ -37,14 +37,16 @@ docker run -d --name webssh-dev-vaultwarden -p 127.0.0.1:18480:80 \
 
 前端开发：先启动 Agent，再在 `web/` 下执行 `pnpm dev`。
 
-## 中继
+## 出口节点
 
-连不到的内网主机，经另一台装了 Agent 的机器（出口节点）转发。部署步骤见[部署与更新](docs/部署与更新.md)第 1 节，概括起来：
+连不到的内网主机，经另一台装了 Agent 的机器（出口节点）转发。Agent 之间默认走内嵌的 Tailscale：
 
-1. 在一台长期开机的机器上用 `deploy/docker-compose.yml` 启动 Relay 和 cloudflared。Relay 首次启动会生成令牌，写在数据目录的 `relay.toml` 里，并在日志里打印一次。
-2. 在任意一台 Agent 的界面里点"节点"，填 Relay 地址和令牌，保存。设置存进保险库，同账号的其他 Agent 同步后自动拿到。
+1. 在 Tailscale 后台的访问策略里声明标签 `tag:webssh`，见 [Tailscale 接入方案](docs/Tailscale接入方案.md)第 5 节。
+2. 在每台要用这条路的 Agent 上点"节点"，再点"加入 Tailscale 网络"，在浏览器里打开显示的链接登录一次。
 3. 在内网里那台机器的 Agent 上点"把本机登记为出口节点"。之后它开机自动上线，不需要输入主密码。
-4. 其他 Agent 连接资产时，直连不通就自动经出口节点；标签上显示"直连"或"经 <节点名>"。
+4. 其他 Agent 连接资产时，直连不通就自动经出口节点；标签上显示"直连"、"经 <节点名> · P2P"或"经 <节点名> · DERP(<区域>)"。
+
+也可以在"节点"里把传输方式切到"自建 Relay"，部署步骤见[部署与更新](docs/部署与更新.md)第 1 节。两种传输之间不自动回退。
 
 ## 代码结构
 
@@ -59,7 +61,8 @@ docker run -d --name webssh-dev-vaultwarden -p 127.0.0.1:18480:80 \
 | `internal/session` | 会话保持、附着与重放、流量控制、空闲回收 |
 | `internal/webapi` | 本地 HTTP / WebSocket 接口、登录、安全校验 |
 | `internal/relay` | Relay 服务端：节点登记、配对转发、令牌、限额、心跳 |
-| `internal/tunnel` | Agent 间隧道：出口节点（服务端）、发起端拨号与复用 |
+| `internal/tunnel` | Agent 间隧道：出口节点（服务端）、发起端拨号与复用；传输可替换 |
+| `internal/tsnode` | 内嵌的 Tailscale 节点：入网、登出、在 tailnet 上监听和拨号、路径查询 |
 | `internal/node` | 保险库里的配置条目 `webssh:config`、本机出口节点的登记与启动 |
 | `internal/config` | 本机配置文件 |
 | `internal/update` | 版本清单签名校验、下载、替换自身、回滚 |
@@ -75,6 +78,7 @@ docker run -d --name webssh-dev-vaultwarden -p 127.0.0.1:18480:80 \
 | [架构方案](docs/架构方案.md) | 已确认的决定、组成、保险库、中继、路由、会话、更新 |
 | [接口与协议](docs/接口与协议.md) | Bitwarden 子集、条目字段、本地接口、终端数据流、Relay 协议、隧道 |
 | [部署与更新](docs/部署与更新.md) | Relay 的 Docker 部署、Agent 安装、发布流程、自动更新 |
+| [Tailscale 接入方案](docs/Tailscale接入方案.md) | 用内嵌 Tailscale 取代 Relay + Cloudflare：决定、设计、准备工作和验收项。代码已实现，尚未在真实网络上验收 |
 | [开发计划](docs/开发计划.md) | 分阶段任务、验收项、已知风险 |
 | [阶段 0 验证记录](docs/阶段0-验证记录.md) | Vaultwarden 接入的实测结果、与草案的差异、风险 |
 | [v0.1 技术设计方案](docs/历史/v0.1-技术设计方案.md) | 最初的讨论稿，已被取代 |

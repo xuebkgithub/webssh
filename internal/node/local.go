@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
@@ -25,9 +26,21 @@ type Local struct {
 	Name        string             `json:"name"`
 	IdentityKey string             `json:"identityKey"` // 节点身份私钥，只在本机
 	TunnelPub   string             `json:"tunnelPub"`   // 账号隧道公钥
+	Transport   string             `json:"transport,omitempty"`
 	Relay       tunnel.RelayConfig `json:"relay"`
 	// Deny 是这个节点不替别人访问的网段（CIDR），手工编辑，可空。
 	Deny []string `json:"deny,omitempty"`
+}
+
+// Mode 返回本机出口节点使用的传输方式。
+func (l *Local) Mode() string { return normalizeTransport(l.Transport) }
+
+// Tailnet 是出口节点用到的 Tailscale 能力，由 internal/tsnode 提供。
+type Tailnet interface {
+	// Listen 在 tailnet 上监听隧道端口；本机没入网时返回错误。
+	Listen(ctx context.Context) (net.Listener, error)
+	// Addr 返回本机在 tailnet 里的地址；本机没入网时返回错误。
+	Addr(ctx context.Context) (string, error)
 }
 
 // Manager 负责本机出口节点的登记、启动和停止。
@@ -37,6 +50,8 @@ type Manager struct {
 	log     *slog.Logger
 	// Busy 返回 true 时出口节点拒绝新的隧道。
 	Busy func() bool
+	// Tailnet 在使用 Tailscale 传输时必须设置。
+	Tailnet Tailnet
 
 	mu      sync.Mutex
 	started bool
@@ -44,6 +59,7 @@ type Manager struct {
 	exit    *tunnel.Exit
 	cancel  context.CancelFunc
 	err     string
+	waiting string // Tailscale 传输下暂时无法监听的原因
 }
 
 // Open 读取本机的节点文件。上线要另外调用 Start。
@@ -92,14 +108,18 @@ func (m *Manager) NodeID() string {
 	return ""
 }
 
-// Status 返回本机出口节点与 Relay 的连接状态。
+// Status 返回本机出口节点的在线状态。
 func (m *Manager) Status() tunnel.ExitStatus {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.exit == nil {
 		return tunnel.ExitStatus{Error: m.err}
 	}
-	return m.exit.Status()
+	st := m.exit.Status()
+	if !st.Connected && m.waiting != "" {
+		st.Error = m.waiting
+	}
+	return st
 }
 
 // Tunnels 返回本机正在替别人服务的隧道数量。
@@ -118,7 +138,7 @@ func (m *Manager) start() {
 		m.cancel()
 		m.cancel, m.exit = nil, nil
 	}
-	m.err = ""
+	m.err, m.waiting = "", ""
 	l := m.local
 	if l == nil || !m.started {
 		return
@@ -127,8 +147,12 @@ func (m *Manager) start() {
 		m.err = msg
 		m.log.Error("出口节点无法启动: " + msg)
 	}
-	if !l.Relay.Configured() {
+	if l.Mode() == TransportRelay && !l.Relay.Configured() {
 		fail("还没有配置 Relay")
+		return
+	}
+	if l.Mode() == TransportTailscale && m.Tailnet == nil {
+		fail("这个程序没有启用 Tailscale")
 		return
 	}
 	host, err := ssh.ParsePrivateKey([]byte(strings.TrimSpace(l.IdentityKey) + "\n"))
@@ -155,7 +179,41 @@ func (m *Manager) start() {
 	m.exit = &tunnel.Exit{NodeID: l.NodeID, Relay: l.Relay, HostKey: host, TunnelPub: pub, Deny: deny,
 		Version: m.version, Log: m.log, Busy: m.Busy}
 	m.cancel = cancel
-	go m.exit.Run(ctx)
+	if l.Mode() == TransportRelay {
+		go m.exit.Run(ctx)
+	} else {
+		go m.listenTailnet(ctx, m.exit)
+	}
+}
+
+// listenTailnet 在 tailnet 上提供隧道服务。本机还没入网或监听中断时每隔几秒重试。
+func (m *Manager) listenTailnet(ctx context.Context, exit *tunnel.Exit) {
+	for ctx.Err() == nil {
+		ln, err := m.Tailnet.Listen(ctx)
+		if err == nil {
+			m.setWaiting(exit, "")
+			err = exit.Listen(ctx, ln)
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			m.setWaiting(exit, strings.TrimPrefix(err.Error(), "tsnode: "))
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(3 * time.Second):
+		}
+	}
+}
+
+func (m *Manager) setWaiting(exit *tunnel.Exit, reason string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.exit == exit {
+		m.waiting = reason
+	}
 }
 
 func (m *Manager) save() error {
@@ -167,7 +225,8 @@ func (m *Manager) save() error {
 }
 
 // Enroll 把本机登记为出口节点：生成身份密钥存本机，把节点公钥写入保险库的配置条目。
-// 已登记时沿用原来的节点 ID 和身份密钥，只更新名称、Relay 和账号隧道公钥。
+// 已登记时沿用原来的节点 ID 和身份密钥，只更新名称、传输设置和账号隧道公钥。
+// 使用 Tailscale 传输时本机必须已经入网，它的 tailnet 地址一并写入条目。
 func (m *Manager) Enroll(ctx context.Context, v *vault.Vault, name string) (Entry, error) {
 	name = strings.TrimSpace(name)
 	if name == "" || len(name) > 64 {
@@ -177,8 +236,18 @@ func (m *Manager) Enroll(ctx context.Context, v *vault.Vault, name string) (Entr
 	if err != nil {
 		return Entry{}, err
 	}
-	if !acc.Relay.Configured() {
-		return Entry{}, tunnel.ErrNotConfigured
+	tailnetAddr := ""
+	if acc.Mode() == TransportRelay {
+		if !acc.Relay.Configured() {
+			return Entry{}, tunnel.ErrNotConfigured
+		}
+	} else {
+		if m.Tailnet == nil {
+			return Entry{}, errors.New("这个程序没有启用 Tailscale")
+		}
+		if tailnetAddr, err = m.Tailnet.Addr(ctx); err != nil {
+			return Entry{}, err
+		}
 	}
 	if _, err := acc.EnsureTunnelKey(); err != nil {
 		return Entry{}, err
@@ -200,12 +269,16 @@ func (m *Manager) Enroll(ctx context.Context, v *vault.Vault, name string) (Entr
 	if err != nil {
 		return Entry{}, err
 	}
-	l.Name, l.Relay, l.TunnelPub = name, acc.Relay, acc.TunnelPub()
-	entry := Entry{ID: l.NodeID, Name: name, EnrolledAt: now(),
+	l.Name, l.Relay, l.TunnelPub, l.Transport = name, acc.Relay, acc.TunnelPub(), acc.Mode()
+	entry := Entry{ID: l.NodeID, Name: name, EnrolledAt: now(), TailnetAddr: tailnetAddr,
 		HostKey: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey())))}
 	replaced := false
 	for i := range acc.Nodes {
 		if acc.Nodes[i].ID == entry.ID {
+			if entry.TailnetAddr == "" {
+				// 用 Relay 传输时重新登记，不丢掉以前记下的 tailnet 地址。
+				entry.TailnetAddr = acc.Nodes[i].TailnetAddr
+			}
 			acc.Nodes[i], replaced = entry, true
 		}
 	}
@@ -232,11 +305,11 @@ func (m *Manager) Unenroll() {
 	if m.cancel != nil {
 		m.cancel()
 	}
-	m.cancel, m.exit, m.local, m.err = nil, nil, nil, ""
+	m.cancel, m.exit, m.local, m.err, m.waiting = nil, nil, nil, "", ""
 	os.Remove(m.path)
 }
 
-// Reconcile 在保险库解锁或同步后调用：Relay 设置变了就更新本机副本并重连。
+// Reconcile 在保险库解锁或同步后调用：传输方式或 Relay 设置变了就更新本机副本并重启出口。
 // 返回本机是否需要重新登记（已被从名单移除，或账号隧道密钥已轮换）。
 func (m *Manager) Reconcile(acc *Account) (needsReenroll bool) {
 	m.mu.Lock()
@@ -247,16 +320,53 @@ func (m *Manager) Reconcile(acc *Account) (needsReenroll bool) {
 	if _, ok := acc.Node(m.local.NodeID); !ok || acc.TunnelPub() != m.local.TunnelPub {
 		return true
 	}
+	changed := false
+	if acc.Mode() != m.local.Mode() {
+		m.local.Transport, changed = acc.Mode(), true
+	}
 	if acc.Relay.Configured() && !sameRelay(acc.Relay, m.local.Relay) {
 		m.local.Relay = acc.Relay
+		// Relay 设置只在用 Relay 传输时才需要重启出口。
+		changed = changed || m.local.Mode() == TransportRelay
+	}
+	if changed {
 		if err := m.save(); err != nil {
-			m.log.Error("更新本机的 Relay 设置失败", "err", err)
+			m.log.Error("更新本机的传输设置失败", "err", err)
 			return false
 		}
 		m.start()
-		m.log.Info("Relay 设置已变化，出口节点已按新设置重连")
+		m.log.Info("传输设置已变化，出口节点已按新设置重启", "transport", m.local.Mode())
 	}
 	return false
+}
+
+// SyncTailnetAddr 在保险库解锁或同步后调用：本机是登记过的出口节点、用 Tailscale 传输、
+// 且本机的 tailnet 地址和条目里登记的不同（例如重新入网后）时，把新地址写回保险库。
+// 返回是否写入了。本机没入网时什么也不做。
+func (m *Manager) SyncTailnetAddr(ctx context.Context, v *vault.Vault, acc *Account) (bool, error) {
+	l := m.Local()
+	if l == nil || acc.Mode() != TransportTailscale || m.Tailnet == nil {
+		return false, nil
+	}
+	addr, err := m.Tailnet.Addr(ctx)
+	if err != nil {
+		return false, nil
+	}
+	for i := range acc.Nodes {
+		if acc.Nodes[i].ID != l.NodeID {
+			continue
+		}
+		if acc.Nodes[i].TailnetAddr == addr {
+			return false, nil
+		}
+		acc.Nodes[i].TailnetAddr = addr
+		if err := acc.Save(ctx, v); err != nil {
+			return false, err
+		}
+		m.log.Info("本机的 Tailscale 地址已写入保险库", "node", l.NodeID, "addr", addr)
+		return true, nil
+	}
+	return false, nil
 }
 
 func sameRelay(a, b tunnel.RelayConfig) bool {

@@ -97,6 +97,7 @@ type connectResult struct {
 	presented string
 	node      string // 空表示直连
 	nodeName  string
+	transport string // 经出口节点时 Agent 之间的传输方式
 	steps     []diagStep
 }
 
@@ -142,23 +143,12 @@ func (s *Server) connectAsset(ctx context.Context, a asset.Asset, known, accept,
 			candidates = []string{forced}
 		case a.ExitNode != "" && a.ExitNode != self:
 			candidates = []string{a.ExitNode}
-		case !acc.Relay.Configured():
-			candErr = tunnel.ErrNotConfigured
 		default:
 			// 没有指定出口节点：向所有在线的节点探测。
 			qctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-			rs, err := s.refreshRelay(qctx)
+			candidates, candErr = s.onlineNodes(qctx, acc, self)
 			cancel()
-			if err != nil {
-				candErr = err
-				break
-			}
-			for _, n := range rs.Nodes {
-				if _, ok := acc.Node(n.ID); ok && n.ID != self {
-					candidates = append(candidates, n.ID)
-				}
-			}
-			if len(candidates) == 0 {
+			if candErr == nil && len(candidates) == 0 {
 				candErr = tunnel.ErrNodeOffline
 			}
 		}
@@ -191,7 +181,7 @@ func (s *Server) connectAsset(ctx context.Context, a asset.Asset, known, accept,
 		res.steps = append(res.steps, step)
 		res.client, res.presented, res.node = client, presented, nodeID
 		if nodeID != "" {
-			res.nodeName = nodeName(nodeID)
+			res.nodeName, res.transport = nodeName(nodeID), acc.Mode()
 		}
 		return nil
 	}
@@ -307,7 +297,19 @@ func (s *Server) pathChoices(ctx context.Context, acc *node.Account, a asset.Ass
 	if a.Route != asset.RouteRelay {
 		out = append(out, map[string]any{"path": "direct", "name": "直连"})
 	}
-	if a.Route == asset.RouteDirect || !acc.Relay.Configured() {
+	if a.Route == asset.RouteDirect {
+		return out
+	}
+	if acc.Mode() == node.TransportTailscale {
+		ids, _ := s.onlineNodes(ctx, acc, self)
+		for _, id := range ids {
+			if e, ok := acc.Node(id); ok {
+				out = append(out, map[string]any{"path": id, "name": "经 " + e.Name})
+			}
+		}
+		return out
+	}
+	if !acc.Relay.Configured() {
 		return out
 	}
 	s.relay.mu.Lock()

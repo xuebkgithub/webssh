@@ -1,5 +1,7 @@
-// Package tunnel 实现 Agent 之间经 Relay 的端到端隧道：在配对出的字节流上再跑一层
+// Package tunnel 实现 Agent 之间的端到端隧道：在一条到对端的字节流上再跑一层
 // SSH，出口节点是服务端。目标连接是这层 SSH 上的 direct-tcpip 通道。
+// 字节流怎么来由传输决定：发起端是 Transport，出口节点是 Exit.Run（Relay）
+// 或 Exit.Listen（任意 net.Listener）。
 // 约定见 docs/接口与协议.md 第 5、6 节。
 package tunnel
 
@@ -36,6 +38,8 @@ var (
 	ErrTunnelAuth = errors.New("tunnel: 隧道认证失败")
 	// ErrProtoMismatch 表示两端的协议版本不兼容。
 	ErrProtoMismatch = errors.New("tunnel: 协议版本不兼容")
+	// ErrTunnelLost 表示到出口节点的隧道在使用中断开，重建一次后仍然不通。
+	ErrTunnelLost = errors.New("tunnel: 到出口节点的隧道中断")
 	// ErrNotConfigured 表示还没有配置 Relay。
 	ErrNotConfigured = errors.New("tunnel: 尚未配置 Relay")
 )
@@ -204,7 +208,19 @@ func keepalive(conn ssh.Conn, stop <-chan struct{}) {
 	}
 }
 
-// wsNetConn 把 WebSocket 包成字节流。上下文结束时连接随之关闭。
-func wsNetConn(ctx context.Context, c *websocket.Conn) net.Conn {
-	return websocket.NetConn(ctx, c, websocket.MessageBinary)
+// wsNetConn 把 WebSocket 包成字节流。Close 立即断开，不等对端的关闭握手。
+func wsNetConn(c *websocket.Conn) net.Conn {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &wsConn{Conn: websocket.NetConn(ctx, c, websocket.MessageBinary), ws: c, cancel: cancel}
+}
+
+type wsConn struct {
+	net.Conn
+	ws     *websocket.Conn
+	cancel context.CancelFunc
+}
+
+func (c *wsConn) Close() error {
+	c.cancel()
+	return c.ws.CloseNow()
 }

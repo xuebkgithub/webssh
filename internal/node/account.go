@@ -27,23 +27,43 @@ const ConfigItemName = "webssh:config"
 // ErrBadConfig 表示配置条目的内容无法解析。为避免覆盖用户数据，此时拒绝写入。
 var ErrBadConfig = errors.New("node: 保险库里的 webssh:config 内容无法解析")
 
+// Agent 之间的传输方式。
+const (
+	TransportTailscale = "tailscale" // 内嵌的 Tailscale，默认
+	TransportRelay     = "relay"     // 自建 Relay
+)
+
 // Entry 是一个登记过的出口节点。
 type Entry struct {
 	ID         string `json:"id"`
 	Name       string `json:"name"`
 	HostKey    string `json:"hostKey"`
 	EnrolledAt string `json:"enrolledAt"`
+	// TailnetAddr 是节点在 Tailscale 网络里的地址，用 Tailscale 传输时发起端拨它。
+	TailnetAddr string `json:"tailnetAddr,omitempty"`
 }
 
 // Account 是配置条目的内容。
 type Account struct {
-	Version   int                `json:"version"`
+	Version int `json:"version"`
+	// Transport 为空时按 TransportTailscale 处理，读取用 Mode。
+	Transport string             `json:"transport,omitempty"`
 	Relay     tunnel.RelayConfig `json:"relay"`
 	TunnelKey string             `json:"tunnelKey"`
 	Nodes     []Entry            `json:"nodes"`
 
 	itemID string
 	extra  map[string]json.RawMessage // 不认识的字段，写回时原样保留
+}
+
+// Mode 返回账号使用的传输方式。
+func (a *Account) Mode() string { return normalizeTransport(a.Transport) }
+
+func normalizeTransport(t string) string {
+	if t == TransportRelay {
+		return TransportRelay
+	}
+	return TransportTailscale
 }
 
 // Node 按 ID 查找节点。
@@ -101,7 +121,7 @@ func LoadAccount(v *vault.Vault) (*Account, error) {
 		if err := json.Unmarshal([]byte(it.Notes), a); err != nil {
 			return nil, ErrBadConfig
 		}
-		for _, k := range []string{"version", "relay", "tunnelKey", "nodes"} {
+		for _, k := range []string{"version", "transport", "relay", "tunnelKey", "nodes"} {
 			delete(a.extra, k)
 		}
 		return a, nil
@@ -122,6 +142,9 @@ func (a *Account) Save(ctx context.Context, v *vault.Vault) error {
 		out[k] = raw
 	}
 	out["version"], out["relay"], out["tunnelKey"], out["nodes"] = a.Version, a.Relay, a.TunnelKey, a.Nodes
+	if a.Transport != "" {
+		out["transport"] = a.Transport
+	}
 	body, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {
 		return err

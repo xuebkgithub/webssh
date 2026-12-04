@@ -67,7 +67,8 @@ func (s *Server) nodeHostKey(id string) (ssh.PublicKey, bool) {
 	return key, err == nil
 }
 
-// reconcileNode 在解锁或同步后，让本机的出口节点跟上保险库里的 Relay 设置。
+// reconcileNode 在解锁或同步后，让本机的出口节点跟上保险库里的传输设置，
+// 并把本机变化了的 tailnet 地址写回保险库。
 func (s *Server) reconcileNode(v *vault.Vault) {
 	acc, err := node.LoadAccount(v)
 	if err != nil {
@@ -75,16 +76,23 @@ func (s *Server) reconcileNode(v *vault.Vault) {
 	}
 	st := &s.relay
 	stale := s.node.Reconcile(acc)
+	if !stale {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		if _, err := s.node.SyncTailnetAddr(ctx, v, acc); err != nil {
+			s.log.Warn("把本机的 Tailscale 地址写入保险库失败，下次同步时再试", "err", err)
+		}
+		cancel()
+	}
 	st.mu.Lock()
 	st.stale = stale
 	st.mu.Unlock()
 }
 
-// refreshRelay 向 Relay 查询版本和在线节点。
+// refreshRelay 向 Relay 查询版本和在线节点。不用 Relay 传输时不发请求。
 func (s *Server) refreshRelay(ctx context.Context) (*tunnel.RelayStatus, error) {
 	cfg := s.relayConfig()
 	st := &s.relay
-	if !cfg.Configured() {
+	if !cfg.Configured() || s.transport() != node.TransportRelay {
 		st.mu.Lock()
 		st.status, st.err, st.checked = nil, "", time.Now()
 		st.mu.Unlock()
@@ -123,7 +131,8 @@ func (s *Server) relaySummary() map[string]any {
 	st := &s.relay
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	out := map[string]any{"configured": s.relayConfig().Configured(), "connected": st.status != nil}
+	out := map[string]any{"configured": s.relayConfig().Configured(), "connected": st.status != nil,
+		"transport": s.transport(), "tailnet": s.tailnet.Status(context.Background())}
 	if st.status != nil {
 		out["version"], out["latest"] = st.status.Version, st.status.Latest
 		out["updateAvailable"] = st.status.Latest != "" && update.Newer(st.status.Latest, st.status.Version)
@@ -233,20 +242,35 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-	rs, _ := s.refreshRelay(ctx)
-	cancel()
-	online := map[string]tunnel.NodeStatus{}
-	if rs != nil {
-		for _, n := range rs.Nodes {
-			online[n.ID] = n
-		}
-	}
+	defer cancel()
 	self := s.node.NodeID()
 	nodes := make([]map[string]any, 0, len(acc.Nodes))
-	for _, n := range acc.Nodes {
-		o, ok := online[n.ID]
-		nodes = append(nodes, map[string]any{"id": n.ID, "name": n.Name, "enrolledAt": n.EnrolledAt,
-			"fingerprint": fingerprintOf(n.HostKey), "online": ok, "version": o.Version, "self": n.ID == self})
+	if acc.Mode() == node.TransportRelay {
+		rs, _ := s.refreshRelay(ctx)
+		online := map[string]tunnel.NodeStatus{}
+		if rs != nil {
+			for _, n := range rs.Nodes {
+				online[n.ID] = n
+			}
+		}
+		for _, n := range acc.Nodes {
+			o, ok := online[n.ID]
+			nodes = append(nodes, map[string]any{"id": n.ID, "name": n.Name, "enrolledAt": n.EnrolledAt,
+				"fingerprint": fingerprintOf(n.HostKey), "online": ok, "version": o.Version, "self": n.ID == self})
+		}
+	} else {
+		peers, _ := s.tailnet.Peers(ctx)
+		selfOnline := s.node.Status().Connected
+		for _, n := range acc.Nodes {
+			p := peers[n.TailnetAddr]
+			online := p.Online
+			if n.ID == self {
+				online = selfOnline
+			}
+			nodes = append(nodes, map[string]any{"id": n.ID, "name": n.Name, "enrolledAt": n.EnrolledAt,
+				"fingerprint": fingerprintOf(n.HostKey), "online": online, "self": n.ID == self,
+				"tailnetAddr": n.TailnetAddr, "via": p.Path})
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"nodes": nodes, "relay": s.relaySummary()})
 	return nil

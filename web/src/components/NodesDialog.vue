@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
-import { NButton, NInput, NModal } from 'naive-ui'
-import { CircleArrowUp, TriangleExclamationPoint, X } from '@lucide/vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { NButton, NInput, NModal, NRadioButton, NRadioGroup } from 'naive-ui'
+import { CircleArrowUp, ExternalLink, TriangleExclamationPoint, X } from '@lucide/vue'
 import { useConfirm } from '../ui'
 import IconBtn from './IconBtn.vue'
-import { api, ApiError, type NodeInfo, type RelaySummary } from '../api'
+import { api, ApiError, type NodeInfo, type RelaySummary, type TailnetStatus, type Transport } from '../api'
 
 defineProps<{ online: boolean }>()
 const emit = defineEmits<{ close: []; changed: [] }>()
@@ -13,6 +13,12 @@ const show = ref(true)
 
 const nodes = ref<NodeInfo[]>([])
 const relay = ref<RelaySummary | null>(null)
+const tailnet = ref<TailnetStatus | null>(null)
+const transport = computed<Transport>(() => relay.value?.transport ?? 'tailscale')
+// 本机能不能登记为出口节点：用 Tailscale 时要先入网，用 Relay 时要先配置好。
+const canEnroll = computed(() =>
+  transport.value === 'tailscale' ? tailnet.value?.state === 'running' : !!relay.value?.configured,
+)
 const url = ref('')
 const token = ref('')
 const tokenSet = ref(false)
@@ -33,12 +39,72 @@ async function load() {
     headerNames.value = r.headerNames
     nodes.value = n.nodes
     relay.value = n.relay
+    tailnet.value = n.relay.tailnet
     loaded.value = true
+    watchTailnet()
   } catch (e) {
     error.value = (e as ApiError).message
   }
 }
 onMounted(load)
+
+// 等用户在浏览器里登录期间，每两秒查一次状态；入网后刷新整页数据。
+let tailnetTimer = 0
+function watchTailnet() {
+  window.clearTimeout(tailnetTimer)
+  const s = tailnet.value?.state
+  if (s !== 'starting' && s !== 'needsLogin') return
+  tailnetTimer = window.setTimeout(async () => {
+    try {
+      tailnet.value = await api.tailnet()
+      if (tailnet.value.state === 'running') {
+        note.value = '本机已加入 Tailscale 网络。'
+        await load()
+        emit('changed')
+        return
+      }
+    } catch {
+      /* 下一轮再试 */
+    }
+    watchTailnet()
+  }, 2000)
+}
+onBeforeUnmount(() => window.clearTimeout(tailnetTimer))
+
+function joinTailnet() {
+  run(async () => {
+    tailnet.value = await api.joinTailnet()
+  })
+}
+
+async function leaveTailnet() {
+  const extra = relay.value?.exit ? '本机是出口节点，退出后别的 Agent 连不上它。' : ''
+  if (
+    !(await confirm({
+      title: '退出 Tailscale 网络？',
+      content: `本机保存的登录状态会被删除，再次加入需要重新登录。${extra}Tailscale 后台里的这台设备可以随后删掉。`,
+      confirmText: '退出',
+      danger: true,
+    }))
+  )
+    return
+  run(async () => {
+    tailnet.value = await api.leaveTailnet()
+  })
+}
+
+async function switchTransport(t: Transport) {
+  if (t === transport.value) return
+  const what =
+    t === 'relay'
+      ? '改用自建 Relay 后，Agent 之间不再走 Tailscale，延迟通常更高。'
+      : '改用 Tailscale 后，Agent 之间不再经 Relay。每台 Agent 都要加入 Tailscale 网络，出口节点要重新登记一次。'
+  if (!(await confirm({ title: '切换传输方式？', content: `${what}这个设置保存在保险库里，同账号的其他 Agent 同步后一起切换；已打开的终端不受影响。`, confirmText: '切换' })))
+    return
+  run(async () => {
+    await api.setTransport(t)
+  })
+}
 
 async function run(fn: () => Promise<void>) {
   busy.value = true
@@ -82,6 +148,15 @@ function enroll() {
   })
 }
 
+function nodeState(n: NodeInfo) {
+  if (transport.value === 'tailscale' && !n.tailnetAddr) return '未登记 Tailscale 地址，需在那台机器上重新登记'
+  if (!n.online) return '离线'
+  if (n.version) return `在线 · ${n.version}`
+  if (n.via === 'p2p') return '在线 · P2P'
+  if (n.via?.startsWith('derp:')) return `在线 · DERP(${n.via.slice(5)})`
+  return '在线'
+}
+
 async function remove(n: NodeInfo) {
   const extra = n.self ? '本机会停止充当出口。' : '那台机器上的 Agent 之后无法再被连接，需要重新登记。'
   if (!(await confirm({ title: `移除出口节点"${n.name}"？`, content: extra, confirmText: '移除', danger: true }))) return
@@ -100,12 +175,67 @@ async function remove(n: NodeInfo) {
       </header>
       <div class="body">
         <p class="hint">
-          连不到的内网主机，可以经另一台装了 Agent 的机器（出口节点）转发。两台 Agent 都只向 Relay 发起出站连接，
-          Relay 只转发密文，看不到目标地址、用户名和终端内容。
+          连不到的内网主机，可以经另一台装了 Agent 的机器（出口节点）转发。两台 Agent 之间的内容是端到端加密的，
+          途经的 Tailscale 或 Relay 看不到目标地址、用户名和终端内容。
         </p>
 
-        <h3>Relay</h3>
-        <form @submit.prevent="saveRelay">
+        <div class="line">
+          <span class="label-inline">Agent 之间的传输</span>
+          <NRadioGroup :value="transport" size="small" :disabled="busy || !online || !loaded" @update:value="switchTransport">
+            <NRadioButton value="tailscale">Tailscale</NRadioButton>
+            <NRadioButton value="relay">自建 Relay</NRadioButton>
+          </NRadioGroup>
+        </div>
+
+        <template v-if="transport === 'tailscale'">
+          <h3>Tailscale</h3>
+          <template v-if="tailnet?.state === 'running'">
+            <div class="line">
+              <span class="state"><span class="dot ok" />已加入 · {{ tailnet.name }} · <span class="mono">{{ tailnet.addr }}</span></span>
+              <span class="spacer" />
+              <NButton :disabled="busy" @click="leaveTailnet">退出网络</NButton>
+            </div>
+          </template>
+          <template v-else-if="tailnet?.state === 'needsLogin'">
+            <p v-if="tailnet.loginUrl" class="callout">
+              <ExternalLink :size="15" />
+              <span>
+                在浏览器里打开下面的链接，登录你的 Tailscale 账号，把本机加入网络。登录完成后这里会自动更新。<br />
+                <a class="login-url mono" :href="tailnet.loginUrl" target="_blank" rel="noopener noreferrer">{{ tailnet.loginUrl }}</a>
+              </span>
+            </p>
+            <div class="line">
+              <span class="state muted"><span class="dot warn" />{{ tailnet.loginUrl ? '等待登录…' : '正在获取登录链接…' }}</span>
+              <span class="spacer" />
+              <NButton :disabled="busy" @click="leaveTailnet">取消</NButton>
+            </div>
+          </template>
+          <template v-else-if="tailnet?.state === 'starting'">
+            <div class="line">
+              <span class="state muted"><span class="dot warn" />正在连接 Tailscale…</span>
+              <span class="spacer" />
+              <NButton :disabled="busy" @click="leaveTailnet">取消</NButton>
+            </div>
+          </template>
+          <template v-else>
+            <div class="line">
+              <span class="state muted"><span class="dot" />本机还没有加入</span>
+              <span class="spacer" />
+              <NButton type="primary" :loading="busy" :disabled="busy || !loaded" @click="joinTailnet">加入 Tailscale 网络</NButton>
+            </div>
+            <p class="hint">
+              加入时需要在浏览器里登录一次 Tailscale。要用这条路的每台 Agent 都要加入，包括只发起连接的机器。
+              加入前请先在 Tailscale 后台的访问策略里声明标签 <code>tag:webssh</code>。
+            </p>
+          </template>
+          <p v-if="tailnet?.error" class="callout warn">
+            <TriangleExclamationPoint :size="15" />
+            <span>{{ tailnet.error }}</span>
+          </p>
+        </template>
+
+        <h3 v-if="transport === 'relay'">Relay</h3>
+        <form v-if="transport === 'relay'" @submit.prevent="saveRelay">
           <label class="field">
             <span class="label">地址</span>
             <NInput v-model:value="url" class="mono-input" placeholder="wss://relay.example.com" :disabled="!online" :input-props="{ spellcheck: false }" />
@@ -161,7 +291,7 @@ async function remove(n: NodeInfo) {
               <div>{{ n.name }}<span v-if="n.self" class="tag">本机</span></div>
               <div class="mono muted" title="节点公钥指纹">{{ n.fingerprint }}</div>
             </div>
-            <span class="muted small">{{ n.online ? `在线${n.version ? ' · ' + n.version : ''}` : '离线' }}</span>
+            <span class="muted small">{{ nodeState(n) }}</span>
             <IconBtn label="移除" small danger :disabled="busy || !online" @click="remove(n)"><X :size="14" /></IconBtn>
           </li>
         </ul>
@@ -173,23 +303,23 @@ async function remove(n: NodeInfo) {
         </p>
         <p v-else-if="relay?.exit && !relay.exit.connected" class="callout warn">
           <TriangleExclamationPoint :size="15" />
-          本机是出口节点，但现在没有连上 Relay{{ relay.exit.error ? '：' + relay.exit.error : '' }}。
+          本机是出口节点，但现在没有上线{{ relay.exit.error ? '：' + relay.exit.error : '' }}。
         </p>
         <form class="line" @submit.prevent="enroll">
           <NInput
             v-model:value="nodeName"
             :placeholder="relay?.exit ? `重新登记本机（当前名称：${relay.exit.name}）` : '给本机起个名字，例如 家里的 NAS'"
             :maxlength="64"
-            :disabled="!online || !relay?.configured"
+            :disabled="!online || !canEnroll"
           />
-          <NButton attr-type="submit" :disabled="busy || !online || !relay?.configured || !nodeName.trim()">
+          <NButton attr-type="submit" :disabled="busy || !online || !canEnroll || !nodeName.trim()">
             {{ relay?.exit ? '重新登记本机' : '把本机登记为出口节点' }}
           </NButton>
         </form>
         <p class="hint">
           登记后，同一个账号的其他 Agent 可以经本机访问本机能连到的任何地址。
           <template v-if="!online">当前离线，不能修改。</template>
-          <template v-else-if="!relay?.configured">先保存 Relay 设置。</template>
+          <template v-else-if="!canEnroll">{{ transport === 'tailscale' ? '先让本机加入 Tailscale 网络。' : '先保存 Relay 设置。' }}</template>
         </p>
 
         <p v-if="note" class="callout ok">{{ note }}</p>
@@ -212,5 +342,7 @@ async function remove(n: NodeInfo) {
 .who .mono { font-size: 11px; }
 .tag { margin-left: 8px; font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); }
 .small { font-size: 12px; white-space: nowrap; }
+.label-inline { font-size: 13px; color: var(--muted); }
+.login-url { display: inline-block; margin-top: 6px; word-break: break-all; color: var(--accent); }
 .none { padding: 14px; border-radius: 10px; background: var(--hover); font-size: 13px; text-align: center; }
 </style>

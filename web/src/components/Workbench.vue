@@ -43,6 +43,8 @@ interface Tab {
   title: string
   path: string
   pathName: string
+  transport: string
+  via: string
   state: PaneState
   detail: string
 }
@@ -237,7 +239,17 @@ async function loadSessions() {
     const { sessions } = await api.sessions()
     for (const s of sessions) {
       if (!tabs.value.some((t) => t.id === s.id)) {
-        tabs.value.push({ id: s.id, assetId: s.assetId, title: s.title, path: s.path, pathName: s.pathName ?? '', state: 'connecting', detail: '' })
+        tabs.value.push({
+          id: s.id,
+          assetId: s.assetId,
+          title: s.title,
+          path: s.path,
+          pathName: s.pathName ?? '',
+          transport: s.transport ?? '',
+          via: s.via ?? '',
+          state: 'connecting',
+          detail: '',
+        })
       }
     }
     if (!activeTab.value && tabs.value.length) activeTab.value = tabs.value[0].id
@@ -246,10 +258,27 @@ async function loadSessions() {
   }
 }
 
+// 经 Tailscale 的会话，Agent 之间的路径会变（刚连上常是 DERP，随后升级为直连），定时刷新标签上的显示。
+async function refreshVia() {
+  if (!tabs.value.some((t) => t.transport === 'tailscale' && t.state !== 'exited')) return
+  try {
+    const { sessions } = await api.sessions()
+    for (const s of sessions) {
+      const t = tabs.value.find((t) => t.id === s.id)
+      if (t) t.via = s.via ?? ''
+    }
+  } catch {
+    /* 只影响显示，忽略 */
+  }
+}
+let viaTimer = 0
+
 onMounted(() => {
   load()
   loadSessions()
+  viaTimer = window.setInterval(refreshVia, 5000)
 })
+onBeforeUnmount(() => window.clearInterval(viaTimer))
 // 解锁后（包括自动锁定后重新输入主密码）重新拉取资产。
 watch(() => props.status.unlocked, (on) => on && load())
 watch(() => props.status.lastSync, () => load())
@@ -300,10 +329,14 @@ async function connect(asset: Asset, acceptHostKey?: string, path?: string) {
       title: session.title,
       path: session.path,
       pathName: session.pathName ?? '',
+      transport: session.transport ?? '',
+      via: session.via ?? '',
       state: 'connecting',
       detail: '',
     })
     activeTab.value = session.id
+    // 隧道刚建好，稍等一下就能拿到实际路径。
+    if (session.transport === 'tailscale') window.setTimeout(refreshVia, 1500)
     if (warning) message.warning(warning, { duration: 8000, closable: true })
     if (narrow.value) drawerOpen.value = false
     // 主机公钥或自动找到的出口节点可能刚写回条目。
@@ -377,12 +410,37 @@ function reconnect(tab: Tab) {
 
 function pathLabel(t: Tab) {
   if (t.path === 'direct') return '直连'
-  return `经 ${t.pathName || nodes.value.find((n) => n.id === t.path)?.name || t.path}`
+  const name = `经 ${t.pathName || nodes.value.find((n) => n.id === t.path)?.name || t.path}`
+  if (t.transport === 'relay') return `${name} · Relay`
+  if (t.transport !== 'tailscale') return name
+  if (t.via === 'p2p') return `${name} · P2P`
+  if (t.via === 'peer-relay') return `${name} · 节点中继`
+  if (t.via.startsWith('derp:')) return `${name} · DERP(${t.via.slice(5)})`
+  return name
+}
+
+function pathTitle(t: Tab) {
+  if (t.transport !== 'tailscale') return ''
+  if (t.via === 'p2p') return '两台 Agent 之间是点对点连接'
+  if (t.via.startsWith('derp:')) return '两台 Agent 之间经 Tailscale 的中继服务器转发，延迟会高一些'
+  if (t.via === 'peer-relay') return '两台 Agent 之间经 tailnet 里的另一台设备转发'
+  return ''
 }
 
 const relayHint = computed(() => {
   const r = props.status.relay
-  if (!r?.configured) return null
+  if (!r) return null
+  if (r.transport === 'tailscale') {
+    const tn = r.tailnet
+    if (tn.state === 'needsLogin') return { cls: 'warn', text: 'Tailscale 等待登录', title: tn.error ?? '' }
+    if (tn.state === 'starting') return { cls: '', text: 'Tailscale 连接中', title: tn.error ?? '' }
+    if (r.exit?.needsReenroll) return { cls: 'warn', text: '本机出口需重新登记', title: '' }
+    if (r.exit && !r.exit.connected) return { cls: 'warn', text: '本机出口未上线', title: r.exit.error ?? '' }
+    if (tn.state === 'off') return null
+    const exit = r.exit ? ` · 本机出口在线${r.exit.tunnels ? `（${r.exit.tunnels} 条隧道）` : ''}` : ''
+    return { cls: 'ok', text: `Tailscale 已加入${exit}`, title: `${tn.name ?? ''} ${tn.addr ?? ''}`.trim() }
+  }
+  if (!r.configured) return null
   if (!r.connected) return { cls: 'warn', text: 'Relay 连不上', title: r.error ?? '' }
   if (r.exit?.needsReenroll) return { cls: 'warn', text: '本机出口需重新登记', title: '' }
   if (r.exit && !r.exit.connected) return { cls: 'warn', text: '本机出口未上线', title: r.exit.error ?? '' }
@@ -585,7 +643,7 @@ const liveAssets = computed(() => new Set(tabs.value.filter((t) => t.state === '
           >
             <span class="dot" :class="{ ok: t.state === 'open', warn: t.state === 'connecting', bad: t.state === 'exited' || t.state === 'lost' }" />
             <span class="title">{{ t.title }}</span>
-            <span class="path" :class="{ relay: t.path !== 'direct' }">{{ pathLabel(t) }}</span>
+            <span class="path" :class="{ relay: t.path !== 'direct' }" :title="pathTitle(t)">{{ pathLabel(t) }}</span>
             <button class="icon-btn small close" aria-label="关闭会话" title="关闭会话" @click.stop="closeTab(t)"><X :size="13" /></button>
           </div>
         </div>

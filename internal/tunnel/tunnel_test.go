@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -77,7 +78,7 @@ func setup(t *testing.T) *env {
 	t.Cleanup(cancel)
 	go e.exit.Run(ctx)
 	e.dialer = &Dialer{
-		Relay:     func() RelayConfig { return e.relayCfg },
+		Transport: RelayTransport(func() RelayConfig { return e.relayCfg }),
 		TunnelKey: func() (ssh.Signer, error) { return e.tunnelKey, nil },
 		NodeKey: func(id string) (ssh.PublicKey, bool) {
 			if id == "office" || id == "ghost" {
@@ -174,7 +175,7 @@ func TestTunnelErrors(t *testing.T) {
 	}
 	// 令牌错误。
 	bad := &Dialer{TunnelKey: e.dialer.TunnelKey, NodeKey: e.dialer.NodeKey,
-		Relay: func() RelayConfig { return RelayConfig{URL: e.relayCfg.URL, Token: "wrong"} }}
+		Transport: RelayTransport(func() RelayConfig { return RelayConfig{URL: e.relayCfg.URL, Token: "wrong"} })}
 	if _, err := bad.Dial(ctx, "office", closed); !errors.Is(err, ErrRelayUnavailable) {
 		t.Fatalf("令牌错误: %v", err)
 	}
@@ -189,7 +190,7 @@ func TestTunnelMutualAuth(t *testing.T) {
 	target := echoServer(t)
 
 	// 发起端拿着别的隧道密钥：出口节点拒绝。
-	stranger := &Dialer{Relay: e.dialer.Relay, NodeKey: e.dialer.NodeKey,
+	stranger := &Dialer{Transport: e.dialer.Transport, NodeKey: e.dialer.NodeKey,
 		TunnelKey: func() (ssh.Signer, error) { return newSigner(t), nil }}
 	defer stranger.Close()
 	if _, err := stranger.Dial(ctx, "office", target); !errors.Is(err, ErrTunnelAuth) {
@@ -197,7 +198,7 @@ func TestTunnelMutualAuth(t *testing.T) {
 	}
 	// 保险库里登记的节点公钥和实际不符（有人冒充节点）：发起端拒绝，不发送任何东西。
 	other := newSigner(t).PublicKey()
-	fooled := &Dialer{Relay: e.dialer.Relay, TunnelKey: e.dialer.TunnelKey,
+	fooled := &Dialer{Transport: e.dialer.Transport, TunnelKey: e.dialer.TunnelKey,
 		NodeKey: func(string) (ssh.PublicKey, bool) { return other, true }}
 	defer fooled.Close()
 	if _, err := fooled.Dial(ctx, "office", target); !errors.Is(err, ErrTunnelAuth) {
@@ -241,4 +242,72 @@ func TestTunnelRebuildAfterExitRestart(t *testing.T) {
 	waitFor(t, func() bool { c2, err = e.dialer.Dial(ctx, "office", target); return err == nil })
 	roundTrip(t, c2, "after")
 	c2.Close()
+}
+
+// 不经 Relay：出口节点在一个普通监听器上接受连接，发起端用自定义传输直接拨它。
+// 内嵌 Tailscale 的传输走的就是这条路。
+func TestTunnelOverListener(t *testing.T) {
+	node, tunnelKey := newSigner(t), newSigner(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var busy atomic.Bool
+	exit := &Exit{NodeID: "office", HostKey: node, TunnelPub: tunnelKey.PublicKey(), Log: quiet,
+		Busy: busy.Load}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- exit.Listen(ctx, ln) }()
+	waitFor(t, func() bool { return exit.Status().Connected })
+
+	direct := func(ctx context.Context, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", ln.Addr().String())
+	}
+	newDialer := func(key ssh.Signer) *Dialer {
+		d := &Dialer{Transport: direct,
+			TunnelKey: func() (ssh.Signer, error) { return key, nil },
+			NodeKey:   func(string) (ssh.PublicKey, bool) { return node.PublicKey(), true }}
+		t.Cleanup(d.Close)
+		return d
+	}
+	target := echoServer(t)
+
+	d := newDialer(tunnelKey)
+	c, err := d.Dial(ctx, "office", target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundTrip(t, c, "hello")
+	if exit.Tunnels() != 1 {
+		t.Fatalf("隧道数量 = %d，应为 1", exit.Tunnels())
+	}
+	c.Close()
+
+	// 认证规则与经 Relay 时相同。
+	if _, err := newDialer(newSigner(t)).Dial(ctx, "office", target); !errors.Is(err, ErrTunnelAuth) {
+		t.Fatalf("陌生隧道密钥: %v", err)
+	}
+	// 忙碌时拒绝新的隧道，已有的不受影响。
+	busy.Store(true)
+	if _, err := newDialer(tunnelKey).Dial(ctx, "office", target); err == nil {
+		t.Fatal("忙碌时不应接受新的隧道")
+	}
+	c, err = d.Dial(ctx, "office", target)
+	if err != nil {
+		t.Fatalf("已有隧道应继续可用: %v", err)
+	}
+	roundTrip(t, c, "still")
+	c.Close()
+
+	// 停止后监听器关闭，已有隧道随之断开。
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Listen 返回 %v", err)
+	}
+	waitFor(t, func() bool { return exit.Tunnels() == 0 && !exit.Status().Connected })
+	if _, err := net.Dial("tcp", ln.Addr().String()); err == nil {
+		t.Fatal("停止后不应还能连上")
+	}
 }
