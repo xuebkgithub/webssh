@@ -31,9 +31,11 @@
 从 GitHub Releases 下载对应平台的 `webssh-agent`，然后：
 
 ```sh
-./webssh-agent install     # 复制到固定位置、注册登录自启并启动
+./webssh-agent install     # 复制到固定位置、注册自启并启动
 ./webssh-agent uninstall   # 移除，数据目录保留
 ```
+
+Linux 上注册的是 systemd 系统服务（开机启动，不依赖有人登录），这两条命令要用 root 运行。
 
 在浏览器打开 `http://127.0.0.1:8722`，首次填写 Vaultwarden 地址和账号邮箱，再用主密码登录。也可以不安装，直接运行 `./webssh-agent`。
 
@@ -112,7 +114,7 @@ docker run -d --name webssh-dev-vaultwarden -p 127.0.0.1:18480:80 \
 | `internal/config` | 本机配置文件 |
 | `internal/logx` | 统一日志：写文件并轮转、内存里保留最近一段供界面读取 |
 | `internal/update` | 版本清单签名校验、下载、替换自身、回滚 |
-| `internal/service` | 注册和移除登录自启（launchd、systemd、计划任务） |
+| `internal/service` | 注册和移除自启（launchd 用户代理、systemd 系统服务、计划任务） |
 | `web` | Vue 3 + Naive UI 前端，构建产物嵌入 Agent |
 | `Dockerfile`、`deploy/` | Relay 镜像和 compose 示例 |
 

@@ -1,7 +1,7 @@
 // webssh-agent 是装在用户电脑上的程序：提供浏览器界面、读写保险库、执行 SSH。
 //
 //	webssh-agent [-data 目录] [-log 文件]   运行
-//	webssh-agent install [-data 目录]       注册开机（登录）自启并立即启动
+//	webssh-agent install [-data 目录]       注册开机（登录）自启并立即启动（Linux 上是系统服务，要 root）
 //	webssh-agent uninstall                  移除自启注册，数据目录保留
 //	webssh-agent -version                   显示版本
 package main
@@ -77,6 +77,9 @@ func main() {
 
 	switch {
 	case sub == "install":
+		if err := service.Precheck(); err != nil {
+			fail(err)
+		}
 		exe, err := os.Executable()
 		if err != nil {
 			fail(err)
@@ -106,6 +109,9 @@ func main() {
 		fmt.Printf("程序已安装到 %s，当前这个文件可以删除。\n在浏览器打开 http://127.0.0.1:%d\n", target, configuredPort(*dataDir))
 		return
 	case sub == "uninstall":
+		if err := service.Precheck(); err != nil {
+			fail(err)
+		}
 		msg, err := service.Uninstall()
 		if err != nil {
 			fail(err)
@@ -269,9 +275,10 @@ func run(dataDir string, logs *logx.Store, log *slog.Logger) error {
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-	<-sig
+	got := <-sig
 	close(stop)
-	log.Info("正在退出")
+	// 记下信号：SIGTERM 多半是服务管理器在停服务，SIGINT 是终端里按了 Ctrl-C。
+	log.Info("正在退出", "signal", got.String())
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	srv.Shutdown(ctx)

@@ -1,6 +1,10 @@
 // Package service 负责把 Agent 注册成开机（登录）自启，以及移除。
-// macOS 用 launchd 用户代理，Linux 用 systemd 用户服务，Windows 用当前用户的计划任务。
-// 全部以普通用户权限完成，不需要管理员。
+// macOS 用 launchd 用户代理，Linux 用 systemd 系统服务，Windows 用当前用户的计划任务。
+// macOS 和 Windows 以普通用户权限完成；Linux 要 root。
+//
+// Linux 不用 systemd 用户服务的原因：用户服务跟着登录会话走，最后一个会话结束
+// （比如 SSH 断开）后整个用户管理器连同 Agent 一起被停掉，再次登录才拉起来。
+// 服务器上表现为"一段时间不访问就自己关了，登录上去又好了"。
 package service
 
 import (
@@ -43,12 +47,37 @@ func launchdPlistPath() (string, error) {
 	return filepath.Join(home, "Library", "LaunchAgents", launchdLabel+".plist"), nil
 }
 
-func systemdUnitPath() (string, error) {
+// systemdUnitPath 是系统服务定义的位置。
+const systemdUnitPath = "/etc/systemd/system/" + systemdUnit
+
+// removeLegacyUserUnit 清掉 0.6.2 及更早版本注册的 systemd 用户服务。留着的话，
+// 登录时它会再起一个 Agent，和系统服务抢同一个端口。没有旧注册则什么也不做。
+func removeLegacyUserUnit() {
 	dir, err := os.UserConfigDir()
 	if err != nil {
-		return "", err
+		return
 	}
-	return filepath.Join(dir, "systemd", "user", systemdUnit), nil
+	base := filepath.Join(dir, "systemd", "user")
+	unit := filepath.Join(base, systemdUnit)
+	link := filepath.Join(base, "default.target.wants", systemdUnit)
+	_, errUnit := os.Lstat(unit)
+	_, errLink := os.Lstat(link)
+	if errUnit != nil && errLink != nil {
+		return
+	}
+	// 用户管理器连不上（比如经 sudo 运行）时这两条会失败，文件照样删掉。
+	exec.Command("systemctl", "--user", "disable", "--now", systemdUnit).Run()
+	os.Remove(unit)
+	os.Remove(link)
+	exec.Command("systemctl", "--user", "daemon-reload").Run()
+}
+
+// Precheck 在动任何文件之前确认有权限注册或移除自启。
+func Precheck() error {
+	if runtime.GOOS == "linux" && os.Geteuid() != 0 {
+		return errors.New("Linux 上 Agent 注册为 systemd 系统服务，需要 root 权限：请用 root 运行，或在命令前加 sudo")
+	}
+	return nil
 }
 
 // LaunchdPlist 生成 launchd 用户代理的配置。
@@ -76,7 +105,8 @@ func LaunchdPlist(exe, dataDir string) string {
 `
 }
 
-// SystemdUnit 生成 systemd 用户服务的配置。
+// SystemdUnit 生成 systemd 系统服务的配置。以 root 运行；写明 User= 是为了让
+// systemd 设置 HOME 等登录环境变量，本机终端和默认目录都要用。
 func SystemdUnit(exe, dataDir string) string {
 	return `[Unit]
 Description=WebSSH Agent
@@ -84,6 +114,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+User=root
 ExecStart=` + strconv.Quote(exe) + ` -data ` + strconv.Quote(dataDir) + `
 Restart=always
 RestartSec=2
@@ -91,7 +122,7 @@ RestartSec=2
 KillMode=process
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target
 `
 }
 
@@ -116,6 +147,8 @@ func Stop() {
 	case "darwin":
 		exec.Command("launchctl", "bootout", "gui/"+strconv.Itoa(os.Getuid())+"/"+launchdLabel).Run()
 	case "linux":
+		exec.Command("systemctl", "stop", systemdUnit).Run()
+		// 旧版本注册的用户服务。
 		exec.Command("systemctl", "--user", "stop", systemdUnit).Run()
 	case "windows":
 		exec.Command("schtasks", "/End", "/TN", windowsTask).Run()
@@ -144,23 +177,20 @@ func Install(exe, dataDir string) (string, error) {
 		}
 		return "已注册 launchd 用户代理 " + path + "，登录后自动启动。日志在 " + filepath.Join(dataDir, "agent.log"), nil
 	case "linux":
-		path, err := systemdUnitPath()
-		if err != nil {
+		if err := Precheck(); err != nil {
 			return "", err
 		}
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		removeLegacyUserUnit()
+		if err := os.WriteFile(systemdUnitPath, []byte(SystemdUnit(exe, dataDir)), 0o644); err != nil {
 			return "", err
 		}
-		if err := os.WriteFile(path, []byte(SystemdUnit(exe, dataDir)), 0o644); err != nil {
+		if err := run("systemctl", "daemon-reload"); err != nil {
 			return "", err
 		}
-		if err := run("systemctl", "--user", "daemon-reload"); err != nil {
+		if err := run("systemctl", "enable", "--now", systemdUnit); err != nil {
 			return "", err
 		}
-		if err := run("systemctl", "--user", "enable", "--now", systemdUnit); err != nil {
-			return "", err
-		}
-		return "已注册 systemd 用户服务 " + path + "。无人登录也要运行的机器请再执行: loginctl enable-linger $USER", nil
+		return "已注册 systemd 系统服务 " + systemdUnitPath + "，开机自动启动，不依赖有人登录。日志在 " + filepath.Join(dataDir, "agent.log"), nil
 	case "windows":
 		cmd := fmt.Sprintf(`"%s" -data "%s" -log "%s"`, exe, dataDir, filepath.Join(dataDir, "agent.log"))
 		if err := run("schtasks", "/Create", "/F", "/TN", windowsTask, "/SC", "ONLOGON", "/RL", "LIMITED", "/TR", cmd); err != nil {
@@ -188,16 +218,16 @@ func Uninstall() (string, error) {
 		}
 		return "已移除 launchd 用户代理", nil
 	case "linux":
-		path, err := systemdUnitPath()
-		if err != nil {
+		if err := Precheck(); err != nil {
 			return "", err
 		}
-		exec.Command("systemctl", "--user", "disable", "--now", systemdUnit).Run()
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		removeLegacyUserUnit()
+		exec.Command("systemctl", "disable", "--now", systemdUnit).Run()
+		if err := os.Remove(systemdUnitPath); err != nil && !os.IsNotExist(err) {
 			return "", err
 		}
-		exec.Command("systemctl", "--user", "daemon-reload").Run()
-		return "已移除 systemd 用户服务", nil
+		exec.Command("systemctl", "daemon-reload").Run()
+		return "已移除 systemd 系统服务", nil
 	case "windows":
 		exec.Command("schtasks", "/End", "/TN", windowsTask).Run()
 		if err := run("schtasks", "/Delete", "/F", "/TN", windowsTask); err != nil {
