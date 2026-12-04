@@ -144,7 +144,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) error {
 		cancel()
 		// 登录成功但同步失败时保险库已解锁（用的是缓存），不算登录失败。
 		if err != nil && v.Status().Unlocked {
-			s.log.Warn("解锁成功，但同步失败", "err", err)
+			s.vaultLog.Warn("解锁成功，但同步失败，使用本地缓存", "err", err)
 			err = nil
 		}
 	}
@@ -160,7 +160,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) error {
 		} else {
 			s.loginBlocked = time.Time{}
 		}
+		fails := s.loginFails
 		s.mu.Unlock()
+		s.authLog.Warn("登录失败", "from", r.RemoteAddr, "code", e.Code, "consecutiveFails", fails)
 		return e
 	}
 	s.loginFails, s.loginBlocked = 0, time.Time{}
@@ -178,11 +180,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) error {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		if v.Status().Online {
-			s.hostKeys.flush(ctx, v, s.log)
+			s.hostKeys.flush(ctx, v, s.vaultLog)
 		}
 		s.reconcileNode(v)
 		s.refreshRelay(ctx)
 	}()
+	s.authLog.Info("登录成功", "from", r.RemoteAddr, "online", v.Status().Online)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "online": v.Status().Online})
 	return nil
 }
@@ -214,6 +217,7 @@ func (s *Server) handleLock(w http.ResponseWriter, r *http.Request) error {
 	if v := s.v(); v != nil {
 		v.Lock()
 	}
+	s.authLog.Info("保险库已手动锁定", "from", r.RemoteAddr)
 	s.dropAllWebSessions()
 	clearCookie(w)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

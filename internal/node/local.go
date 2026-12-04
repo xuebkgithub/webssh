@@ -177,7 +177,7 @@ func (m *Manager) start() {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m.exit = &tunnel.Exit{NodeID: l.NodeID, Relay: l.Relay, HostKey: host, TunnelPub: pub, Deny: deny,
-		Version: m.version, Log: m.log, Busy: m.Busy}
+		Version: m.version, Log: m.log.With("component", "tunnel"), Busy: m.Busy}
 	m.cancel = cancel
 	if l.Mode() == TransportRelay {
 		go m.exit.Run(ctx)

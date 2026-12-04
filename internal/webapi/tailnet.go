@@ -25,6 +25,8 @@ type tailnet interface {
 	Status(ctx context.Context) tsnode.Status
 	Dial(ctx context.Context, addr string) (net.Conn, error)
 	Peers(ctx context.Context) (map[string]tsnode.Peer, error)
+	Diag(ctx context.Context) (*tsnode.Diag, error)
+	Ping(ctx context.Context, addr string) (*tsnode.PingResult, error)
 }
 
 func (s *Server) setTailnet(t tailnet) {

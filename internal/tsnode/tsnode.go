@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"os"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ import (
 	"tailscale.com/client/local"
 	"tailscale.com/envknob"
 	"tailscale.com/ipn"
+	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
 )
 
@@ -62,6 +64,43 @@ type Peer struct {
 	Online bool
 	// Path 是当前到它的路径："p2p"、"derp:<区域>"、"peer-relay"，没有流量时可能为空。
 	Path string
+	// Name 是它在 tailnet 里的名字。
+	Name string
+	// Endpoint 是直连时对端的地址和端口，不是直连时为空。
+	Endpoint string
+}
+
+// Region 是一个 DERP 区域和本机到它的延迟。
+type Region struct {
+	Code      string  `json:"code"`
+	Name      string  `json:"name"`
+	LatencyMs float64 `json:"latencyMs"`
+}
+
+// Diag 是内嵌节点最近一次网络探测的结果。
+type Diag struct {
+	// Checked 是探测的时间；还没有探测结果时为零值，其余字段无意义。
+	Checked  time.Time `json:"checked"`
+	UDP      bool      `json:"udp"`
+	IPv4     bool      `json:"ipv4"`
+	IPv6     bool      `json:"ipv6"`
+	PublicV4 string    `json:"publicV4,omitempty"`
+	PublicV6 string    `json:"publicV6,omitempty"`
+	// NAT 是 "easy"（外部端口不随目的地址变化，容易打洞）、"hard"（对称型，很难打洞）或空（未知）。
+	NAT string `json:"nat,omitempty"`
+	// PortMap 列出网关支持的端口映射协议；探测过但都不支持时是空切片，没探测过是 nil。
+	PortMap []string `json:"portMap"`
+	// DERP 是最近的区域代码。Regions 按延迟从低到高。
+	DERP    string   `json:"derp,omitempty"`
+	Regions []Region `json:"regions"`
+}
+
+// PingResult 是对一台设备探测一次的结果。
+type PingResult struct {
+	// Path 的取值同 Peer.Path。
+	Path      string  `json:"path"`
+	Endpoint  string  `json:"endpoint,omitempty"`
+	LatencyMs float64 `json:"latencyMs"`
 }
 
 // Node 是内嵌的 Tailscale 节点。零值不可用，用 Open 创建。
@@ -123,7 +162,11 @@ func (n *Node) start() error {
 		Dir:           n.dir,
 		Hostname:      hostname(),
 		AdvertiseTags: []string{Tag},
-		UserLogf:      func(format string, a ...any) { n.log.Debug("tailscale: " + redact(fmt.Sprintf(format, a...))) },
+		UserLogf:      func(format string, a ...any) { n.log.Debug(redact(fmt.Sprintf(format, a...))) },
+		// 后端日志（打洞、路径选择等）量很大，记在调试级别：默认只进日志文件。
+		Logf: func(format string, a ...any) {
+			n.log.Debug(redact(strings.TrimSpace(fmt.Sprintf(format, a...))))
+		},
 	}
 	if err := srv.Start(); err != nil {
 		srv.Close()
@@ -139,6 +182,7 @@ func (n *Node) start() error {
 	ctx, cancel := context.WithCancel(context.Background())
 	n.srv, n.lc, n.stop, n.err = srv, lc, cancel, ""
 	go n.watch(ctx, lc)
+	go n.monitor(ctx)
 	n.log.Info("内嵌的 Tailscale 节点已启动", "dir", n.dir)
 	return nil
 }
@@ -320,10 +364,13 @@ func (n *Node) Peers(ctx context.Context) (map[string]Peer, error) {
 	}
 	out := make(map[string]Peer, len(st.Peer))
 	for _, p := range st.Peer {
-		peer := Peer{Online: p.Online}
+		peer := Peer{Online: p.Online, Name: p.HostName}
+		if name, _, _ := strings.Cut(p.DNSName, "."); name != "" {
+			peer.Name = name
+		}
 		switch {
 		case p.CurAddr != "":
-			peer.Path = "p2p"
+			peer.Path, peer.Endpoint = "p2p", p.CurAddr
 		case p.PeerRelay != "":
 			peer.Path = "peer-relay"
 		case p.Relay != "":
@@ -334,6 +381,149 @@ func (n *Node) Peers(ctx context.Context) (map[string]Peer, error) {
 		}
 	}
 	return out, nil
+}
+
+// Diag 返回最近一次网络探测的结果。没入网时返回 ErrNotJoined；已入网但还没有
+// 探测结果时返回 Checked 为零值的 Diag。
+func (n *Node) Diag(ctx context.Context) (*Diag, error) {
+	n.mu.Lock()
+	srv, lc := n.srv, n.lc
+	n.mu.Unlock()
+	if srv == nil || lc == nil {
+		return nil, ErrNotJoined
+	}
+	out := &Diag{Regions: []Region{}}
+	mc, ok := srv.Sys().MagicSock.GetOK()
+	if !ok {
+		return out, nil
+	}
+	r := mc.GetLastNetcheckReport(ctx)
+	if r == nil {
+		return out, nil
+	}
+	out.Checked, out.UDP, out.IPv4, out.IPv6 = r.Now, r.UDP, r.IPv4, r.IPv6
+	if r.GlobalV4.IsValid() {
+		out.PublicV4 = r.GlobalV4.String()
+	}
+	if r.GlobalV6.IsValid() {
+		out.PublicV6 = r.GlobalV6.String()
+	}
+	if varies, known := r.MappingVariesByDestIP.Get(); known {
+		out.NAT = "easy"
+		if varies {
+			out.NAT = "hard"
+		}
+	}
+	checked := false
+	for _, pm := range []struct {
+		name string
+		v    interface{ Get() (bool, bool) }
+	}{{"UPnP", r.UPnP}, {"NAT-PMP", r.PMP}, {"PCP", r.PCP}} {
+		if yes, known := pm.v.Get(); known {
+			checked = true
+			if yes {
+				out.PortMap = append(out.PortMap, pm.name)
+			}
+		}
+	}
+	if checked && out.PortMap == nil {
+		out.PortMap = []string{}
+	}
+	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	dm, _ := lc.CurrentDERPMap(cctx)
+	region := func(id tailcfg.DERPRegionID) (code, name string) {
+		if dm != nil {
+			if reg := dm.Regions[id]; reg != nil {
+				return reg.RegionCode, reg.RegionName
+			}
+		}
+		return strconv.Itoa(int(id)), ""
+	}
+	if r.PreferredDERP != 0 {
+		out.DERP, _ = region(r.PreferredDERP)
+	}
+	for id, d := range r.RegionLatency {
+		code, name := region(id)
+		out.Regions = append(out.Regions, Region{Code: code, Name: name, LatencyMs: float64(d.Microseconds()) / 1000})
+	}
+	sort.Slice(out.Regions, func(i, j int) bool { return out.Regions[i].LatencyMs < out.Regions[j].LatencyMs })
+	return out, nil
+}
+
+// Ping 对 tailnet 里 addr 这台设备探测一次，返回这次走的路径和延迟。
+// 探测本身会触发打洞，所以连续几次的结果可能从中继变成直连。
+func (n *Node) Ping(ctx context.Context, addr string) (*PingResult, error) {
+	ip, err := netip.ParseAddr(strings.TrimSpace(addr))
+	if err != nil {
+		return nil, fmt.Errorf("%w: 地址 %q 无效", ErrUnreachable, addr)
+	}
+	lc := n.client()
+	if lc == nil {
+		return nil, ErrNotJoined
+	}
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	res, err := lc.Ping(ctx, ip, tailcfg.PingDisco)
+	if err != nil {
+		return nil, fmt.Errorf("%w（%v）", ErrUnreachable, err)
+	}
+	if res.Err != "" {
+		return nil, fmt.Errorf("%w（%s）", ErrUnreachable, res.Err)
+	}
+	out := &PingResult{LatencyMs: res.LatencySeconds * 1000}
+	switch {
+	case res.Endpoint != "":
+		out.Path, out.Endpoint = "p2p", res.Endpoint
+	case res.PeerRelay != "":
+		out.Path = "peer-relay"
+	case res.DERPRegionCode != "":
+		out.Path = "derp:" + res.DERPRegionCode
+	}
+	return out, nil
+}
+
+// monitor 把网络探测结果和到各设备的路径变化记进日志，供排查“为什么没有直连”。
+func (n *Node) monitor(ctx context.Context) {
+	t := time.NewTicker(10 * time.Second)
+	defer t.Stop()
+	var lastDiag string
+	paths := map[string]string{}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		if d, err := n.Diag(ctx); err == nil && !d.Checked.IsZero() {
+			sum := fmt.Sprintf("udp=%v nat=%s v4=%s v6=%v portmap=%v derp=%s", d.UDP, d.NAT, d.PublicV4, d.IPv6, d.PortMap, d.DERP)
+			if sum != lastDiag {
+				lastDiag = sum
+				n.log.Info("网络探测结果", "udp", d.UDP, "nat", d.NAT, "publicV4", d.PublicV4, "ipv6", d.IPv6,
+					"portMap", strings.Join(d.PortMap, ","), "derp", d.DERP)
+			}
+		}
+		peers, err := n.Peers(ctx)
+		if err != nil {
+			continue
+		}
+		for addr, p := range peers {
+			// 只跟踪本项目的节点，tailnet 里的其他设备不记。
+			if !strings.HasPrefix(p.Name, "webssh") || !strings.Contains(addr, ".") {
+				continue
+			}
+			state := "offline"
+			if p.Online {
+				state = p.Path
+			}
+			if prev, seen := paths[addr]; seen && prev != state {
+				n.log.Info("到节点的路径变化", "peer", p.Name, "addr", addr, "from", prev, "to", state, "endpoint", p.Endpoint)
+			} else if !seen {
+				n.log.Info("发现节点", "peer", p.Name, "addr", addr, "path", state, "endpoint", p.Endpoint)
+			}
+			paths[addr] = state
+		}
+	}
 }
 
 var (
@@ -350,7 +540,7 @@ func redact(s string) string {
 type stdLog struct{ log *slog.Logger }
 
 func (w stdLog) Write(p []byte) (int, error) {
-	w.log.Debug("tailscale: " + redact(strings.TrimSpace(string(p))))
+	w.log.Debug(redact(strings.TrimSpace(string(p))))
 	return len(p), nil
 }
 

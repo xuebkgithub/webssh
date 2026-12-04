@@ -155,7 +155,11 @@ func (s *Server) connectAsset(ctx context.Context, a asset.Asset, known, accept,
 	}
 
 	res := &connectResult{}
+	began := time.Now()
+	s.connLog.Info("开始连接", "asset", a.ID, "name", a.Name, "addr", a.Addr(), "route", route, "wantPath", wantPath,
+		"candidates", strings.Join(candidates, ","), "firstTime", known == "")
 	try := func(nodeID string, timeout time.Duration) error {
+		started := time.Now()
 		var conn net.Conn
 		var err error
 		step := diagStep{Path: "direct", Name: "直连"}
@@ -175,10 +179,12 @@ func (s *Server) connectAsset(ctx context.Context, a asset.Asset, known, accept,
 			e := s.toAPIError(err)
 			step.Code, step.Message = e.Code, e.Message
 			res.steps = append(res.steps, step)
+			s.connLog.Info("这条路径没有连通", "asset", a.ID, "path", step.Path, "code", e.Code, "err", err, "took", time.Since(started))
 			return err
 		}
 		step.OK, step.Message = true, "已连接"
 		res.steps = append(res.steps, step)
+		s.connLog.Info("连接成功", "asset", a.ID, "name", a.Name, "path", step.Path, "took", time.Since(started), "total", time.Since(began))
 		res.client, res.presented, res.node = client, presented, nodeID
 		if nodeID != "" {
 			res.nodeName, res.transport = nodeName(nodeID), acc.Mode()
@@ -207,6 +213,11 @@ func (s *Server) connectAsset(ctx context.Context, a asset.Asset, known, accept,
 	finish := func(err error, nodeID string) (*connectResult, error) {
 		s.paths.forget(a.ID)
 		e := *s.toAPIError(err)
+		if e.Code == "HOST_KEY_UNKNOWN" {
+			s.connLog.Info("首次连接，等待用户确认主机指纹", "asset", a.ID, "name", a.Name)
+		} else {
+			s.connLog.Warn("连接失败", "asset", a.ID, "name", a.Name, "code", e.Code, "err", err, "tried", len(res.steps), "total", time.Since(began))
+		}
 		extra := map[string]any{}
 		for k, v := range e.Extra {
 			extra[k] = v

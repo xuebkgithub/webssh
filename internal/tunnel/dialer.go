@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net"
 	"net/url"
 	"strconv"
@@ -39,6 +41,8 @@ type Dialer struct {
 	// 下面两项在每次建立隧道时读取，来自解锁后的保险库。
 	TunnelKey func() (ssh.Signer, error)
 	NodeKey   func(nodeID string) (ssh.PublicKey, bool)
+	// Log 记录隧道的建立与关闭，可为 nil。
+	Log *slog.Logger
 
 	mu      sync.Mutex
 	tunnels map[string]*clientTunnel
@@ -49,6 +53,15 @@ type clientTunnel struct {
 	stop     chan struct{}
 	open     int
 	lastUsed time.Time
+}
+
+var discard = slog.New(slog.NewTextHandler(io.Discard, nil))
+
+func (d *Dialer) log() *slog.Logger {
+	if d.Log == nil {
+		return discard
+	}
+	return d.Log
 }
 
 // Dial 经指定的出口节点连到 addr（host:port）。
@@ -68,6 +81,7 @@ func (d *Dialer) Dial(ctx context.Context, nodeID, addr string) (net.Conn, error
 			return nil, &TargetError{Reason: oce.Message}
 		}
 		// 隧道本身断了（Relay 重启、网络切换等）：丢掉重建一次。
+		d.log().Warn("隧道在使用中断开", "node", nodeID, "err", err, "retry", attempt == 0)
 		d.drop(nodeID, t)
 		if attempt > 0 || ctx.Err() != nil {
 			return nil, ErrTunnelLost
@@ -104,10 +118,13 @@ func (d *Dialer) tunnel(ctx context.Context, nodeID string) (*clientTunnel, erro
 		return nil, ErrNotConfigured
 	}
 	// 隧道的生命周期独立于发起这次连接的请求。
+	started := time.Now()
 	nc, err := d.Transport(ctx, nodeID)
 	if err != nil {
+		d.log().Warn("连不到出口节点", "node", nodeID, "err", err, "took", time.Since(started))
 		return nil, err
 	}
+	transportTook := time.Since(started)
 	want := hostKey.Marshal()
 	keyOK := true
 	cfg := &ssh.ClientConfig{
@@ -132,6 +149,7 @@ func (d *Dialer) tunnel(ctx context.Context, nodeID string) (*clientTunnel, erro
 	stopHandshake()
 	if err != nil {
 		nc.Close()
+		d.log().Warn("隧道握手失败", "node", nodeID, "err", err, "nodeKeyMatched", keyOK)
 		switch {
 		case !keyOK:
 			return nil, fmt.Errorf("%w: 节点公钥与保险库里登记的不一致", ErrTunnelAuth)
@@ -168,6 +186,7 @@ func (d *Dialer) tunnel(ctx context.Context, nodeID string) (*clientTunnel, erro
 	}
 	d.tunnels[nodeID] = t
 	d.mu.Unlock()
+	d.log().Info("到出口节点的隧道已建立", "node", nodeID, "transport", transportTook, "total", time.Since(started))
 	go d.watch(nodeID, t)
 	return t, nil
 }
@@ -206,6 +225,7 @@ func (d *Dialer) watch(nodeID string, t *clientTunnel) {
 	for {
 		select {
 		case <-dead:
+			d.log().Info("到出口节点的隧道已断开", "node", nodeID)
 			d.drop(nodeID, t)
 			return
 		case <-tick.C:
@@ -213,6 +233,7 @@ func (d *Dialer) watch(nodeID string, t *clientTunnel) {
 			idle := t.open <= 0 && time.Since(t.lastUsed) > tunnelIdle
 			d.mu.Unlock()
 			if idle {
+				d.log().Info("到出口节点的隧道空闲，已关闭", "node", nodeID)
 				d.drop(nodeID, t)
 				return
 			}

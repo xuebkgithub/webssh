@@ -65,6 +65,7 @@ docker run -d --name webssh-dev-vaultwarden -p 127.0.0.1:18480:80 \
 | `internal/tsnode` | 内嵌的 Tailscale 节点：入网、登出、在 tailnet 上监听和拨号、路径查询 |
 | `internal/node` | 保险库里的配置条目 `webssh:config`、本机出口节点的登记与启动 |
 | `internal/config` | 本机配置文件 |
+| `internal/logx` | 统一日志：写文件并轮转、内存里保留最近一段供界面读取 |
 | `internal/update` | 版本清单签名校验、下载、替换自身、回滚 |
 | `internal/service` | 注册和移除登录自启（launchd、systemd、计划任务） |
 | `cmd/release` | 发布工具：生成密钥、生成并签名版本清单 |
@@ -79,6 +80,7 @@ docker run -d --name webssh-dev-vaultwarden -p 127.0.0.1:18480:80 \
 | [接口与协议](docs/接口与协议.md) | Bitwarden 子集、条目字段、本地接口、终端数据流、Relay 协议、隧道 |
 | [部署与更新](docs/部署与更新.md) | Relay 的 Docker 部署、Agent 安装、发布流程、自动更新 |
 | [Tailscale 接入方案](docs/Tailscale接入方案.md) | 用内嵌 Tailscale 取代 Relay + Cloudflare：决定、设计、准备工作和验收项。代码已实现，尚未在真实网络上验收 |
+| [日志、会话持久化与终端方案](docs/日志与会话持久化方案.md) | 日志与网络诊断、会话进程、续传协议、本机终端与远程终端的决定和设计。只有日志和网络诊断已实现 |
 | [开发计划](docs/开发计划.md) | 分阶段任务、验收项、已知风险 |
 | [阶段 0 验证记录](docs/阶段0-验证记录.md) | Vaultwarden 接入的实测结果、与草案的差异、风险 |
 | [v0.1 技术设计方案](docs/历史/v0.1-技术设计方案.md) | 最初的讨论稿，已被取代 |

@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/xuebkgithub/webssh/internal/config"
+	"github.com/xuebkgithub/webssh/internal/logx"
 	"github.com/xuebkgithub/webssh/internal/service"
 	"github.com/xuebkgithub/webssh/internal/update"
 	"github.com/xuebkgithub/webssh/internal/webapi"
@@ -47,7 +48,7 @@ func main() {
 	}
 	fs := flag.NewFlagSet("webssh-agent", flag.ExitOnError)
 	dataDir := fs.String("data", os.Getenv("WEBSSH_DATA"), "数据目录（默认在用户配置目录下的 webssh）")
-	logFile := fs.String("log", "", "日志文件（默认输出到标准错误）")
+	logFile := fs.String("log", "", "日志文件（默认是数据目录下的 agent.log）")
 	showVersion := fs.Bool("version", false, "显示版本后退出")
 	selfTest := fs.Bool("selftest", false, "自检后退出（更新时由旧版本调用）")
 	fs.Parse(args)
@@ -115,17 +116,27 @@ func main() {
 		return
 	}
 
-	var out io.Writer = os.Stderr
-	if *logFile != "" {
-		f, err := os.OpenFile(*logFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-		if err != nil {
-			fail(err)
-		}
-		out = f
+	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
+		fail(err)
 	}
-	log := slog.New(slog.NewTextHandler(out, nil))
-	if err := run(*dataDir, log); err != nil {
+	if *logFile == "" {
+		*logFile = filepath.Join(*dataDir, "agent.log")
+	}
+	// 日志总是写文件。在终端里直接运行时同时打到标准错误；作为服务运行时不打，
+	// 因为服务管理器把标准错误也重定向到了同一个文件。
+	var console io.Writer
+	if fi, err := os.Stderr.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
+		console = os.Stderr
+	}
+	logs, err := logx.Open(*logFile, console)
+	if err != nil {
+		fail(err)
+	}
+	defer logs.Close()
+	log := logs.Logger()
+	if err := run(*dataDir, logs, log); err != nil {
 		log.Error("启动失败", "err", err)
+		logs.Close()
 		os.Exit(1)
 	}
 }
@@ -196,7 +207,7 @@ func runSelfTest(dataDir string) error {
 	return nil
 }
 
-func run(dataDir string, log *slog.Logger) error {
+func run(dataDir string, logs *logx.Store, log *slog.Logger) error {
 	cfg, err := config.Open(dataDir)
 	if err != nil {
 		return err
@@ -213,6 +224,7 @@ func run(dataDir string, log *slog.Logger) error {
 	api := webapi.New(cfg, web.FS(), log)
 	api.Version = version
 	api.Updater = upd
+	api.Logs = logs
 	defer api.Close()
 	// 本机若登记过出口节点，这里不需要主密码就上线。
 	api.Start()
@@ -232,7 +244,7 @@ func run(dataDir string, log *slog.Logger) error {
 	}
 
 	stop := make(chan struct{})
-	go updateLoop(upd, cfg, api, log, stop)
+	go updateLoop(upd, cfg, api, logx.Component(log, "update"), stop)
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)

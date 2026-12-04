@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
@@ -59,7 +60,26 @@ func (f *fakeTailnet) dialCount() int {
 }
 
 func (f *fakeTailnet) Start() error { return nil }
-func (f *fakeTailnet) Close()       { f.Leave(context.Background()) }
+
+func (f *fakeTailnet) Diag(context.Context) (*tsnode.Diag, error) {
+	if !f.isJoined() {
+		return nil, tsnode.ErrNotJoined
+	}
+	return &tsnode.Diag{Checked: time.Now(), UDP: true, IPv4: true, NAT: "hard", PortMap: []string{}, DERP: "tok",
+		Regions: []tsnode.Region{{Code: "tok", Name: "Tokyo", LatencyMs: 80}}}, nil
+}
+
+func (f *fakeTailnet) Ping(_ context.Context, addr string) (*tsnode.PingResult, error) {
+	peers, err := f.Peers(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	if !peers[addr].Online {
+		return nil, tsnode.ErrUnreachable
+	}
+	return &tsnode.PingResult{Path: "derp:tok", LatencyMs: 80}, nil
+}
+func (f *fakeTailnet) Close() { f.Leave(context.Background()) }
 
 func (f *fakeTailnet) Join() error {
 	f.net.mu.Lock()

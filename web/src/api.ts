@@ -53,6 +53,57 @@ export interface TailnetStatus {
 
 export type Transport = 'tailscale' | 'relay'
 
+// Agent 的一条日志。模块见 docs/日志与会话持久化方案.md 第 5 节。
+export type LogLevel = 'debug' | 'info' | 'warn' | 'error'
+export interface LogEntry {
+  seq: number
+  time: string
+  level: LogLevel
+  component: string
+  msg: string
+}
+export interface LogBatch {
+  entries: LogEntry[]
+  // 当前最大的序号，下次读取时作为 after。
+  last: number
+  verbose: boolean
+  file: string
+}
+
+// 内嵌 Tailscale 节点最近一次网络探测的结果。
+export interface TailnetDiag {
+  checked: string
+  udp: boolean
+  ipv4: boolean
+  ipv6: boolean
+  publicV4?: string
+  publicV6?: string
+  // easy：外部端口不随目的地址变化；hard：对称型，很难打洞。
+  nat?: 'easy' | 'hard'
+  // null 表示没探测过，空数组表示探测过但网关都不支持。
+  portMap: string[] | null
+  derp?: string
+  regions: { code: string; name: string; latencyMs: number }[]
+}
+export interface DiagNode {
+  id?: string
+  name: string
+  addr: string
+  online: boolean
+  path?: string
+  endpoint?: string
+}
+export interface DiagReport {
+  status: TailnetStatus
+  diag: TailnetDiag | null
+  nodes: DiagNode[]
+}
+export interface PingResult {
+  path: string
+  endpoint?: string
+  latencyMs: number
+}
+
 export interface RelaySummary {
   // Agent 之间的传输方式，以及内嵌 Tailscale 节点的状态。
   transport: Transport
@@ -247,6 +298,11 @@ export const api = {
   tailnet: () => call<TailnetStatus>('GET', '/tailnet'),
   joinTailnet: () => call<TailnetStatus>('POST', '/tailnet/join'),
   leaveTailnet: () => call<TailnetStatus>('POST', '/tailnet/leave'),
+  tailnetDiag: () => call<DiagReport>('GET', '/tailnet/diag'),
+  tailnetPing: (addr: string) => call<PingResult>('POST', '/tailnet/ping', { addr }),
+  // after 是已经拿到的最大序号，只取它之后的。
+  logs: (after = 0) => call<LogBatch>('GET', `/logs?after=${after}`),
+  setLogsVerbose: (on: boolean) => call<{ verbose: boolean }>('PUT', '/logs/verbose', { on }),
   setTransport: (transport: Transport) => call<{ relay: RelaySummary }>('PUT', '/transport', { transport }),
   relay: () => call<RelaySettings>('GET', '/relay'),
   saveRelay: (url: string, token: string | null, headers: Record<string, string> | null) =>

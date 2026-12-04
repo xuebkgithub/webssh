@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/xuebkgithub/webssh/internal/config"
+	"github.com/xuebkgithub/webssh/internal/logx"
 	"github.com/xuebkgithub/webssh/internal/node"
 	"github.com/xuebkgithub/webssh/internal/session"
 	"github.com/xuebkgithub/webssh/internal/sshx"
@@ -50,11 +51,16 @@ type Server struct {
 	Busy func() bool
 	// Updater 为 nil 时更新相关的接口返回"不可用"。
 	Updater Updater
+	// Logs 是界面读取日志的来源；为 nil 时日志接口返回空。
+	Logs *logx.Store
 
 	cfg      *config.Store
 	sessions *session.Manager
 	static   fs.FS
-	log      *slog.Logger
+	log      *slog.Logger // 模块 web
+	authLog  *slog.Logger
+	vaultLog *slog.Logger
+	connLog  *slog.Logger
 	hostKeys *pendingHostKeys
 	node     *node.Manager  // 本机作为出口节点
 	dialer   *tunnel.Dialer // 经出口节点拨号
@@ -79,7 +85,8 @@ type Server struct {
 // New 创建接口服务。static 是编译进程序的前端文件，可为 nil。
 func New(cfg *config.Store, static fs.FS, log *slog.Logger) *Server {
 	s := &Server{
-		cfg: cfg, static: static, log: log,
+		cfg: cfg, static: static, log: logx.Component(log, "web"),
+		authLog: logx.Component(log, "auth"), vaultLog: logx.Component(log, "vault"), connLog: logx.Component(log, "connect"),
 		webSessions: map[string]time.Time{}, streams: map[*stream]struct{}{},
 		lastActivity: time.Now(), stop: make(chan struct{}),
 		hostKeys: newPendingHostKeys(cfg.Path("pending-hostkeys.json")),
@@ -87,10 +94,11 @@ func New(cfg *config.Store, static fs.FS, log *slog.Logger) *Server {
 	s.sessions = session.NewManager(func() time.Duration {
 		return time.Duration(max(cfg.Get().SessionKeepMinutes, 1)) * time.Minute
 	})
-	s.node = node.Open(cfg.Path("node.json"), log)
+	s.sessions.Log = logx.Component(log, "session")
+	s.node = node.Open(cfg.Path("node.json"), logx.Component(log, "node"))
 	s.node.Busy = func() bool { return s.Busy != nil && s.Busy() }
-	s.setTailnet(tsnode.Open(cfg.Path("tailscale"), log))
-	s.dialer = &tunnel.Dialer{Transport: s.dialNode, TunnelKey: s.tunnelSigner, NodeKey: s.nodeHostKey}
+	s.setTailnet(tsnode.Open(cfg.Path("tailscale"), logx.Component(log, "tailscale")))
+	s.dialer = &tunnel.Dialer{Transport: s.dialNode, TunnelKey: s.tunnelSigner, NodeKey: s.nodeHostKey, Log: logx.Component(log, "tunnel")}
 	s.paths = newPathCache()
 	s.dialDirect = sshx.DialTCP
 	s.openVault()
@@ -182,7 +190,7 @@ func (s *Server) background() {
 			if v != nil && mins > 0 && v.Status().Unlocked && idle > time.Duration(mins)*time.Minute {
 				// 只清除密钥：浏览器会话和已开的终端保留，需要保险库的操作会要求重新输入主密码。
 				v.Lock()
-				s.log.Info("空闲超时，保险库已自动锁定")
+				s.authLog.Info("空闲超时，保险库已自动锁定", "idleMinutes", mins)
 			}
 		case <-syncTick.C:
 			if v := s.v(); v != nil && v.Status().Unlocked {
@@ -196,10 +204,13 @@ func (s *Server) background() {
 
 // syncAndFlush 同步保险库，成功后把离线期间确认的主机公钥写回。
 func (s *Server) syncAndFlush(ctx context.Context, v *vault.Vault) error {
+	started := time.Now()
 	if err := v.Sync(ctx); err != nil {
+		s.vaultLog.Warn("同步保险库失败", "err", err, "took", time.Since(started))
 		return err
 	}
-	s.hostKeys.flush(ctx, v, s.log)
+	s.vaultLog.Debug("保险库已同步", "took", time.Since(started))
+	s.hostKeys.flush(ctx, v, s.vaultLog)
 	s.reconcileNode(v)
 	return nil
 }
@@ -217,7 +228,12 @@ func (s *Server) Handler() http.Handler {
 				return
 			}
 			if err := h(w, r); err != nil {
-				writeError(w, r, s.toAPIError(err))
+				e := s.toAPIError(err)
+				if e.Status >= http.StatusInternalServerError {
+					id, _ := r.Context().Value(requestIDKey{}).(string)
+					s.log.Warn("请求失败", "method", r.Method, "path", r.URL.Path, "status", e.Status, "code", e.Code, "requestId", id)
+				}
+				writeError(w, r, e)
 			}
 		})
 	}
@@ -243,6 +259,11 @@ func (s *Server) Handler() http.Handler {
 	api("POST /nodes/enroll", true, s.handleEnrollNode)
 	api("DELETE /nodes/{id}", true, s.handleDeleteNode)
 	api("GET /tailnet", true, s.handleGetTailnet)
+	api("GET /tailnet/diag", true, s.handleTailnetDiag)
+	api("POST /tailnet/ping", true, s.handleTailnetPing)
+	api("GET /logs", true, s.handleGetLogs)
+	api("PUT /logs/verbose", true, s.handlePutLogsVerbose)
+	api("GET /logs/download", true, s.handleDownloadLogs)
 	api("POST /tailnet/join", true, s.handleJoinTailnet)
 	api("POST /tailnet/leave", true, s.handleLeaveTailnet)
 	api("PUT /transport", true, s.handlePutTransport)
@@ -437,6 +458,8 @@ func (s *Server) toAPIError(err error) *apiError {
 		return &apiError{Status: http.StatusBadRequest, Code: "AUTH_FAILED", Message: "这条资产没有设置密码或私钥"}
 	case errors.Is(err, sshx.ErrBadPrivateKey):
 		return &apiError{Status: http.StatusBadRequest, Code: "AUTH_FAILED", Message: "私钥无法解析，或私钥口令不正确"}
+	case errors.Is(err, sshx.ErrHandshake):
+		return &apiError{Status: http.StatusBadGateway, Code: "HANDSHAKE_FAILED", Message: "SSH 握手没有完成：对方中途断开了连接，或那个端口上不是 SSH 服务。没有发送任何凭据"}
 	case errors.Is(err, sshx.ErrDialTimeout):
 		return &apiError{Status: http.StatusGatewayTimeout, Code: "DIAL_TIMEOUT", Message: "连接主机超时"}
 	case errors.Is(err, sshx.ErrUnreachable):

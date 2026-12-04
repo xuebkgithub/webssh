@@ -1,14 +1,16 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, type Component } from 'vue'
 import { NButton, NInputNumber, NModal, NSwitch } from 'naive-ui'
-import { CircleArrowUp, Globe, Info, LoaderCircle, Monitor, Moon, Network, Palette, Sun, Timer, X } from '@lucide/vue'
+import { Activity, CircleArrowUp, Globe, Info, LoaderCircle, Monitor, Moon, Network, Palette, ScrollText, Sun, Timer, X } from '@lucide/vue'
 import { setThemeMode, themeMode, type ThemeMode } from '../theme'
 import { api, ApiError, type Settings, type Status } from '../api'
 import { updateInfo, updateRunning } from '../updateTask'
+import DiagPane from './DiagPane.vue'
+import LogsPane from './LogsPane.vue'
 import NodesPane from './NodesPane.vue'
 import UpdatePane from './UpdatePane.vue'
 
-export type SettingsSection = 'appearance' | 'access' | 'session' | 'nodes' | 'update' | 'about'
+export type SettingsSection = 'appearance' | 'access' | 'session' | 'nodes' | 'diag' | 'logs' | 'update' | 'about'
 
 const props = defineProps<{ status: Status; section?: SettingsSection }>()
 const emit = defineEmits<{ close: []; changed: [] }>()
@@ -20,6 +22,8 @@ const sections: { id: SettingsSection; label: string; icon: Component }[] = [
   { id: 'access', label: '访问', icon: Globe },
   { id: 'session', label: '会话', icon: Timer },
   { id: 'nodes', label: '节点与中继', icon: Network },
+  { id: 'diag', label: '网络诊断', icon: Activity },
+  { id: 'logs', label: '日志', icon: ScrollText },
   { id: 'update', label: '更新', icon: CircleArrowUp },
   { id: 'about', label: '关于', icon: Info },
 ]
@@ -161,6 +165,9 @@ async function setAutoUpdate(v: boolean) {
 
           <NodesPane v-else-if="current === 'nodes' && status.unlocked" :online="status.online" @changed="emit('changed')" />
           <p v-else-if="current === 'nodes'" class="callout warn">保险库已锁定。节点和 Relay 的设置保存在保险库里，解锁后才能查看和修改。</p>
+
+          <DiagPane v-else-if="current === 'diag'" />
+          <LogsPane v-else-if="current === 'logs'" />
 
           <UpdatePane
             v-else-if="current === 'update'"

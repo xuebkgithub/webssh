@@ -274,20 +274,26 @@ func (e *Exit) forward(nc ssh.NewChannel) {
 		nc.Reject(ssh.ConnectionFailed, "请求格式错误")
 		return
 	}
+	addr := net.JoinHostPort(req.Host, strconv.Itoa(int(req.Port)))
 	if e.denied(req.Host) {
+		e.Log.Warn("拒绝替对方拨号：地址在禁止访问的网段里", "target", addr)
 		nc.Reject(ssh.Prohibited, "这个出口节点禁止访问该地址")
 		return
 	}
-	target, err := net.DialTimeout("tcp", net.JoinHostPort(req.Host, strconv.Itoa(int(req.Port))), 5*time.Second)
+	started := time.Now()
+	target, err := net.DialTimeout("tcp", addr, 5*time.Second)
 	if err != nil {
 		reason := "连接被拒绝或不可达"
 		var ne net.Error
 		if errors.As(err, &ne) && ne.Timeout() {
 			reason = "连接超时"
 		}
+		e.Log.Warn("替对方拨号失败", "target", addr, "err", err, "took", time.Since(started))
 		nc.Reject(ssh.ConnectionFailed, reason)
 		return
 	}
+	e.Log.Info("替对方拨号成功", "target", addr, "took", time.Since(started))
+	defer func() { e.Log.Info("代理的连接已结束", "target", addr, "lasted", time.Since(started)) }()
 	ch, reqs, err := nc.Accept()
 	if err != nil {
 		target.Close()

@@ -75,6 +75,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) err
 	shell, err := sshx.StartShell(client, in.Cols, in.Rows)
 	if err != nil {
 		client.Close()
+		s.connLog.Warn("已登录，但主机拒绝打开终端", "asset", a.ID, "name", a.Name, "err", err)
 		return &apiError{Status: http.StatusBadGateway, Code: "SHELL_FAILED", Message: "已登录，但主机拒绝打开终端"}
 	}
 
@@ -95,7 +96,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) err
 			if known == "" {
 				warning = "主机公钥已记在本机，联网同步后会写回保险库"
 			}
-			s.log.Warn("主机公钥或出口节点暂时无法写回保险库", "asset", a.ID, "err", err)
+			s.vaultLog.Warn("主机公钥或出口节点暂时无法写回保险库", "asset", a.ID, "err", err)
 		} else if known == "" {
 			s.hostKeys.set(a.ID, "")
 		}

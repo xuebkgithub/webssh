@@ -24,6 +24,8 @@ var (
 	ErrUnreachable = errors.New("sshx: 网络不可达")
 	// ErrNoCredential 表示资产既没有密码也没有私钥。
 	ErrNoCredential = errors.New("sshx: 资产没有可用的密码或私钥")
+	// ErrHandshake 表示 SSH 握手没有完成（对方中途断开、不是 SSH 服务等），此时没有发送凭据。
+	ErrHandshake = errors.New("sshx: 握手失败")
 	// ErrBadPrivateKey 表示私钥解析失败或口令不对。
 	ErrBadPrivateKey = errors.New("sshx: 私钥无法解析或口令不正确")
 )
@@ -179,7 +181,7 @@ func Connect(ctx context.Context, conn net.Conn, addr string, t Target) (*ssh.Cl
 		if errors.As(err, &ne) && ne.Timeout() {
 			return nil, presented, fmt.Errorf("%w: SSH 握手", ErrDialTimeout)
 		}
-		return nil, presented, fmt.Errorf("sshx: 握手失败: %w", err)
+		return nil, presented, fmt.Errorf("%w: %v", ErrHandshake, err)
 	}
 	conn.SetDeadline(time.Time{})
 	return ssh.NewClient(c, chans, reqs), presented, nil

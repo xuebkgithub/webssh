@@ -6,6 +6,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"io"
+	"log/slog"
 	"sync"
 	"time"
 )
@@ -76,6 +78,7 @@ type Session struct {
 	created time.Time
 	term    Terminal
 	window  int64
+	log     *slog.Logger
 
 	mu         sync.Mutex
 	cond       *sync.Cond
@@ -91,11 +94,17 @@ type Session struct {
 	detachedAt time.Time
 }
 
-func newSession(term Terminal, meta Meta, ringSize int, window int64) *Session {
+var discard = slog.New(slog.NewTextHandler(io.Discard, nil))
+
+func newSession(term Terminal, meta Meta, ringSize int, window int64, log *slog.Logger) *Session {
 	b := make([]byte, 8)
 	rand.Read(b)
+	id := hex.EncodeToString(b)
+	if log == nil {
+		log = discard
+	}
 	s := &Session{
-		id: hex.EncodeToString(b), created: time.Now(), term: term, window: window, meta: meta,
+		id: id, created: time.Now(), term: term, window: window, meta: meta, log: log.With("session", id),
 		ring: make([]byte, ringSize), subs: map[*Subscriber]struct{}{}, detachedAt: time.Now(),
 	}
 	s.cond = sync.NewCond(&s.mu)
@@ -145,7 +154,16 @@ func (s *Session) readLoop() {
 	if len(s.subs) == 0 {
 		s.detachedAt = time.Now()
 	}
+	closed, total := s.closed, s.total
 	s.mu.Unlock()
+	switch {
+	case closed:
+		// 本机主动关闭的，close 里已经记过。
+	case err != nil:
+		s.log.Warn("会话中断", "err", err, "lasted", time.Since(s.created), "bytes", total)
+	default:
+		s.log.Info("会话结束", "exitCode", code, "lasted", time.Since(s.created), "bytes", total)
+	}
 	s.term.Close()
 }
 
@@ -193,6 +211,7 @@ func (s *Session) sendLocked(sub *Subscriber, ev Event) {
 	case sub.C <- ev:
 	default:
 		s.removeLocked(sub)
+		s.log.Warn("浏览器处理输出太慢，已断开这个附着", "attached", len(s.subs))
 		// 腾出一个位置放断开通知。
 		select {
 		case <-sub.C:
@@ -244,6 +263,7 @@ func (s *Session) Attach() (sub *Subscriber, replay []byte, truncated bool, err 
 		info := s.infoLocked()
 		sub.C <- Event{Exit: &info}
 	}
+	s.log.Info("浏览器已附着", "attached", len(s.subs), "replay", len(replay))
 	return sub, replay, s.total > int64(len(s.ring)), nil
 }
 
@@ -262,6 +282,9 @@ func (sub *Subscriber) Ack(bytes int64) {
 func (sub *Subscriber) Detach() {
 	sub.s.mu.Lock()
 	defer sub.s.mu.Unlock()
+	if !sub.gone {
+		sub.s.log.Info("浏览器已分离", "attached", len(sub.s.subs)-1)
+	}
 	sub.s.removeLocked(sub)
 }
 
@@ -299,16 +322,18 @@ func (s *Session) Resize(cols, rows int) error {
 	return s.term.Resize(cols, rows)
 }
 
-// close 结束会话并断开所有订阅者。
-func (s *Session) close() {
+// close 结束会话并断开所有订阅者。reason 写进日志。
+func (s *Session) close(reason string) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return
 	}
 	s.closed = true
+	exited, total := s.exited, s.total
 	s.cond.Broadcast()
 	s.mu.Unlock()
+	s.log.Info("会话已关闭", "reason", reason, "exited", exited, "lasted", time.Since(s.created), "bytes", total)
 	s.term.Close()
 }
 
@@ -318,6 +343,8 @@ type Manager struct {
 	FlowWindow int64
 	// Keep 返回无人附着的会话保留多久。
 	Keep func() time.Duration
+	// Log 记录会话的生命周期，可为 nil。不记录终端内容。
+	Log *slog.Logger
 
 	mu       sync.Mutex
 	sessions map[string]*Session
@@ -334,10 +361,11 @@ func NewManager(keep func() time.Duration) *Manager {
 
 // Add 用一个已就绪的终端创建会话。
 func (m *Manager) Add(term Terminal, meta Meta) *Session {
-	s := newSession(term, meta, m.RingSize, m.FlowWindow)
+	s := newSession(term, meta, m.RingSize, m.FlowWindow, m.Log)
 	m.mu.Lock()
 	m.sessions[s.id] = s
 	m.mu.Unlock()
+	s.log.Info("会话已创建", "asset", meta.AssetID, "title", meta.Title, "path", meta.Path, "transport", meta.Transport)
 	return s
 }
 
@@ -379,8 +407,10 @@ func (m *Manager) Active() int {
 	return n
 }
 
-// Close 结束并移除一个会话。
-func (m *Manager) Close(id string) error {
+// Close 结束并移除一个会话（用户关闭）。
+func (m *Manager) Close(id string) error { return m.remove(id, "用户关闭") }
+
+func (m *Manager) remove(id, reason string) error {
 	m.mu.Lock()
 	s, ok := m.sessions[id]
 	delete(m.sessions, id)
@@ -388,7 +418,7 @@ func (m *Manager) Close(id string) error {
 	if !ok {
 		return ErrGone
 	}
-	s.close()
+	s.close(reason)
 	return nil
 }
 
@@ -400,7 +430,7 @@ func (m *Manager) Shutdown() {
 	m.sessions = map[string]*Session{}
 	m.mu.Unlock()
 	for _, s := range all {
-		s.close()
+		s.close("Agent 退出")
 	}
 }
 
@@ -420,18 +450,22 @@ func (m *Manager) reapLoop() {
 // Reap 回收无人附着且超过保留时长的会话；已结束的会话只多留一分钟。
 func (m *Manager) Reap(now time.Time) {
 	keep := m.Keep()
-	var victims []string
+	victims := map[string]string{}
 	m.mu.Lock()
 	for id, s := range m.sessions {
 		s.mu.Lock()
 		idle := now.Sub(s.detachedAt)
-		if len(s.subs) == 0 && (idle > keep || s.exited && idle > time.Minute) {
-			victims = append(victims, id)
+		switch {
+		case len(s.subs) > 0:
+		case s.exited && idle > time.Minute:
+			victims[id] = "已结束，清理"
+		case idle > keep:
+			victims[id] = "无人附着超过保留时长"
 		}
 		s.mu.Unlock()
 	}
 	m.mu.Unlock()
-	for _, id := range victims {
-		m.Close(id)
+	for id, reason := range victims {
+		m.remove(id, reason)
 	}
 }
