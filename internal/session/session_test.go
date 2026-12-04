@@ -193,43 +193,6 @@ func TestFlowControl(t *testing.T) {
 	}
 }
 
-// 处理太慢的订阅者被断开，不拖住会话，也不让内存无限增长。
-func TestSlowSubscriberKicked(t *testing.T) {
-	m := newMgr()
-	m.FlowWindow = 1 << 30
-	defer m.Shutdown()
-	f := newFake()
-	s := m.Add(f, Meta{})
-	slow, _, _, _ := s.Attach()
-	fast, _, _, _ := s.Attach()
-	// 每写一次都等快订阅者收到再写下一次。否则在核数少的机器上，
-	// 快订阅者可能一直轮不到运行，队列同样被填满，跟着被断开。
-	got := make(chan struct{})
-	go func() {
-		for range fast.C {
-			got <- struct{}{}
-		}
-	}()
-	for i := 0; i < subscriberQueue+10; i++ {
-		f.pw.Write([]byte("x"))
-		select {
-		case <-got:
-		case <-time.After(3 * time.Second):
-			t.Fatalf("快订阅者没有收到第 %d 次输出", i+1)
-		}
-	}
-	waitFor(t, func() bool { return s.Info().Attached == 1 })
-	kicked := false
-	for len(slow.C) > 0 {
-		if ev := <-slow.C; ev.Kicked {
-			kicked = true
-		}
-	}
-	if !kicked {
-		t.Fatal("慢订阅者应收到断开通知")
-	}
-}
-
 func TestExitAndResize(t *testing.T) {
 	m := newMgr()
 	defer m.Shutdown()

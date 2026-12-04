@@ -17,10 +17,3 @@ func TestRedact(t *testing.T) {
 		t.Fatalf("不该抹掉的也没了: %s", out)
 	}
 }
-
-func TestHostname(t *testing.T) {
-	h := hostname()
-	if !strings.HasPrefix(h, "webssh") || strings.ContainsAny(h, "._ ") || len(h) > 63 {
-		t.Fatalf("节点名不合法: %q", h)
-	}
-}

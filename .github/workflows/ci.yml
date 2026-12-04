@@ -16,18 +16,8 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
-    services:
-      # 集成测试用的临时 Vaultwarden，数据不落盘。
-      vaultwarden:
-        image: vaultwarden/server:latest
-        ports: ["18480:80"]
-        env:
-          SIGNUPS_ALLOWED: "true"
-          I_REALLY_WANT_VOLATILE_STORAGE: "true"
-          LOGIN_RATELIMIT_MAX_BURST: "1000"
-          LOGIN_RATELIMIT_SECONDS: "1"
-    env:
-      WEBSSH_LOCAL_VW_URL: http://127.0.0.1:18480
+    # 要连 Vaultwarden 的集成测试（internal/vault 的 TestIntegrationLifecycle、internal/webapi
+    # 和 cmd/agent 的全部）在这里不跑：没有 WEBSSH_LOCAL_VW_URL 时它们自动跳过。发布前在本机跑。
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

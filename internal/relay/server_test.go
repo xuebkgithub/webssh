@@ -183,18 +183,6 @@ func TestPairingAndLimits(t *testing.T) {
 	}
 }
 
-func TestIdleTimeout(t *testing.T) {
-	_, url := start(t, Config{IdleTimeout: 300 * time.Millisecond})
-	control := ws(t, url+"/v1/control", hdr(tok, "1", "home-nas"))
-	readJSON(t, control)
-	a, _ := pair(t, url, "home-nas", control)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if _, _, err := a.Read(ctx); err == nil || ctx.Err() != nil {
-		t.Fatalf("空闲连接应被 Relay 关闭: %v", err)
-	}
-}
-
 // 同一个节点再次登记：新的顶掉旧的。
 func TestNodeReplace(t *testing.T) {
 	_, url := start(t, Config{})

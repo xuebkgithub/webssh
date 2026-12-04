@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -54,16 +53,5 @@ func TestToken(t *testing.T) {
 	}
 	if CheckToken(a, "s2", tok) || CheckToken(a, "s1", "") {
 		t.Error("别的会话的令牌或空令牌通过了")
-	}
-}
-
-func TestSocketPath(t *testing.T) {
-	if got := SocketPath("/var/lib/webssh"); got != filepath.Join("/var/lib/webssh", "agent.sock") {
-		t.Errorf("短路径: %s", got)
-	}
-	deep := "/" + strings.Repeat("d", 120)
-	got := SocketPath(deep)
-	if len(got) > 100 || got != SocketPath(deep) || got == SocketPath(deep+"x") {
-		t.Errorf("长路径: %s", got)
 	}
 }

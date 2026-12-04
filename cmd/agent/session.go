@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -34,14 +33,29 @@ func startWithLaunch(cmd *exec.Cmd, l ipc.Launch, detach bool) error {
 	if err != nil {
 		return err
 	}
-	cmd.Stdin = bytes.NewReader(body)
+	// 启动参数要在本函数返回之前写完：中转的那个进程启动完下一个就退出，交给后台
+	// 去写的话，它可能还没写出去进程就没了，真正的会话进程读到的是空的。
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
 	cmd.Stdout, cmd.Stderr = nil, nil
 	if detach {
 		cmd.SysProcAttr = detachAttr()
 		cmd.Env = append(os.Environ(), detachedEnv+"=1")
 	}
 	if err := cmd.Start(); err != nil {
+		stdin.Close()
 		return err
+	}
+	_, werr := stdin.Write(body)
+	if cerr := stdin.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		cmd.Process.Kill()
+		go cmd.Wait()
+		return werr
 	}
 	// 回收子进程。需要再启动一次才能脱离的平台上，这个子进程马上就退出。
 	go cmd.Wait()

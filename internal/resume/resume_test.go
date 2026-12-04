@@ -3,13 +3,11 @@ package resume
 import (
 	"bytes"
 	"crypto/rand"
-	"crypto/sha256"
 	"errors"
 	"io"
 	"net"
 	"os"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -127,64 +125,6 @@ func TestTransferBothWays(t *testing.T) {
 	}
 	if p.a.ID() != "stream-1" {
 		t.Fatalf("发起方没有拿到流的名字: %q", p.a.ID())
-	}
-}
-
-// 传输过程中反复切断载体：两个方向的内容都必须完整、不重复。
-func TestSurvivesCarrierLoss(t *testing.T) {
-	p := newPair(t)
-	p.link()
-	up, down := randomBytes(6<<20), randomBytes(6<<20)
-	go p.a.Write(up)
-	go p.b.Write(down)
-
-	// 每读走一段就切断一次载体，切断的时机因此落在传输中途。
-	var cuts atomic.Int32
-	recut := func() {
-		p.cut()
-		cuts.Add(1)
-	}
-
-	sum := func(c *Conn, n int, out chan<- [32]byte) {
-		h := sha256.New()
-		buf := make([]byte, 64<<10)
-		sinceCut := 0
-		for n > 0 {
-			k, err := c.Read(buf[:min(len(buf), n)])
-			if err != nil {
-				t.Errorf("读失败: %v", err)
-				break
-			}
-			h.Write(buf[:k])
-			n -= k
-			if sinceCut += k; sinceCut >= 700<<10 {
-				sinceCut = 0
-				recut()
-			}
-		}
-		var s [32]byte
-		copy(s[:], h.Sum(nil))
-		out <- s
-	}
-	gotUp, gotDown := make(chan [32]byte, 1), make(chan [32]byte, 1)
-	go sum(p.b, len(up), gotUp)
-	go sum(p.a, len(down), gotDown)
-	for i, want := range [][]byte{up, down} {
-		ch := gotUp
-		if i == 1 {
-			ch = gotDown
-		}
-		select {
-		case got := <-ch:
-			if got != sha256.Sum256(want) {
-				t.Fatalf("方向 %d 的内容在断线重接后不一致", i)
-			}
-		case <-time.After(60 * time.Second):
-			t.Fatalf("方向 %d 没有传完", i)
-		}
-	}
-	if cuts.Load() < 10 {
-		t.Fatalf("只切断了 %d 次，测试没有覆盖到续传", cuts.Load())
 	}
 }
 

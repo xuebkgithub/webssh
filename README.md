@@ -2,7 +2,7 @@
 
 个人使用的 Web SSH 工作台：在自己的电脑上装一个 Agent，用浏览器打开终端，连接保存在自建 Vaultwarden 里的主机。
 
-功能都已写完，macOS、Linux、Windows 上都实测过，两台不同网络的机器经 Tailscale 互连也已验收。当前版本 v0.6.1。还没验收的事项见[开发计划](docs/开发计划.md)最后一节。
+功能都已写完，macOS、Linux、Windows 上都实测过，两台不同网络的机器经 Tailscale 互连也已验收。当前版本 v0.6.2。还没验收的事项见[开发计划](docs/开发计划.md)最后一节。
 
 ## 它能做什么
 
@@ -82,7 +82,8 @@ make relay-image    # 本机架构的 Relay 镜像 webssh-relay:dev
 ```sh
 docker run -d --name webssh-dev-vaultwarden -p 127.0.0.1:18480:80 \
   -e SIGNUPS_ALLOWED=true -e I_REALLY_WANT_VOLATILE_STORAGE=true \
-  -e LOGIN_RATELIMIT_MAX_BURST=1000 -e LOGIN_RATELIMIT_SECONDS=1 vaultwarden/server:latest
+  -e LOGIN_RATELIMIT_MAX_BURST=1000 -e LOGIN_RATELIMIT_SECONDS=1 \
+  -e UNAUTHENTICATED_RATELIMIT_MAX_BURST=1000 -e UNAUTHENTICATED_RATELIMIT_SECONDS=1 vaultwarden/server:latest
 ```
 
 发布由版本标签（`v主.次.修订`）触发，流程见[部署与更新](docs/部署与更新.md)第 3 节。
