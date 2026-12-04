@@ -151,6 +151,9 @@ export interface ConnectStep {
 export interface PathChoice {
   path: string
   name: string
+  // 首次连接时这条路径看到的主机指纹；连不到主机时 unreachable 为 true；都没有表示没来得及看。
+  fingerprint?: string
+  unreachable?: boolean
 }
 
 export interface Status {
@@ -245,6 +248,8 @@ export interface Settings {
   localShellLan: boolean
   // 允许本账号的其他 Agent 打开这台机器的终端。
   remoteShell: boolean
+  // 本机在局域网里的 IPv4 地址。
+  lanAddrs?: string[]
   // 本机终端的两个开关只能在 Agent 所在机器自己的浏览器里改。
   localShellEditable: boolean
 }

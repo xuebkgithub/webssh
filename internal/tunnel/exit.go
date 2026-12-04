@@ -36,6 +36,8 @@ type Exit struct {
 	Proxy func(ctx context.Context, req ProxyRequest) (attach func(net.Conn), err error)
 	// Shell 报告本机现在是否允许其他 Agent 打开它的终端。为 nil 表示不允许。
 	Shell func() bool
+	// Retire 在通过认证的对端告知"本节点已被移除"时调用。可为 nil。
+	Retire func()
 
 	mu           sync.Mutex
 	connected    bool
@@ -43,6 +45,7 @@ type Exit struct {
 	relayLatest  string
 	lastErr      string
 	tunnels      atomic.Int32
+	forwards     atomic.Int32
 }
 
 // ProxyRequest 是发起端要一条由会话进程持有的目标连接。
@@ -78,6 +81,10 @@ func (e *Exit) Status() ExitStatus {
 
 // Tunnels 返回正在服务的隧道数量。
 func (e *Exit) Tunnels() int { return int(e.tunnels.Load()) }
+
+// Forwards 返回由本进程直接转发的目标连接数量（旧版本对端的 direct-tcpip 通道）。
+// 这些连接随本进程结束而断开；会话进程持有的那些不算。
+func (e *Exit) Forwards() int { return int(e.forwards.Load()) }
 
 // Run 保持控制连接，断开后指数退避重连，直到 ctx 结束。
 func (e *Exit) Run(ctx context.Context) {
@@ -270,6 +277,12 @@ func (e *Exit) serveConn(ctx context.Context, nc net.Conn) {
 			if !r.WantReply {
 				continue
 			}
+			if r.Type == retireRequest && e.Retire != nil {
+				e.Log.Warn("本账号的另一台 Agent 通知：本机已被从出口节点名单里移除")
+				r.Reply(true, nil)
+				go e.Retire()
+				continue
+			}
 			if r.Type == capsRequest && proto >= 3 {
 				b, _ := json.Marshal(Caps{Shell: e.shellAllowed()})
 				r.Reply(true, b)
@@ -395,6 +408,8 @@ func (e *Exit) forward(nc ssh.NewChannel) {
 		nc.Reject(ssh.Prohibited, "这个出口节点禁止访问该地址")
 		return
 	}
+	e.forwards.Add(1)
+	defer e.forwards.Add(-1)
 	started := time.Now()
 	target, err := net.DialTimeout("tcp", addr, 5*time.Second)
 	if err != nil {

@@ -192,9 +192,8 @@ func TestIntegrationLifecycle(t *testing.T) {
 			}
 
 			// 修改：改字段、改地址。
-			// Vaultwarden 只在"服务器修订时间比客户端已知的晚 1 秒以上"时才判冲突，
-			// 所以先等一下，让下面的修改与创建时间拉开距离。
-			time.Sleep(2100 * time.Millisecond)
+			// Vaultwarden 自己只在"服务器修订时间比客户端已知的晚 1 秒以上"时才判冲突。
+			// 这里不等待，紧接着改：冲突靠写入前读回修订时间来发现。
 			got.SetField("host_key", "ssh-ed25519 BBBB", FieldText)
 			got.SetField("exit_node", "node-1", FieldText)
 			got.URIs = []string{"ssh://10.0.0.2:2222"}

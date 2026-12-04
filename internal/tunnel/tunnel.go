@@ -37,9 +37,12 @@ const (
 
 // 版本 2、3 的通道类型、请求和拒绝原因。
 const (
-	proxyChannel  = "proxy@webssh"
-	shellChannel  = "shell@webssh"
-	capsRequest   = "caps@webssh"
+	proxyChannel = "proxy@webssh"
+	shellChannel = "shell@webssh"
+	capsRequest  = "caps@webssh"
+	// retireRequest 告诉出口节点它已经被从账号的节点名单里移除，不用再当出口了。
+	// 不随协议版本走：不认识它的旧版本会拒绝这个请求，发起端当作没通知到。
+	retireRequest = "retire@webssh"
 	resumeGone    = "RESUME_GONE"
 	shellDisabled = "SHELL_DISABLED"
 )

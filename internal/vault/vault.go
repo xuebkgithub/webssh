@@ -451,6 +451,22 @@ func (v *Vault) SaveItem(ctx context.Context, it Item) (Item, error) {
 	if it.ID == "" {
 		raw, err = v.client.CreateCipher(ctx, req)
 	} else {
+		// 服务器只在它的修订时间比我们已知的晚 1 秒以上时才拒绝，1 秒之内的并发修改会被
+		// 直接覆盖。所以写之前先读一次，修订时间对不上就当作冲突。剩下的空档只有这一读
+		// 一写之间的几毫秒。
+		if old.RevisionDate != "" {
+			var cur struct {
+				RevisionDate string `json:"revisionDate"`
+			}
+			curRaw, gerr := v.client.GetCipher(ctx, it.ID)
+			if gerr != nil {
+				v.noteUnavailable(gerr)
+				return Item{}, gerr
+			}
+			if json.Unmarshal(curRaw, &cur) == nil && cur.RevisionDate != "" && !sameInstant(cur.RevisionDate, old.RevisionDate) {
+				return Item{}, ErrConflict
+			}
+		}
 		raw, err = v.client.UpdateCipher(ctx, it.ID, req)
 	}
 	if err != nil {
@@ -560,4 +576,14 @@ func (v *Vault) noteUnavailable(err error) {
 		v.online = false
 		v.mu.Unlock()
 	}
+}
+
+// sameInstant 比较两个时间戳是不是同一时刻。解析不了时按字符串比较。
+func sameInstant(a, b string) bool {
+	ta, ea := time.Parse(time.RFC3339Nano, a)
+	tb, eb := time.Parse(time.RFC3339Nano, b)
+	if ea != nil || eb != nil {
+		return a == b
+	}
+	return ta.Equal(tb)
 }

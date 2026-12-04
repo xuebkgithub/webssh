@@ -127,6 +127,16 @@ func (m *Manager) Status() tunnel.ExitStatus {
 }
 
 // Tunnels 返回本机正在替别人服务的隧道数量。
+// Forwards 返回本机主进程直接转发的目标连接数量，见 tunnel.Exit.Forwards。
+func (m *Manager) Forwards() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.exit == nil {
+		return 0
+	}
+	return m.exit.Forwards()
+}
+
 func (m *Manager) Tunnels() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -181,7 +191,7 @@ func (m *Manager) start() {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m.exit = &tunnel.Exit{NodeID: l.NodeID, Relay: l.Relay, HostKey: host, TunnelPub: pub, Deny: deny,
-		Version: m.version, Log: m.log.With("component", "tunnel"), Busy: m.Busy, Proxy: m.Proxy, Shell: m.Shell}
+		Version: m.version, Log: m.log.With("component", "tunnel"), Busy: m.Busy, Proxy: m.Proxy, Shell: m.Shell, Retire: m.retire}
 	m.cancel = cancel
 	if l.Mode() == TransportRelay {
 		go m.exit.Run(ctx)
@@ -311,6 +321,13 @@ func (m *Manager) Unenroll() {
 	}
 	m.cancel, m.exit, m.local, m.err, m.waiting = nil, nil, nil, "", ""
 	os.Remove(m.path)
+}
+
+// retire 在别的 Agent 把本机从节点名单里移除并通知过来时调用：停止充当出口，
+// 删掉本机的节点文件。要再当出口就重新登记。
+func (m *Manager) retire() {
+	m.log.Warn("本机已被从出口节点名单里移除，停止充当出口")
+	m.Unenroll()
 }
 
 // Reconcile 在保险库解锁或同步后调用：传输方式或 Relay 设置变了就更新本机副本并重启出口。

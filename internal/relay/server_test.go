@@ -211,3 +211,30 @@ func TestNodeReplace(t *testing.T) {
 		t.Fatalf("节点列表: %v", body)
 	}
 }
+
+// 同一个来源地址占用的连接数有单独的上限，不能把全部名额占满。
+func TestPerSourceLimit(t *testing.T) {
+	_, url := start(t, Config{MaxConnections: 8, MaxPerSource: 1})
+	control := ws(t, url+"/v1/control", hdr(tok, "1", "home-nas"))
+	if m := readJSON(t, control); m["t"] != "hello" {
+		t.Fatalf("首条消息应是 hello: %v", m)
+	}
+	a, _ := pair(t, url, "home-nas", control)
+	code, body := get(t, url+"/v1/connect?node=home-nas", hdr(tok, "1", ""))
+	if code != 429 || body["code"] != "RELAY_BUSY" || !strings.Contains(body["message"].(string), "来源") {
+		t.Fatalf("同一来源超限: %d %v", code, body)
+	}
+	// 断开后名额释放。
+	a.CloseNow()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		code, _ = get(t, url+"/v1/connect?node=home-nas", hdr(tok, "1", ""))
+		if code != 429 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if code == 429 {
+		t.Fatal("连接断开后名额应释放")
+	}
+}

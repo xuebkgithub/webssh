@@ -158,6 +158,23 @@ func (s *Server) Close() {
 // ActiveTunnels 返回正在使用的中继隧道数量：本机发起的，加上本机作为出口替别人服务的。
 func (s *Server) ActiveTunnels() int { return s.dialer.Active() + s.node.Tunnels() }
 
+// RestartBlocker 说明现在重启主进程会打断什么；不会打断任何东西时返回空。
+// 终端会话在会话进程里，主进程重启后能接回，所以大多数时候可以直接重启。例外：
+//   - 经出口节点的会话和远程终端：重启后保险库是锁着的，要用户重新登录才能接上，
+//     对端只等保留时长那么久。
+//   - 本机替旧版本的 Agent 直接转发的连接：它们在主进程里，重启就断。
+func (s *Server) RestartBlocker() string {
+	for _, i := range s.sessions.List() {
+		if !i.Exited && (i.Transport != "" || i.Kind == "remote") {
+			return "有经出口节点的会话，重启后要重新登录才能接上"
+		}
+	}
+	if s.node.Forwards() > 0 {
+		return "正在替旧版本的 Agent 转发连接，重启会断开它们"
+	}
+	return ""
+}
+
 // Sessions 返回会话管理器（供更新等模块判断是否有活动会话）。
 func (s *Server) Sessions() *session.Manager { return s.sessions }
 

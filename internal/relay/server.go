@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"log/slog"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -37,6 +38,7 @@ const (
 type Config struct {
 	Token          string
 	MaxConnections int           // 同时存在的配对连接上限
+	MaxPerSource   int           // 同一个来源地址同时存在的配对连接上限；0 表示用默认值，负数表示不限
 	IdleTimeout    time.Duration // 单条配对连接无数据多久后关闭
 	TrustedProxy   bool          // 是否信任 CF-Connecting-IP 请求头
 }
@@ -54,6 +56,8 @@ type Server struct {
 	nodes   map[string]*node
 	waiting map[string]*pairing
 	active  atomic.Int32
+	// perSource 是每个来源地址正在占用的配对连接数，由 mu 保护。
+	perSource map[string]int
 }
 
 type node struct {
@@ -72,6 +76,9 @@ type pairing struct {
 
 // New 创建 Relay。
 func New(cfg Config, log *slog.Logger) *Server {
+	if cfg.MaxPerSource == 0 {
+		cfg.MaxPerSource = 16
+	}
 	if cfg.MaxConnections <= 0 {
 		cfg.MaxConnections = 64
 	}
@@ -264,6 +271,34 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.active.Add(-1)
+	// 一个来源不能把全部名额占满。
+	src := s.clientIP(r)
+	if host, _, err := net.SplitHostPort(src); err == nil {
+		src = host // 不经代理时取到的是"地址:端口"，按地址算
+	}
+	if s.cfg.MaxPerSource > 0 {
+		s.mu.Lock()
+		if s.perSource == nil {
+			s.perSource = map[string]int{}
+		}
+		over := s.perSource[src] >= s.cfg.MaxPerSource
+		if !over {
+			s.perSource[src]++
+		}
+		s.mu.Unlock()
+		if over {
+			s.log.Warn("来源的连接数已达上限", "ip", src, "limit", s.cfg.MaxPerSource)
+			writeErr(w, http.StatusTooManyRequests, "RELAY_BUSY", "这个来源的中继连接数已达上限")
+			return
+		}
+		defer func() {
+			s.mu.Lock()
+			if s.perSource[src]--; s.perSource[src] <= 0 {
+				delete(s.perSource, src)
+			}
+			s.mu.Unlock()
+		}()
+	}
 
 	a, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true, CompressionMode: websocket.CompressionDisabled})
 	if err != nil {

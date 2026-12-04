@@ -253,7 +253,41 @@ func (s *Server) connectAsset(ctx context.Context, a asset.Asset, known, accept,
 				extra["path"], extra["pathName"] = nodeID, "经 "+nodeName(nodeID)
 			}
 			if wantPath == "" {
-				extra["paths"] = s.pathChoices(ctx, acc, a, self)
+				paths := s.pathChoices(ctx, acc, a, self)
+				if known == "" && accept == "" && len(paths) > 1 {
+					// 别的路径上同一个地址可能是另一台主机（不同网络里相同的私网地址）。
+					// 每条路径都看一眼指纹，让用户知道它们是不是同一台。不发送凭据。
+					var hk *sshx.HostKeyError
+					cur, _ := extra["path"].(string)
+					curFP := ""
+					if errors.As(err, &hk) {
+						curFP = hk.Fingerprint
+					}
+					deadline := time.Now().Add(10 * time.Second)
+					for _, p := range paths {
+						path, _ := p["path"].(string)
+						switch {
+						case path == cur:
+							p["fingerprint"] = curFP
+						case time.Now().After(deadline) || ctx.Err() != nil:
+							// 没来得及看：界面上当作不知道。
+						default:
+							steps := res.steps
+							n := path
+							if path == "direct" {
+								n = ""
+							}
+							perr := try(n, 3*time.Second)
+							res.steps = steps
+							if errors.As(perr, &hk) {
+								p["fingerprint"] = hk.Fingerprint
+							} else {
+								p["unreachable"] = true
+							}
+						}
+					}
+				}
+				extra["paths"] = paths
 			}
 		}
 		e.Extra = extra

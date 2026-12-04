@@ -346,6 +346,13 @@ func (c *Client) UpdateCipher(ctx context.Context, id string, body any) (json.Ra
 	return raw, err
 }
 
+// GetCipher 读取一条条目在服务器上的当前内容。
+func (c *Client) GetCipher(ctx context.Context, id string) (json.RawMessage, error) {
+	var raw json.RawMessage
+	err := c.call(ctx, http.MethodGet, "/api/ciphers/"+url.PathEscape(id), nil, &raw)
+	return raw, err
+}
+
 // TrashCipher 把条目移入回收站。
 func (c *Client) TrashCipher(ctx context.Context, id string) error {
 	return c.call(ctx, http.MethodPut, "/api/ciphers/"+url.PathEscape(id)+"/delete", nil, nil)

@@ -129,8 +129,11 @@ async function act(fn: () => Promise<UpdateInfo>) {
 const check = () => act(api.checkUpdate)
 
 async function install() {
-  const warn = props.sessions > 0 ? `有 ${props.sessions} 个终端会话，更新会把它们全部断开。` : '安装完成后 Agent 会重启，需要重新输入主密码。'
-  if (!(await confirm({ title: `现在安装 ${info.value?.latest} 并重启 Agent？`, content: warn, confirmText: '安装并重启', danger: props.sessions > 0 }))) return
+  const warn =
+    props.sessions > 0
+      ? `有 ${props.sessions} 个终端会话。它们会保留，Agent 重启后重新输入主密码就能接回；经出口节点的会话要在会话保留时长之内登录，否则对端会放弃。`
+      : '安装完成后 Agent 会重启，需要重新输入主密码。'
+  if (!(await confirm({ title: `现在安装 ${info.value?.latest} 并重启 Agent？`, content: warn, confirmText: '安装并重启' }))) return
   act(api.applyUpdate)
 }
 

@@ -332,6 +332,15 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) error 
 	acc.Nodes = kept
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
+	if id != s.node.NodeID() {
+		// 先告诉那台机器一声，让它马上停止充当出口（否则它要等自己下次解锁才知道）。
+		// 要在改名单之前做：改完之后就不再往这个节点拨了。通知不到不影响移除。
+		rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
+		if err := s.dialer.Retire(rctx, id); err != nil {
+			s.connLog.Info("没能通知被移除的节点，它会在自己下次解锁时停止充当出口", "node", id, "err", err)
+		}
+		rcancel()
+	}
 	if err := acc.Save(ctx, v); err != nil {
 		return err
 	}

@@ -38,6 +38,7 @@ type settings struct {
 	Listen         string
 	Token          string
 	MaxConnections int
+	MaxPerSource   int
 	IdleMinutes    int
 	TrustedProxy   bool
 	CheckUpdate    bool
@@ -61,6 +62,8 @@ func (s *settings) apply(key, val string) error {
 		s.Token = val
 	case "max_connections":
 		s.MaxConnections, err = strconv.Atoi(val)
+	case "max_connections_per_source":
+		s.MaxPerSource, err = strconv.Atoi(val)
 	case "idle_minutes":
 		s.IdleMinutes, err = strconv.Atoi(val)
 	case "trusted_proxy":
@@ -116,6 +119,7 @@ func load(dataDir string) (s settings, created bool, err error) {
 			body := "# WebSSH Relay 配置。改动后重启生效。环境变量 WEBSSH_RELAY_* 优先于这里。\n" +
 				"token = \"" + s.Token + "\"\n" +
 				"# 同时存在的隧道连接上限\nmax_connections = 64\n" +
+				"# 同一个来源地址同时存在的隧道连接上限，-1 表示不限\nmax_connections_per_source = 16\n" +
 				"# 一条隧道连接多少分钟没有数据就关闭\nidle_minutes = 10\n" +
 				"# 每 6 小时检查一次新版本，只提示不下载；关闭后不访问任何外部地址\ncheck_update = true\n"
 			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
@@ -126,7 +130,7 @@ func load(dataDir string) (s settings, created bool, err error) {
 	default:
 		return s, false, err
 	}
-	for _, k := range []string{"listen", "token", "max_connections", "idle_minutes", "trusted_proxy", "check_update"} {
+	for _, k := range []string{"listen", "token", "max_connections", "max_connections_per_source", "idle_minutes", "trusted_proxy", "check_update"} {
 		if v, ok := os.LookupEnv("WEBSSH_RELAY_" + strings.ToUpper(k)); ok && v != "" {
 			if err := s.apply(k, v); err != nil {
 				return s, false, fmt.Errorf("环境变量 WEBSSH_RELAY_%s: %w", strings.ToUpper(k), err)
@@ -193,7 +197,7 @@ func main() {
 		log.Info("首次启动，已生成令牌并写入 relay.toml。把它填到 Agent 的 Relay 设置里", "token", s.Token)
 	}
 	srv := relay.New(relay.Config{
-		Token: s.Token, MaxConnections: s.MaxConnections,
+		Token: s.Token, MaxConnections: s.MaxConnections, MaxPerSource: s.MaxPerSource,
 		IdleTimeout: time.Duration(s.IdleMinutes) * time.Minute, TrustedProxy: s.TrustedProxy,
 	}, log)
 	srv.Version = version

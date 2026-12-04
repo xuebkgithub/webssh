@@ -301,12 +301,43 @@ func TestRelayEndToEnd(t *testing.T) {
 	send(t, ws3, "reconnected\n")
 	readUntil(t, ws3, "echo:reconnected")
 
+	// 连接中断期间关掉会话：隧道重建后要通知出口端，它那边的连接不用等保留时长就释放。
+	proxies := func() int {
+		in := &home2.api.internal
+		in.mu.Lock()
+		defer in.mu.Unlock()
+		n := 0
+		for _, p := range in.proxies {
+			p.mu.Lock()
+			if p.conn != nil { // 会话进程还连着的才算；退出的要过一会儿才从表里清掉
+				n++
+			}
+			p.mu.Unlock()
+		}
+		return n
+	}
+	away.must("DELETE", "/sessions/"+res["session"].(map[string]any)["id"].(string), nil)
+	eventually(t, "只剩一条被代理的连接", func() bool { return proxies() == 1 })
+	tracked.killAll()
+	eventually(t, "会话带上断线提示", func() bool {
+		for _, s := range away.must("GET", "/sessions", nil)["sessions"].([]any) {
+			if m := s.(map[string]any); m["id"] == sid2 {
+				return m["notice"] != nil
+			}
+		}
+		return false
+	})
+	away.must("DELETE", "/sessions/"+sid2, nil)
+	eventually(t, "出口端释放了连接", func() bool { return proxies() == 0 })
+
 	// 移除节点。
 	away.must("DELETE", "/nodes/"+nodeID, nil)
 	if n := away.must("GET", "/nodes", nil)["nodes"].([]any); len(n) != 0 {
 		t.Fatalf("节点应已移除: %v", n)
 	}
 	away.expect("POST", "/sessions", map[string]any{"assetId": only, "acceptHostKey": fp, "path": nodeID}, 502, "NODE_OFFLINE")
+	// 被移除的那台机器没有解锁，也马上得到通知，停止充当出口。
+	eventually(t, "被移除的节点停止充当出口", func() bool { return home2.api.node.NodeID() == "" })
 }
 
 // trackingListener 记下所有接入的连接，用来模拟 Relay 重启时连接全部中断。

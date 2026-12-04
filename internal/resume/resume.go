@@ -477,6 +477,29 @@ func (c *Conn) Abort(err error) {
 	}
 }
 
+// Farewell 在一条新载体上告诉对方这条流已经放弃，让它不用再等。用于发起方在没有
+// 载体的时候结束了这条流：那时的"放弃"发不出去，对方要等到保留时长才知道。
+// Farewell 负责关闭 carrier。
+func (c *Conn) Farewell(carrier io.ReadWriteCloser, reason string) error {
+	defer carrier.Close()
+	timer := time.AfterFunc(handshakeTimeout, func() { carrier.Close() })
+	defer timer.Stop()
+	c.mu.Lock()
+	key, rcvd := c.key, c.rxRcvd
+	c.mu.Unlock()
+	if err := writeHello(carrier, hello{Key: key, Rcvd: rcvd}); err != nil {
+		return err
+	}
+	peer, err := readHello(carrier)
+	if err != nil {
+		return err
+	}
+	if peer.Err != "" {
+		return fmt.Errorf("%w: %s", ErrRejected, peer.Err)
+	}
+	return writeFrame(carrier, frameReset, []byte(reason))
+}
+
 // Read 实现 net.Conn。没有数据时阻塞，载体断开期间也一样。
 func (c *Conn) Read(p []byte) (int, error) {
 	c.mu.Lock()

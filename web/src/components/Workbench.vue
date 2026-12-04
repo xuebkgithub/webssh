@@ -87,6 +87,12 @@ function sticky<T>(src: Ref<T | null>) {
   return last
 }
 const hostKeyView = sticky(hostKeyPrompt)
+// 首次连接时，看到的指纹和当前这条路径不一样的其他路径。
+const otherHosts = computed(() => {
+  const p = hostKeyView.value
+  if (!p) return []
+  return p.choices.filter((c) => c.path !== p.path && c.fingerprint && c.fingerprint !== p.fingerprint)
+})
 const failureView = sticky(failure)
 
 // ---- 侧栏：宽屏可折叠、可拖拽调宽；窄屏变成盖在终端上的抽屉 ----
@@ -1017,13 +1023,19 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
                 v-for="c in hostKeyView.choices.filter((c) => c.path !== hostKeyView!.path)"
                 :key="c.path"
                 size="tiny"
-                :disabled="!!connecting"
+                :disabled="!!connecting || c.unreachable"
                 @click="choosePath(c.path)"
               >
-                {{ c.name }}
+                {{ c.name }}<template v-if="c.unreachable">（连不到）</template>
               </NButton>
             </template>
           </p>
+          <div v-if="otherHosts.length" class="differs" role="alert">
+            <p>别的路径上，这个地址是<strong>另一台主机</strong>（多半是不同网络里用了相同的地址）。先确认这条资产在哪个网络里，再选对应的路径：</p>
+            <ul>
+              <li v-for="c in otherHosts" :key="c.path"><strong>{{ c.name }}</strong> <span class="mono">{{ c.fingerprint }}</span></li>
+            </ul>
+          </div>
           <p class="hint">
             在主机上执行 <code>for f in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf $f; done</code>
             会列出它的几个指纹，其中一个应与上面相同。确认后公钥会保存到保险库。
@@ -1215,6 +1227,11 @@ kbd {
 /* 对话框里的零件 */
 .fp { padding: 12px 14px; border-radius: var(--radius); background: var(--hover); font-size: 13px; user-select: all; }
 .route { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; }
+.differs { padding: 10px 12px; border-radius: var(--radius); background: color-mix(in srgb, var(--warn) 12%, var(--panel)); box-shadow: 0 0 0 1px var(--line); font-size: 13px; }
+.differs p { margin: 0 0 6px; color: var(--warn); }
+.differs ul { list-style: none; margin: 0; padding: 0; }
+.differs li { display: block; padding: 2px 0; cursor: auto; word-break: break-all; }
+.differs li:hover, .differs li:active { background: none; }
 .steps { list-style: none; margin: 4px 0 6px; padding: 10px 12px; border-radius: var(--radius); background: var(--hover); font-size: 13px; }
 .steps li { display: flex; align-items: flex-start; gap: 8px; padding: 3px 0; border-radius: 0; cursor: auto; }
 .steps li:hover, .steps li:active { background: none; }

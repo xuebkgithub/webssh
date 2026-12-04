@@ -93,7 +93,13 @@ async function put(keys: Key[]) {
     // 别的分类里没保存的改动留着。
     for (const k of keys) (draft.value as Record<Key, unknown>)[k] = now[k]
     emit('changed')
-    note.value = before.port !== now.port ? `端口已改为 ${now.port}，请用新地址重新打开页面。` : '已保存。'
+    if (before.port !== now.port && location.port === String(before.port)) {
+      // Agent 马上换到新端口监听，等它换好再跳过去。登录状态按主机名保存，换端口不用重新登录。
+      note.value = `端口已改为 ${now.port}，正在转到新地址…`
+      window.setTimeout(() => (location.href = `${location.protocol}//${location.hostname}:${now.port}/`), 1200)
+    } else {
+      note.value = before.port !== now.port ? `端口已改为 ${now.port}，请用新地址重新打开页面。` : '已保存。'
+    }
   } catch (e) {
     error.value = (e as ApiError).message
   } finally {
@@ -185,7 +191,12 @@ async function setAutoUpdate(v: boolean) {
                 <div>
                   <div class="title">允许局域网内的其他设备访问</div>
                   <p class="hint">
-                    打开后监听所有网卡，其他设备用 http://本机IP:{{ draft.port }} 访问，主密码登录。
+                    打开后监听所有网卡，其他设备用
+                    <template v-if="saved?.lanAddrs?.length">
+                      <template v-for="(ip, i) in saved.lanAddrs" :key="ip"><template v-if="i"> 或 </template><code>http://{{ ip }}:{{ saved.port }}</code></template>
+                    </template>
+                    <template v-else>http://本机IP:{{ draft.port }}</template>
+                    访问，主密码登录。
                     走的是 HTTP，主密码和终端内容在局域网内是明文，只在你信任的网络里打开。
                   </p>
                 </div>

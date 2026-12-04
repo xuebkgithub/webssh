@@ -1,31 +1,81 @@
 # WebSSH
 
-个人使用的轻量级 Web SSH 工作台。状态：阶段 0（Vaultwarden 接入验证）、阶段 1（单机 Agent）和阶段 2（中继）的功能都已写完，v0.1.0 已发布，Relay 已经过 Cloudflare Tunnel 部署并连通。还没有实测的：两个 Agent 在不同网络时的中继、Linux 和 Windows 上的安装；目前经 Cloudflare 的延迟偏高。进度见[开发计划](docs/开发计划.md)。
+个人使用的 Web SSH 工作台：在自己的电脑上装一个 Agent，用浏览器打开终端，连接保存在自建 Vaultwarden 里的主机。
 
-- **Agent**：装在自己的电脑上，提供浏览器界面并执行 SSH；同时作为出口节点，让本账号的其他 Agent 经它连入所在网络。
-- **Agent 之间的连接**：默认走内嵌的 Tailscale，两台 Agent 优先直连。自建的 **Relay Server**（Docker 部署，经 Cloudflare Tunnel 对外）保留为备用，默认禁用。
-- **保险库**：资产和凭据全部存为自建 Vaultwarden 里的加密条目。
+功能都已写完，macOS、Linux、Windows 上都实测过，两台不同网络的机器经 Tailscale 互连也已验收。当前版本 v0.6.1。还没验收的事项见[开发计划](docs/开发计划.md)最后一节。
 
-## 构建与运行
+## 它能做什么
+
+- **连接 SSH 主机**：密码或私钥登录，多标签终端。首次连接确认主机公钥指纹，之后严格校验。
+- **资产存在保险库里**：主机地址、凭据、已信任的主机公钥都是自建 Vaultwarden 里的加密条目，用官方 Bitwarden 客户端也能查看和编辑。登录和解锁用的就是 Bitwarden 主密码。断网时可用本地密文缓存解锁，只读。
+- **经出口节点进内网**：本机连不到的主机，经另一台装了 Agent 的机器（出口节点）转发。直连不通时自动改走出口节点，标签上显示当前走的路径。
+- **会话不随 Agent 重启丢失**：每个终端由独立的会话进程持有。Agent 重启、自动更新、浏览器刷新、两台 Agent 之间网络中断后，都能接回原来的会话。到目标主机的连接断开时自动重连。
+- **本机终端和远程终端**：打开 Agent 所在机器自己的 shell，或本账号另一台 Agent 所在机器的 shell。三个开关都默认关闭，只能在那台机器自己的浏览器里打开。
+- **局域网访问**：打开开关后，局域网里的其他设备用主密码登录使用（HTTP，明文）。设置里会列出该用的网址。
+- **自动更新**：Agent 检查签名的版本清单，下载、自检、替换自身，起不来时回滚。更新不会断开已有的终端。
+- **日志和网络诊断**：界面里按级别和模块查看日志；查看本机的 NAT 类型、到各出口节点走的是 P2P 还是中继。
+
+没有的功能：SFTP、跳板机、端口转发、分屏、团队共享。
+
+## 组成
+
+| 部分 | 说明 |
+|---|---|
+| Agent | 一个可执行文件，装在自己的电脑上。提供浏览器界面，执行 SSH，同时可以充当出口节点。SSH 永远由 Agent 执行，凭据不会到浏览器 |
+| Vaultwarden | 用户自建，为 WebSSH 单独开一个账号。Agent 自己实现了 Bitwarden 客户端协议的一个子集 |
+| Agent 之间的连接 | 默认走内嵌的 Tailscale，两台 Agent 优先直连，不用另装 Tailscale 客户端。上面再跑一层 Agent 之间的 SSH，对端身份只由这一层校验 |
+| Relay Server（可选） | 自建的备用传输，Docker 部署，经 Cloudflare Tunnel 对外。默认不用，延迟比 Tailscale 高 |
+
+## 安装和使用
+
+从 GitHub Releases 下载对应平台的 `webssh-agent`，然后：
+
+```sh
+./webssh-agent install     # 复制到固定位置、注册登录自启并启动
+./webssh-agent uninstall   # 移除，数据目录保留
+```
+
+在浏览器打开 `http://127.0.0.1:8722`，首次填写 Vaultwarden 地址和账号邮箱，再用主密码登录。也可以不安装，直接运行 `./webssh-agent`。
+
+| 参数 | 含义 |
+|---|---|
+| `-data <目录>` | 数据目录，默认在用户配置目录下的 `webssh`。也可以用环境变量 `WEBSSH_DATA` |
+| `-log <文件>` | 日志文件，默认是数据目录下的 `agent.log` |
+| `-version` | 显示版本后退出 |
+
+### 经出口节点连接内网主机
+
+1. 在 Tailscale 后台的访问策略里声明标签 `tag:webssh`，见 [Tailscale 接入方案](docs/Tailscale接入方案.md)第 5 节。
+2. 在每台要用这条路的 Agent 上打开"设置 → 节点与中继"，点"加入 Tailscale 网络"，在浏览器里打开显示的链接登录一次。
+3. 在内网里那台机器的 Agent 上点"把本机登记为出口节点"。之后它开机自动上线，不需要输入主密码。
+4. 其他 Agent 连接资产时，直连不通就自动经出口节点。标签上显示"直连"、"经 <节点名> · P2P"或"经 <节点名> · DERP(<区域>)"。
+
+也可以把传输方式切到"自建 Relay"，部署步骤见[部署与更新](docs/部署与更新.md)第 1 节。两种传输之间不自动回退。
+
+### 本机终端和远程终端
+
+在"设置 → 访问"里有三个开关，都只能在 Agent 所在机器自己的浏览器（`127.0.0.1`）里修改：
+
+| 开关 | 作用 |
+|---|---|
+| 本机终端 | 资产列表顶部的"终端"里出现"本机终端" |
+| 允许局域网设备使用本机终端 | 局域网访问打开时，局域网设备也能用 |
+| 允许其他 Agent 打开本机终端 | 本账号的其他 Agent 在"终端"里看到这台机器。这台机器要先登记为出口节点 |
+
+打开第三个开关后，能解锁保险库的人就能以运行 Agent 的用户身份在这台机器上执行命令。
+
+## 构建
 
 需要 Go 1.27、Node 25、pnpm 10。
 
 ```sh
-make all                 # 构建前端并嵌入，产出 bin/webssh-agent 和 bin/webssh-relay
-bin/webssh-agent         # 启动后在浏览器打开 http://127.0.0.1:8722
-make test                # 单元测试、集成测试、前端类型检查
-make cross               # 交叉编译六个平台的 Agent 到 dist/
-make relay-image         # 本机架构的 Relay 镜像 webssh-relay:dev
+make all            # 构建前端并嵌入，产出 bin/webssh-agent 和 bin/webssh-relay
+make test           # go vet、全部测试（带 -race）、前端类型检查
+make cross          # 交叉编译六个平台的 Agent 到 dist/
+make relay-image    # 本机架构的 Relay 镜像 webssh-relay:dev
 ```
 
-日常使用时注册成登录自启：
-
-```sh
-bin/webssh-agent install     # 复制到固定位置、注册自启并启动
-bin/webssh-agent uninstall   # 移除，数据目录保留
-```
-
-首次打开时填写 Vaultwarden 地址和账号邮箱，再用主密码登录。数据目录默认在用户配置目录下的 `webssh`，可用 `-data` 指定。
+前端开发：先启动 Agent，再在 `web/` 下执行 `pnpm dev`。
 
 集成测试需要一个本机的临时 Vaultwarden，地址写在 `dev.env` 的 `WEBSSH_LOCAL_VW_URL`，没有启动时这部分测试自动跳过：
 
@@ -35,56 +85,45 @@ docker run -d --name webssh-dev-vaultwarden -p 127.0.0.1:18480:80 \
   -e LOGIN_RATELIMIT_MAX_BURST=1000 -e LOGIN_RATELIMIT_SECONDS=1 vaultwarden/server:latest
 ```
 
-前端开发：先启动 Agent，再在 `web/` 下执行 `pnpm dev`。
-
-## 出口节点
-
-连不到的内网主机，经另一台装了 Agent 的机器（出口节点）转发。Agent 之间默认走内嵌的 Tailscale：
-
-1. 在 Tailscale 后台的访问策略里声明标签 `tag:webssh`，见 [Tailscale 接入方案](docs/Tailscale接入方案.md)第 5 节。
-2. 在每台要用这条路的 Agent 上点"节点"，再点"加入 Tailscale 网络"，在浏览器里打开显示的链接登录一次。
-3. 在内网里那台机器的 Agent 上点"把本机登记为出口节点"。之后它开机自动上线，不需要输入主密码。
-4. 其他 Agent 连接资产时，直连不通就自动经出口节点；标签上显示"直连"、"经 <节点名> · P2P"或"经 <节点名> · DERP(<区域>)"。
-
-也可以在"节点"里把传输方式切到"自建 Relay"，部署步骤见[部署与更新](docs/部署与更新.md)第 1 节。两种传输之间不自动回退。
+发布由版本标签（`v主.次.修订`）触发，流程见[部署与更新](docs/部署与更新.md)第 3 节。
 
 ## 代码结构
 
 | 目录 | 内容 |
 |---|---|
-| `cmd/agent` | Agent 入口 |
+| `cmd/agent` | Agent 入口：主进程、`session` 子命令（会话进程）、`install` / `uninstall` |
 | `cmd/relay` | Relay 入口：读 `relay.toml`、健康检查、新版本提示 |
+| `cmd/release` | 发布工具：生成密钥、生成并签名版本清单 |
 | `cmd/vaultcheck` | 阶段 0 的验证工具，对 `dev.env` 里的账号做登录、读写和离线检查 |
 | `internal/vault` | Bitwarden 客户端、加解密、本地密文缓存 |
 | `internal/asset` | 条目与资产的互转 |
 | `internal/sshx` | SSH 连接、主机公钥校验、终端 |
-| `internal/session` | 会话保持、附着与重放、流量控制、空闲回收 |
+| `internal/session` | 主进程里的会话表：附着与重放、流量控制、空闲回收 |
 | `internal/ipc` | 主进程与会话进程之间的内部接口：套接字、令牌、消息 |
-| `internal/hold` | 会话进程：持有终端会话；出口端持有到目标主机的连接或本机的 shell（远程终端） |
+| `internal/hold` | 会话进程：持有终端会话；出口端持有到目标主机的连接或本机的 shell |
 | `internal/resume` | 续传协议：载体断开后能接着用的字节流 |
-| `internal/localterm` | 本机终端：在伪终端里启动 shell |
-| `internal/webapi` | 本地 HTTP / WebSocket 接口、登录、安全校验 |
+| `internal/localterm` | 在伪终端里启动本机的 shell |
+| `internal/webapi` | 本地 HTTP / WebSocket 接口、登录、安全校验、选路、终端的三个开关 |
+| `internal/tunnel` | Agent 间隧道：出口节点（服务端）、发起端拨号与复用、协议版本协商 |
+| `internal/tsnode` | 内嵌的 Tailscale 节点：入网、登出、监听和拨号、路径查询、网络诊断 |
 | `internal/relay` | Relay 服务端：节点登记、配对转发、令牌、限额、心跳 |
-| `internal/tunnel` | Agent 间隧道：出口节点（服务端）、发起端拨号与复用；传输可替换 |
-| `internal/tsnode` | 内嵌的 Tailscale 节点：入网、登出、在 tailnet 上监听和拨号、路径查询 |
 | `internal/node` | 保险库里的配置条目 `webssh:config`、本机出口节点的登记与启动 |
 | `internal/config` | 本机配置文件 |
 | `internal/logx` | 统一日志：写文件并轮转、内存里保留最近一段供界面读取 |
 | `internal/update` | 版本清单签名校验、下载、替换自身、回滚 |
 | `internal/service` | 注册和移除登录自启（launchd、systemd、计划任务） |
-| `cmd/release` | 发布工具：生成密钥、生成并签名版本清单 |
-| `web` | Vue 3 前端，构建产物嵌入 Agent |
+| `web` | Vue 3 + Naive UI 前端，构建产物嵌入 Agent |
 | `Dockerfile`、`deploy/` | Relay 镜像和 compose 示例 |
 
 ## 文档
 
 | 文档 | 内容 |
 |---|---|
-| [架构方案](docs/架构方案.md) | 已确认的决定、组成、保险库、中继、路由、会话、更新 |
-| [接口与协议](docs/接口与协议.md) | Bitwarden 子集、条目字段、本地接口、终端数据流、Relay 协议、隧道 |
+| [架构方案](docs/架构方案.md) | 最初的决定（D1 到 D17）、组成、保险库、出口节点与中继、选路、发布 |
+| [Tailscale 接入方案](docs/Tailscale接入方案.md) | Agent 间传输改为内嵌 Tailscale（D18 到 D23）、后台的准备工作、验收项 |
+| [日志、会话持久化与终端方案](docs/日志与会话持久化方案.md) | 日志与网络诊断、会话进程、续传、本机终端与远程终端（D24 到 D38） |
+| [接口与协议](docs/接口与协议.md) | Bitwarden 子集、条目字段、本地接口、终端数据流、Relay 协议、Agent 间隧道、内部接口、续传协议、远程终端的帧 |
 | [部署与更新](docs/部署与更新.md) | Relay 的 Docker 部署、Agent 安装、发布流程、自动更新 |
-| [Tailscale 接入方案](docs/Tailscale接入方案.md) | 用内嵌 Tailscale 取代 Relay + Cloudflare：决定、设计、准备工作和验收项。代码已实现，尚未在真实网络上验收 |
-| [日志、会话持久化与终端方案](docs/日志与会话持久化方案.md) | 日志与网络诊断、会话进程、续传协议、本机终端与远程终端的决定和设计。远程终端和 Tailscale P2P 的研究还没有做 |
-| [开发计划](docs/开发计划.md) | 分阶段任务、验收项、已知风险 |
-| [阶段 0 验证记录](docs/阶段0-验证记录.md) | Vaultwarden 接入的实测结果、与草案的差异、风险 |
+| [开发计划](docs/开发计划.md) | 各阶段的任务、验收结果、已知风险，最后一节是还没做和还没验收的事项 |
+| [阶段 0 验证记录](docs/阶段0-验证记录.md) | Vaultwarden 接入的实测结果和需要留意的风险 |
 | [v0.1 技术设计方案](docs/历史/v0.1-技术设计方案.md) | 最初的讨论稿，已被取代 |

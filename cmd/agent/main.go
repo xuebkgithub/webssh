@@ -278,8 +278,8 @@ func run(dataDir string, logs *logx.Store, log *slog.Logger) error {
 	return nil
 }
 
-// updateLoop 先确认本次启动健康，然后定时检查更新。有活动会话时只下载不安装，
-// 由用户在界面上决定何时重启。
+// updateLoop 先确认本次启动健康，然后定时检查更新。重启会打断东西时（见
+// webapi.Server.RestartBlocker）只下载不安装，由用户在界面上决定何时重启。
 func updateLoop(upd *update.Updater, cfg *config.Store, api *webapi.Server, log *slog.Logger, stop <-chan struct{}) {
 	select {
 	case <-stop:
@@ -315,8 +315,8 @@ func autoUpdate(upd *update.Updater, api *webapi.Server, log *slog.Logger) {
 	case info.Task != nil && info.Task.State == update.StateFailed:
 		log.Warn("检查或下载更新失败", "err", info.Task.Error)
 	case !info.Staged:
-	case api.Sessions().Active() > 0 || api.ActiveTunnels() > 0:
-		log.Info("新版本已下载，有活动会话或中继隧道，等待用户确认", "version", info.Latest)
+	case api.RestartBlocker() != "":
+		log.Info("新版本已下载，等待用户确认", "version", info.Latest, "reason", api.RestartBlocker())
 	default:
 		log.Info("安装更新并重启", "from", version, "to", info.Latest)
 		if err := upd.Start(update.TaskInstall); err != nil {

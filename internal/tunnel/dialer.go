@@ -169,6 +169,30 @@ func (d *Dialer) Caps(ctx context.Context, nodeID string) (Caps, error) {
 	}
 }
 
+// Retire 通知一个出口节点它已被移除，让它停止充当出口。节点不在线、是旧版本或没有
+// 应答时返回错误，调用方当作没通知到：那个节点要等自己下次解锁才知道。
+func (d *Dialer) Retire(ctx context.Context, nodeID string) error {
+	t, err := d.tunnel(ctx, nodeID)
+	if err != nil {
+		return err
+	}
+	defer d.drop(nodeID, t)
+	done := make(chan error, 1)
+	go func() {
+		ok, _, err := t.client.SendRequest(retireRequest, true, nil)
+		if err == nil && !ok {
+			err = errors.New("出口节点的版本不支持这个通知")
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // Resume 重新取一条到出口端某条连接的载体。id 是续传协议握手时对方给出的名字。
 // 出口端已经没有这条连接时返回 ErrResumeGone。
 func (d *Dialer) Resume(ctx context.Context, nodeID, id string) (net.Conn, error) {

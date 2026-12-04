@@ -119,6 +119,10 @@ type holder struct {
 	sess     *session.Session
 	exitedAt time.Time
 	notice   string // 会话还没建立时先记在这里
+
+	// 经出口节点的会话：到出口端会话进程的续传流，和出口节点的 ID。
+	rc     *resume.Conn
+	rcNode string
 }
 
 // setNotice 设置或消除会话的提示。
@@ -146,14 +150,42 @@ func (h *holder) state() (*session.Session, time.Time) {
 func (h *holder) terminate(reason string) {
 	h.mu.Lock()
 	pending, sess := h.pending, h.sess
-	h.pending = nil
+	rc, node := h.rc, h.rcNode
+	h.pending, h.rc = nil, nil
 	h.mu.Unlock()
+	// 这时到出口端没有载体的话，结束的消息发不出去，要另外告诉它一声。
+	orphan := rc != nil && rc.ID() != "" && rc.Err() == nil && rc.DetachedFor() > 0
 	if pending != nil {
 		pending.Close()
 	}
 	if sess != nil {
 		sess.Close(reason)
 	}
+	if orphan {
+		h.farewell(rc, node)
+	}
+}
+
+// farewell 在连接中断期间结束会话时，尽力通知出口端释放它那边的连接；通知不到时，
+// 出口端等保留时长到了自己释放。
+func (h *holder) farewell(rc *resume.Conn, node string) {
+	rc.Close()
+	var err error
+	// 隧道多半正在重建，试几次。
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(time.Second) {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		var ws *websocket.Conn
+		ws, err = ipc.Dial(ctx, h.opt.Launch.Socket, ipc.PathDial, url.Values{"node": {node}, "resume": {rc.ID()}}, h.opt.Launch.ID, h.opt.Launch.Token)
+		if err == nil {
+			ws.SetReadLimit(-1)
+			err = rc.Farewell(websocket.NetConn(ctx, ws, websocket.MessageBinary), "发起端已关闭会话")
+		}
+		cancel()
+		if err == nil || errors.Is(err, ipc.ErrGone) {
+			return
+		}
+	}
+	h.log.Info("没能通知出口节点释放连接，它会在保留时长到了之后自己释放", "node", node, "err", err)
 }
 
 // link 是一条到主进程的连接。
@@ -483,6 +515,9 @@ func (h *holder) start(m ipc.Msg) (*session.Session, error) {
 // carry 给一条续传流供应载体：先用主进程拨好的那条，断了就向主进程要新的，
 // 直到这条流结束，或者断开的时间超过了保留时长。
 func (h *holder) carry(rc *resume.Conn, node string, first net.Conn) {
+	h.mu.Lock()
+	h.rc, h.rcNode = rc, node
+	h.mu.Unlock()
 	err := rc.Serve(first)
 	if rc.ID() == "" {
 		// 第一次握手都没有完成。

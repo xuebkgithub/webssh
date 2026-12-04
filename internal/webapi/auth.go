@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -258,6 +259,8 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) error
 		"localShell": c.LocalShell, "localShellLan": c.LocalShellLAN, "remoteShell": c.RemoteShell,
 		// 本机终端的开关只能在这台机器自己的浏览器里改。
 		"localShellEditable": s.fromThisMachine(r),
+		// 本机在局域网里的地址，界面用它拼出别的设备该打开的网址。
+		"lanAddrs": lanAddrs(),
 	})
 	return nil
 }
@@ -352,4 +355,25 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) error
 		}()
 	}
 	return nil
+}
+
+// lanAddrs 返回本机各网卡上的 IPv4 地址（不含回环和链路本地地址）。
+func lanAddrs() []string {
+	out := []string{}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return out
+	}
+	for _, a := range addrs {
+		ipn, ok := a.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		ip := ipn.IP.To4()
+		if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+			continue
+		}
+		out = append(out, ip.String())
+	}
+	return out
 }
