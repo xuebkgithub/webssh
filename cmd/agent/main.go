@@ -41,6 +41,13 @@ const (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "session" {
+		// 会话进程：由主进程启动，持有一个终端会话。
+		if err := runSession(); err != nil {
+			fail(err)
+		}
+		return
+	}
 	sub := ""
 	args := os.Args[1:]
 	if len(args) > 0 && (args[0] == "install" || args[0] == "uninstall") {
@@ -225,6 +232,15 @@ func run(dataDir string, logs *logx.Store, log *slog.Logger) error {
 	api.Version = version
 	api.Updater = upd
 	api.Logs = logs
+	// 每个终端会话由一个独立的进程持有，主进程重启或更新时会话不断。
+	if exe, err := os.Executable(); err == nil {
+		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = resolved
+		}
+		api.SpawnSession = spawnSession(exe)
+	} else {
+		log.Warn("取不到程序自身的路径，会话将在主进程里运行，主进程重启时会断开", "err", err)
+	}
 	defer api.Close()
 	// 本机若登记过出口节点，这里不需要主密码就上线。
 	api.Start()
@@ -233,6 +249,11 @@ func run(dataDir string, logs *logx.Store, log *slog.Logger) error {
 	l := &listener{srv: srv, cfg: cfg, log: log}
 	if err := l.rebind(); err != nil {
 		return err
+	}
+	// 端口绑定成功说明没有另一个主进程在运行，这时再接管内部接口，
+	// 上次运行留下的会话进程会在几秒内连回来。
+	if err := api.ListenInternal(); err != nil {
+		log.Error("内部接口不可用，暂时无法建立终端会话", "err", err)
 	}
 	api.OnListenChange = func() {
 		if err := l.rebind(); err != nil {

@@ -1,0 +1,300 @@
+// Package ipc 是主进程和会话进程之间的内部接口：本机套接字的位置、令牌、消息格式。
+// 内部接口只由主进程监听，会话进程主动连上来。
+// 约定见 docs/日志与会话持久化方案.md 第 3 节和 docs/接口与协议.md 第 7 节。
+package ipc
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/xuebkgithub/webssh/internal/session"
+	"github.com/xuebkgithub/webssh/internal/sshx"
+)
+
+// Proto 是内部接口的版本。主进程更新后旧的会话进程还在运行，所以主进程要认得
+// 它支持的每一个版本（MinProto 到 Proto）。
+//
+//	1  终端会话
+//	2  增加出口端的会话进程（Kind 为 proxy）、续传用的取流方式和 notice 消息
+const (
+	Proto    = 2
+	MinProto = 1
+)
+
+// 会话进程的种类，写在 Launch 和 hello 里。
+const (
+	KindTerminal = ""      // 持有一个终端会话
+	KindProxy    = "proxy" // 出口端：替另一台 Agent 持有一条到目标主机的连接
+)
+
+// ErrGone 表示要续传的那条连接在出口端已经不存在，不必再试。
+var ErrGone = errors.New("ipc: 出口端的连接已不存在")
+
+// DialError 是内部接口拒绝请求时的错误。
+type DialError struct {
+	Status  int
+	Message string
+}
+
+func (e *DialError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	return fmt.Sprintf("内部接口返回 %d", e.Status)
+}
+
+// 内部接口的路径。
+const (
+	PathSession = "/internal/v1/session" // 会话进程的控制与终端流
+	// 取一条流。带 ticket：主进程已经拨好的那条。带 node 和 resume：让主进程重新拨到
+	// 出口节点，接回名为 resume 的连接（出口端已经没有时返回 410）。
+	PathDial = "/internal/v1/dial"
+)
+
+// 二进制帧的第一个字节。
+const FrameData = 0x01
+
+// SocketPath 返回内部接口的套接字路径。通常在数据目录里；数据目录太深、超过系统对
+// 套接字路径长度的限制时，改放到临时目录，文件名由数据目录决定，两个进程算出来一样。
+func SocketPath(dataDir string) string {
+	p := filepath.Join(dataDir, "agent.sock")
+	if len(p) <= 100 {
+		return p
+	}
+	sum := sha256.Sum256([]byte(dataDir))
+	return filepath.Join(os.TempDir(), "webssh-"+hex.EncodeToString(sum[:8])+".sock")
+}
+
+// LoadSecret 读取内部接口的密钥，没有就生成。它只存在数据目录里（0600），用来给每个
+// 会话算令牌：主进程重启后不需要记住发过哪些令牌，也能认出原来的会话进程。
+func LoadSecret(dataDir string) ([]byte, error) {
+	path := filepath.Join(dataDir, "internal.key")
+	if b, err := os.ReadFile(path); err == nil {
+		if key, err := hex.DecodeString(strings.TrimSpace(string(b))); err == nil && len(key) == 32 {
+			return key, nil
+		}
+	}
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(path, []byte(hex.EncodeToString(key)+"\n"), 0o600); err != nil {
+		return nil, err
+	}
+	return key, nil
+}
+
+// Token 返回某个会话的令牌。
+func Token(secret []byte, sessionID string) string {
+	m := hmac.New(sha256.New, secret)
+	m.Write([]byte("session:" + sessionID))
+	return hex.EncodeToString(m.Sum(nil))
+}
+
+// CheckToken 校验令牌。
+func CheckToken(secret []byte, sessionID, token string) bool {
+	return hmac.Equal([]byte(Token(secret, sessionID)), []byte(token))
+}
+
+// Launch 是主进程启动会话进程时从标准输入交给它的内容。
+type Launch struct {
+	ID     string `json:"id"`
+	Token  string `json:"token"`
+	Socket string `json:"socket"`
+	// KeepSeconds 是连不上主进程时会话最多保留多久。对出口端的会话进程，
+	// 是发起端不回来时连接保留多久。
+	KeepSeconds int `json:"keepSeconds"`
+	// Kind 是会话进程的种类。
+	Kind string `json:"kind,omitempty"`
+}
+
+// 会话进程的状态，写在 hello 里。
+const (
+	StateNew     = "new"     // 刚启动，还没有连上目标
+	StateRunning = "running" // 终端在运行
+	StateExited  = "exited"  // 终端已结束，等主进程取走结果
+)
+
+// Msg 是控制消息（文本帧，JSON）。T 决定哪些字段有效。
+//
+// 会话进程发给主进程：
+//
+//	hello   连上后的第一条：Proto、ID、PID、State；已启动的还带 Meta、CreatedAt、Total
+//	result  对 connect 的应答：OK、Presented，失败时带 Err
+//	started 对 start 的应答：OK，失败时带 Err
+//	replay  对 resume 的应答：Base 是接下来数据的起始偏移
+//	exit    终端结束：Code、Error
+//	log     一条日志：Level、Component、Text、Time
+//	notice  会话的提示变了：Text，空表示提示已消除
+//
+// 出口端的会话进程（Kind 为 proxy）只用 hello、result、log，以及主进程发来的
+// connect（只有 Addr、TimeoutMs）、carrier 和 close：
+//
+//	carrier 有一条新的载体可取：Ticket
+//
+// 主进程发给会话进程：
+//
+//	connect 连一次目标：Addr、Ticket、TimeoutMs 和凭据。可以连续发多次（换路径）
+//	start   在刚连好的连接上开终端：Cols、Rows、Meta。Local 为 true 时不需要先 connect，
+//	        开的是本机的 shell；Remote 为 true 时也不需要，终端在另一台 Agent 上
+//	resume  从累计输出的第 From 个字节开始发
+//	resize  窗口尺寸：Cols、Rows
+//	close   结束会话，会话进程随后退出
+type Msg struct {
+	T string `json:"t"`
+
+	Proto     int           `json:"proto,omitempty"`
+	Kind      string        `json:"kind,omitempty"`
+	ID        string        `json:"id,omitempty"`
+	PID       int           `json:"pid,omitempty"`
+	State     string        `json:"state,omitempty"`
+	Meta      *session.Meta `json:"meta,omitempty"`
+	CreatedAt time.Time     `json:"createdAt,omitzero"`
+	Total     int64         `json:"total,omitempty"`
+
+	OK        bool   `json:"ok,omitempty"`
+	Presented string `json:"presented,omitempty"`
+	Err       *Error `json:"err,omitempty"`
+
+	Base int64 `json:"base,omitempty"`
+	From int64 `json:"from,omitempty"`
+
+	Code  int    `json:"code,omitempty"`
+	Error string `json:"error,omitempty"`
+
+	Level     string    `json:"level,omitempty"`
+	Component string    `json:"component,omitempty"`
+	Text      string    `json:"text,omitempty"`
+	Time      time.Time `json:"time,omitzero"`
+
+	Addr string `json:"addr,omitempty"`
+	// Ticket 非空时不直连 Addr，而是向主进程取这张票对应的流（经出口节点拨好的）。
+	Ticket string `json:"ticket,omitempty"`
+	// Resumable 表示票对应的流是到出口端会话进程的载体，上面要跑续传协议；
+	// Node 是出口节点，载体断开后凭它重新取。
+	Resumable         bool   `json:"resumable,omitempty"`
+	Node              string `json:"node,omitempty"`
+	TimeoutMs         int    `json:"timeoutMs,omitempty"`
+	User              string `json:"user,omitempty"`
+	Password          string `json:"password,omitempty"`
+	PrivateKey        string `json:"privateKey,omitempty"`
+	Passphrase        string `json:"passphrase,omitempty"`
+	KnownHostKey      string `json:"knownHostKey,omitempty"`
+	AcceptFingerprint string `json:"acceptFingerprint,omitempty"`
+
+	Cols int `json:"cols,omitempty"`
+	Rows int `json:"rows,omitempty"`
+	// Local 表示终端是本机的 shell，而不是到目标主机的 SSH。发给出口端会话进程的
+	// connect 带上它，表示不连目标地址而是打开那台机器自己的终端；它的 hello 也带。
+	Local bool `json:"local,omitempty"`
+	// Remote 用在 start 里：终端在另一台 Agent 上，Ticket 是到那边会话进程的载体，
+	// Node 是那台 Agent。不需要先 connect。
+	Remote bool `json:"remote,omitempty"`
+}
+
+// Error 是跨进程传递的连接错误。主进程要按错误的种类决定换不换路径，所以种类要传过去。
+type Error struct {
+	Kind        string `json:"kind"`
+	Message     string `json:"message,omitempty"`
+	Mismatch    bool   `json:"mismatch,omitempty"`
+	Key         string `json:"key,omitempty"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+}
+
+// EncodeError 把连接目标时的错误转成可以传递的形式。
+func EncodeError(err error) *Error {
+	var hk *sshx.HostKeyError
+	detail := func(sentinel error) string {
+		return strings.TrimPrefix(strings.TrimPrefix(err.Error(), sentinel.Error()), ": ")
+	}
+	switch {
+	case errors.As(err, &hk):
+		return &Error{Kind: "host_key", Mismatch: hk.Mismatch, Key: hk.Key, Fingerprint: hk.Fingerprint}
+	case errors.Is(err, sshx.ErrAuthFailed):
+		return &Error{Kind: "auth"}
+	case errors.Is(err, sshx.ErrNoCredential):
+		return &Error{Kind: "no_credential"}
+	case errors.Is(err, sshx.ErrBadPrivateKey):
+		return &Error{Kind: "bad_key", Message: detail(sshx.ErrBadPrivateKey)}
+	case errors.Is(err, sshx.ErrDialTimeout):
+		return &Error{Kind: "timeout", Message: detail(sshx.ErrDialTimeout)}
+	case errors.Is(err, sshx.ErrUnreachable):
+		return &Error{Kind: "unreachable", Message: detail(sshx.ErrUnreachable)}
+	case errors.Is(err, sshx.ErrHandshake):
+		return &Error{Kind: "handshake", Message: detail(sshx.ErrHandshake)}
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return &Error{Kind: "canceled"}
+	}
+	return &Error{Kind: "other", Message: err.Error()}
+}
+
+// Decode 还原成主进程里原来的错误类型。
+func (e *Error) Decode() error {
+	wrap := func(sentinel error) error {
+		if e.Message == "" {
+			return sentinel
+		}
+		return fmt.Errorf("%w: %s", sentinel, e.Message)
+	}
+	switch e.Kind {
+	case "host_key":
+		return &sshx.HostKeyError{Mismatch: e.Mismatch, Key: e.Key, Fingerprint: e.Fingerprint}
+	case "auth":
+		return sshx.ErrAuthFailed
+	case "no_credential":
+		return sshx.ErrNoCredential
+	case "bad_key":
+		return wrap(sshx.ErrBadPrivateKey)
+	case "timeout":
+		return wrap(sshx.ErrDialTimeout)
+	case "unreachable":
+		return wrap(sshx.ErrUnreachable)
+	case "handshake":
+		return wrap(sshx.ErrHandshake)
+	case "canceled":
+		return context.Canceled
+	}
+	return errors.New("会话进程报告错误: " + e.Message)
+}
+
+// Dial 连到主进程的内部接口，返回 WebSocket。query 里的参数随路径一起发出。
+func Dial(ctx context.Context, socket, path string, query url.Values, sessionID, token string) (*websocket.Conn, error) {
+	client := &http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", socket)
+		},
+	}}
+	u := url.URL{Scheme: "ws", Host: "agent", Path: path, RawQuery: query.Encode()}
+	h := http.Header{}
+	h.Set("Authorization", "Bearer "+token)
+	h.Set("X-WebSSH-Session", sessionID)
+	conn, resp, err := websocket.Dial(ctx, u.String(), &websocket.DialOptions{HTTPClient: client, HTTPHeader: h, CompressionMode: websocket.CompressionDisabled})
+	if err != nil {
+		if resp != nil && resp.StatusCode != http.StatusSwitchingProtocols {
+			if resp.StatusCode == http.StatusGone {
+				return nil, ErrGone
+			}
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			return nil, &DialError{Status: resp.StatusCode, Message: strings.TrimSpace(string(body))}
+		}
+		return nil, err
+	}
+	conn.SetReadLimit(1 << 20)
+	return conn, nil
+}

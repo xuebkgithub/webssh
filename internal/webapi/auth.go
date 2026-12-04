@@ -45,6 +45,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) error {
 		if out["authenticated"] == true {
 			out["email"], out["serverUrl"] = c.Email, c.ServerURL
 			out["sessions"] = s.sessions.Active()
+			out["localShell"] = s.localShellAllowed(r)
 			out["relay"] = s.relaySummary()
 			if s.Updater != nil {
 				out["update"] = s.Updater.Info()
@@ -254,6 +255,9 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) error
 		"lan": c.LAN, "port": c.Port, "autoLockMinutes": c.AutoLockMinutes,
 		"sessionKeepMinutes": c.SessionKeepMinutes, "autoUpdate": c.AutoUpdate,
 		"serverUrl": c.ServerURL, "email": c.Email, "dataDir": s.cfg.Dir(),
+		"localShell": c.LocalShell, "localShellLan": c.LocalShellLAN, "remoteShell": c.RemoteShell,
+		// 本机终端的开关只能在这台机器自己的浏览器里改。
+		"localShellEditable": s.fromThisMachine(r),
 	})
 	return nil
 }
@@ -265,11 +269,21 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) error
 		AutoLockMinutes    *int  `json:"autoLockMinutes"`
 		SessionKeepMinutes *int  `json:"sessionKeepMinutes"`
 		AutoUpdate         *bool `json:"autoUpdate"`
+		LocalShell         *bool `json:"localShell"`
+		LocalShellLAN      *bool `json:"localShellLan"`
+		RemoteShell        *bool `json:"remoteShell"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		return err
 	}
 	before := s.cfg.Get()
+	if (in.LocalShell != nil && *in.LocalShell != before.LocalShell) || (in.LocalShellLAN != nil && *in.LocalShellLAN != before.LocalShellLAN) ||
+		(in.RemoteShell != nil && *in.RemoteShell != before.RemoteShell) {
+		// 否则局域网里拿到主密码的人可以自己把本机的 shell 打开。
+		if !s.fromThisMachine(r) {
+			return &apiError{Status: http.StatusForbidden, Code: "LOCAL_ONLY", Message: "本机终端和远程终端的开关只能在这台机器自己的浏览器里修改"}
+		}
+	}
 	err := s.cfg.Update(func(c *config.Config) error {
 		if in.LAN != nil {
 			c.LAN = *in.LAN
@@ -295,12 +309,38 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) error
 		if in.AutoUpdate != nil {
 			c.AutoUpdate = *in.AutoUpdate
 		}
+		if in.LocalShell != nil {
+			c.LocalShell = *in.LocalShell
+		}
+		if in.LocalShellLAN != nil {
+			c.LocalShellLAN = *in.LocalShellLAN
+		}
+		if in.RemoteShell != nil {
+			c.RemoteShell = *in.RemoteShell
+		}
 		return nil
 	})
 	if err != nil {
 		return err
 	}
 	after := s.cfg.Get()
+	if before.LocalShell != after.LocalShell || before.LocalShellLAN != after.LocalShellLAN {
+		s.authLog.Info("本机终端的开关已修改", "localShell", after.LocalShell, "lan", after.LocalShellLAN)
+	}
+	if before.RemoteShell != after.RemoteShell {
+		s.authLog.Warn("“允许其他 Agent 打开本机终端”已修改", "remoteShell", after.RemoteShell)
+		if !after.RemoteShell {
+			s.closeRemoteShells()
+		}
+	}
+	if before.LocalShell && !after.LocalShell {
+		// 关掉开关：已经开着的本机终端一并结束。
+		for _, info := range s.sessions.List() {
+			if info.Path == pathLocal {
+				s.sessions.Close(info.ID)
+			}
+		}
+	}
 	if err := s.handleGetSettings(w, r); err != nil {
 		return err
 	}

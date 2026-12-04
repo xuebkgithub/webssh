@@ -21,7 +21,7 @@ import {
   Trash,
   X,
 } from '@lucide/vue'
-import { api, ApiError, type Asset, type ConnectStep, type Folder, type NodeInfo, type PathChoice, type Status } from '../api'
+import { api, ApiError, type Asset, type ConnectStep, type Folder, type NodeInfo, type PathChoice, type RemoteTerminal, type Status } from '../api'
 import { useConfirm } from '../ui'
 import { noticeUpdate, resetUpdate, setUpdateAuthLost, updateOffline, updateTask } from '../updateTask'
 import AppLogo from './AppLogo.vue'
@@ -46,6 +46,13 @@ interface Tab {
   via: string
   state: PaneState
   detail: string
+  // kind：空是 SSH 资产，local 是本机终端，remote 是另一台 Agent 的终端（path 是它的节点 ID）。
+  kind?: string
+  // 自动重连：已经连续试了几次、正在等的定时器、显示在横幅上的说明、这个会话是何时连上的。
+  retries?: number
+  retryTimer?: number
+  autoNote?: string
+  openedAt?: number
 }
 
 const assets = ref<Asset[]>([])
@@ -276,7 +283,8 @@ async function loadSessions() {
       if (!tabs.value.some((t) => t.id === s.id)) {
         tabs.value.push({
           id: s.id,
-          assetId: s.assetId,
+          assetId: s.assetId ?? '',
+          kind: s.kind ?? '',
           title: s.title,
           path: s.path,
           pathName: s.pathName ?? '',
@@ -308,14 +316,25 @@ async function refreshVia() {
 }
 let viaTimer = 0
 
+let lateLoads: number[] = []
 onMounted(() => {
   load()
   loadSessions()
+  // Agent 刚重启时，上次留下的会话进程要几秒才连回来，晚一点再取两次。
+  lateLoads = [2500, 6000].map((ms) => window.setTimeout(loadSessions, ms))
+  loadTerminals()
+  terminalsTimer = window.setInterval(loadTerminals, 60_000)
   viaTimer = window.setInterval(refreshVia, 5000)
 })
-onBeforeUnmount(() => window.clearInterval(viaTimer))
+onBeforeUnmount(() => {
+  window.clearInterval(viaTimer)
+  window.clearInterval(terminalsTimer)
+  lateLoads.forEach((t) => window.clearTimeout(t))
+  tabs.value.forEach(cancelAuto)
+})
 // 解锁后（包括自动锁定后重新输入主密码）重新拉取资产。
 watch(() => props.status.unlocked, (on) => on && load())
+watch(() => props.status.unlocked, () => loadTerminals())
 watch(() => props.status.lastSync, () => load())
 
 const groups = computed(() => {
@@ -398,6 +417,60 @@ async function connect(asset: Asset, acceptHostKey?: string, path?: string) {
   }
 }
 
+// 打开本机终端：Agent 所在机器自己的 shell，不经过保险库里的资产。
+const LOCAL = 'local'
+async function connectLocal() {
+  if (connecting.value) return
+  connecting.value = LOCAL
+  failure.value = null
+  try {
+    const { cols, rows } = estimateSize()
+    const { session } = await api.openLocalSession(cols, rows)
+    tabs.value.push({ id: session.id, assetId: '', title: session.title, path: session.path, pathName: '', transport: '', via: '', state: 'connecting', detail: '' })
+    activeTab.value = session.id
+    if (narrow.value) drawerOpen.value = false
+  } catch (e) {
+    const err = e as ApiError
+    if (err.code === 'UNAUTHORIZED' || err.code === 'VAULT_LOCKED' || err.code === 'LOCAL_SHELL_DISABLED') emit('refresh')
+    if (err.code !== 'UNAUTHORIZED' && err.code !== 'VAULT_LOCKED') message.error(err.message, { duration: 6000 })
+  } finally {
+    connecting.value = ''
+  }
+}
+
+// 其他 Agent 的终端：在线并且在自己那边打开了开关的才列出来。
+const remotes = ref<RemoteTerminal[]>([])
+let terminalsTimer = 0
+async function loadTerminals(refresh = false) {
+  if (!props.status.unlocked) return void (remotes.value = [])
+  try {
+    remotes.value = (await api.terminals(refresh)).remotes
+  } catch {
+    /* 下一轮再试 */
+  }
+}
+
+async function connectRemote(node: string) {
+  if (connecting.value) return
+  connecting.value = 'remote:' + node
+  failure.value = null
+  try {
+    const { cols, rows } = estimateSize()
+    const { session } = await api.openRemoteSession(node, cols, rows)
+    tabs.value.push({ id: session.id, assetId: '', kind: 'remote', title: session.title, path: session.path, pathName: session.pathName ?? '', transport: session.transport ?? '', via: '', state: 'connecting', detail: '' })
+    activeTab.value = session.id
+    if (session.transport === 'tailscale') window.setTimeout(refreshVia, 1500)
+    if (narrow.value) drawerOpen.value = false
+  } catch (e) {
+    const err = e as ApiError
+    if (err.code === 'UNAUTHORIZED' || err.code === 'VAULT_LOCKED') emit('refresh')
+    else message.error(err.message, { duration: 8000, closable: true })
+    if (err.code === 'REMOTE_SHELL_DISABLED') loadTerminals(true)
+  } finally {
+    connecting.value = ''
+  }
+}
+
 function acceptHostKey() {
   const p = hostKeyPrompt.value
   if (!p) return
@@ -423,6 +496,7 @@ async function closeTab(tab: Tab) {
     !(await confirm({ title: `关闭"${tab.title}"？`, content: '这会结束这个 SSH 会话。', confirmText: '关闭会话', danger: true }))
   )
     return
+  cancelAuto(tab)
   try {
     await api.closeSession(tab.id)
   } catch {
@@ -436,14 +510,112 @@ async function closeTab(tab: Tab) {
 
 function reconnect(tab: Tab) {
   const asset = assets.value.find((a) => a.id === tab.assetId)
-  if (!asset) return void message.error('这条资产已不存在')
+  if (!asset && tab.path !== LOCAL && tab.kind !== 'remote') return void message.error('这条资产已不存在')
+  cancelAuto(tab)
   const i = tabs.value.indexOf(tab)
   tabs.value.splice(i, 1)
   api.closeSession(tab.id).catch(() => {})
-  connect(asset)
+  if (asset) connect(asset)
+  else if (tab.kind === 'remote') connectRemote(tab.path)
+  else connectLocal()
+}
+
+// ---- 断线自动重连 ----
+// 会话因为连接中断而结束（不是远端正常退出）时，自动重新连接同一条资产。
+// 重新连上的是一个新的 shell，原来终端里运行的程序不会回来。
+
+const AUTO_MAX = 5
+// 这些错误重试也没有用，或者需要用户处理。
+const AUTO_STOP = new Set(['UNAUTHORIZED', 'VAULT_LOCKED', 'HOST_KEY_UNKNOWN', 'HOST_KEY_MISMATCH', 'AUTH_FAILED', 'NOT_FOUND', 'LOCAL_SHELL_DISABLED', 'REMOTE_SHELL_DISABLED'])
+
+function cancelAuto(tab: Tab) {
+  window.clearTimeout(tab.retryTimer)
+  tab.retryTimer = undefined
+  tab.autoNote = ''
+}
+
+function onPaneState(tab: Tab, state: PaneState, detail: string, abnormal?: boolean) {
+  tab.state = state
+  tab.detail = detail
+  if (state === 'open' && !tab.openedAt) tab.openedAt = Date.now()
+  if (state === 'exited' && abnormal) scheduleAuto(tab)
+}
+
+function scheduleAuto(tab: Tab) {
+  if (tab.retryTimer) return
+  // 连上超过一分钟才断的，算一次新的中断，重新计数。
+  if (tab.openedAt && Date.now() - tab.openedAt > 60_000) tab.retries = 0
+  const n = (tab.retries ?? 0) + 1
+  if (n > AUTO_MAX) {
+    tab.autoNote = `自动重连 ${AUTO_MAX} 次都没有成功，已停止。`
+    return
+  }
+  if (!props.status.unlocked) {
+    tab.autoNote = '保险库已锁定，解锁后可以手动重新连接。'
+    return
+  }
+  tab.retries = n
+  const wait = Math.min(1000 * 2 ** (n - 1), 15000)
+  tab.autoNote = `${Math.round(wait / 1000)} 秒后自动重新连接（第 ${n}/${AUTO_MAX} 次）…`
+  tab.retryTimer = window.setTimeout(() => autoReconnect(tab), wait)
+}
+
+async function autoReconnect(tab: Tab) {
+  tab.retryTimer = undefined
+  const i = tabs.value.indexOf(tab)
+  const asset = assets.value.find((a) => a.id === tab.assetId)
+  const local = tab.path === LOCAL
+  const remote = tab.kind === 'remote'
+  if (i < 0 || (!asset && !local && !remote)) return
+  tab.autoNote = `正在重新连接（第 ${tab.retries}/${AUTO_MAX} 次）…`
+  try {
+    const { cols, rows } = estimateSize()
+    // 沿用原来的路径：自动重连不该悄悄换一条路。
+    const { session } = asset
+      ? await api.openSession(asset.id, cols, rows, undefined, tab.path)
+      : remote
+        ? await api.openRemoteSession(tab.path, cols, rows)
+        : await api.openLocalSession(cols, rows)
+    const at = tabs.value.indexOf(tab)
+    if (at < 0) {
+      // 等待期间用户关掉了这个标签。
+      api.closeSession(session.id).catch(() => {})
+      return
+    }
+    const fresh: Tab = {
+      id: session.id,
+      assetId: asset?.id ?? '',
+      kind: session.kind ?? '',
+      title: session.title,
+      path: session.path,
+      pathName: session.pathName ?? '',
+      transport: session.transport ?? '',
+      via: session.via ?? '',
+      state: 'connecting',
+      detail: '',
+      retries: tab.retries,
+    }
+    tabs.value.splice(at, 1, fresh)
+    panes.delete(tab.id)
+    if (activeTab.value === tab.id) activeTab.value = fresh.id
+    api.closeSession(tab.id).catch(() => {})
+    message.info(`"${fresh.title}" 的连接中断过，已重新连接。这是一个新的终端。`, { duration: 6000 })
+  } catch (e) {
+    const err = e as ApiError
+    if (tabs.value.indexOf(tab) < 0) return
+    if (AUTO_STOP.has(err.code)) {
+      tab.autoNote = `自动重连已停止：${err.message}`
+      if (err.code === 'UNAUTHORIZED' || err.code === 'VAULT_LOCKED') emit('refresh')
+      return
+    }
+    scheduleAuto(tab)
+  }
 }
 
 function pathLabel(t: Tab) {
+  if (t.path === LOCAL) return '本机'
+  if (t.kind === 'remote' && t.transport === 'relay') return '远程 · Relay'
+  if (t.kind === 'remote' && t.transport !== 'tailscale') return '远程'
   if (t.path === 'direct') return '直连'
   const name = `经 ${t.pathName || nodes.value.find((n) => n.id === t.path)?.name || t.path}`
   if (t.transport === 'relay') return `${name} · Relay`
@@ -574,6 +746,8 @@ const lastSync = computed(() => {
 
 // 有会话在跑的资产，在列表里点亮。
 const liveAssets = computed(() => new Set(tabs.value.filter((t) => t.state === 'open').map((t) => t.assetId)))
+const liveRemotes = computed(() => new Set(tabs.value.filter((t) => t.state === 'open' && t.kind === 'remote').map((t) => t.path)))
+const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.path === LOCAL))
 </script>
 
 <template>
@@ -599,6 +773,44 @@ const liveAssets = computed(() => new Set(tabs.value.filter((t) => t.state === '
         </div>
         <NScrollbar class="tree">
           <nav>
+            <section v-if="(status.localShell || remotes.length) && !search">
+              <div class="group fixed"><span class="gname">终端</span></div>
+              <ul>
+                <li v-if="status.localShell" :class="{ busy: connecting === LOCAL }" tabindex="0" @dblclick="connectLocal()" @keydown.enter.self="connectLocal()">
+                  <span class="avatar" :class="{ live: localLive }">
+                    <LoaderCircle v-if="connecting === LOCAL" :size="15" class="spin" />
+                    <SquareTerminal v-else :size="15" />
+                  </span>
+                  <div class="meta">
+                    <div class="name">本机终端</div>
+                    <div class="addr">Agent 所在机器的 shell</div>
+                  </div>
+                  <span class="row-actions" @dblclick.stop>
+                    <IconBtn label="打开" small :disabled="!!connecting" @click="connectLocal()"><Play :size="13" /></IconBtn>
+                  </span>
+                </li>
+                <li
+                  v-for="r in remotes"
+                  :key="r.node"
+                  :class="{ busy: connecting === 'remote:' + r.node }"
+                  tabindex="0"
+                  @dblclick="connectRemote(r.node)"
+                  @keydown.enter.self="connectRemote(r.node)"
+                >
+                  <span class="avatar" :class="{ live: liveRemotes.has(r.node) }">
+                    <LoaderCircle v-if="connecting === 'remote:' + r.node" :size="15" class="spin" />
+                    <SquareTerminal v-else :size="15" />
+                  </span>
+                  <div class="meta">
+                    <div class="name">{{ r.name }}</div>
+                    <div class="addr">另一台 Agent 所在机器的 shell</div>
+                  </div>
+                  <span class="row-actions" @dblclick.stop>
+                    <IconBtn label="打开" small :disabled="!!connecting" @click="connectRemote(r.node)"><Play :size="13" /></IconBtn>
+                  </span>
+                </li>
+              </ul>
+            </section>
             <section v-for="g in groups" :key="g.id">
               <div
                 class="group"
@@ -688,11 +900,13 @@ const liveAssets = computed(() => new Set(tabs.value.filter((t) => t.state === '
             :ref="(el) => el && panes.set(t.id, el as InstanceType<typeof TerminalPane>)"
             :session-id="t.id"
             :active="t.id === activeTab"
-            @state="(s, d) => ((t.state = s), (t.detail = d))"
+            @state="(s, d, abnormal) => onPaneState(t, s, d, abnormal)"
           >
             <template #banner-actions>
               <template v-if="t.state === 'exited' || t.state === 'lost'">
-                <NButton size="small" type="primary" @click="reconnect(t)">重新连接</NButton>
+                <span v-if="t.autoNote" class="auto-note">{{ t.autoNote }}</span>
+                <NButton v-if="t.retryTimer" size="small" quaternary @click="cancelAuto(t)">取消自动重连</NButton>
+                <NButton size="small" type="primary" @click="reconnect(t)">{{ t.retryTimer ? '立即重连' : '重新连接' }}</NButton>
                 <NButton size="small" quaternary @click="closeTab(t)">关闭标签</NButton>
               </template>
             </template>
@@ -896,6 +1110,8 @@ const liveAssets = computed(() => new Set(tabs.value.filter((t) => t.state === '
   cursor: pointer; user-select: none;
 }
 .group:hover { color: var(--text); }
+.group.fixed { cursor: default; padding-left: 26px; }
+.group.fixed:hover { color: inherit; }
 .group:focus-visible, li:focus-visible, .tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .gname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .count { flex: 1; margin-left: 4px; color: var(--faint); font-weight: 500; font-variant-numeric: tabular-nums; }
@@ -968,6 +1184,7 @@ li.empty:hover { background: none; }
 
 .stage { flex: 1; min-height: 0; position: relative; }
 .layer { position: absolute; inset: 0; }
+.auto-note { font-size: 12px; opacity: 0.85; margin-right: 4px; }
 .welcome { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 24px; text-align: center; color: var(--muted); }
 .welcome .art {
   display: flex; align-items: center; justify-content: center; width: 72px; height: 72px; margin-bottom: 10px;

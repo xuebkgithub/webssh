@@ -56,9 +56,9 @@ const error = ref('')
 const note = ref('')
 const busy = ref(false)
 
-type Key = 'lan' | 'port' | 'autoLockMinutes' | 'sessionKeepMinutes' | 'autoUpdate'
+type Key = 'lan' | 'port' | 'autoLockMinutes' | 'sessionKeepMinutes' | 'autoUpdate' | 'localShell' | 'localShellLan' | 'remoteShell'
 const KEYS: Partial<Record<SettingsSection, Key[]>> = {
-  access: ['lan', 'port'],
+  access: ['lan', 'port', 'localShell', 'localShellLan', 'remoteShell'],
   session: ['autoLockMinutes', 'sessionKeepMinutes'],
 }
 const dirty = computed(() => (KEYS[current.value] ?? []).some((k) => draft.value?.[k] !== saved.value?.[k]))
@@ -86,7 +86,8 @@ async function put(keys: Key[]) {
   try {
     const before = saved.value
     const patch: Partial<Settings> = {}
-    for (const k of keys) (patch as Record<Key, unknown>)[k] = draft.value[k]
+    // 只提交改过的项：本机终端的开关在别的设备上不能改，原样带上也会被拒绝。
+    for (const k of keys) if (draft.value[k] !== before[k]) (patch as Record<Key, unknown>)[k] = draft.value[k]
     const now = await api.saveSettings(patch)
     saved.value = now
     // 别的分类里没保存的改动留着。
@@ -203,6 +204,45 @@ async function setAutoUpdate(v: boolean) {
                   class="num"
                   @update:value="(v: number | null) => v !== null && (draft!.port = v)"
                 />
+              </div>
+              <div class="setting">
+                <div>
+                  <div class="title">本机终端</div>
+                  <p class="hint">
+                    打开后，资产列表顶部多出"本机终端"，可以直接打开这台机器的 shell，身份是运行 Agent 的用户。
+                    默认关闭。
+                    <template v-if="!draft.localShellEditable">这一项只能在 Agent 所在机器自己的浏览器里修改。</template>
+                  </p>
+                </div>
+                <NSwitch
+                  :value="draft.localShell"
+                  :disabled="!draft.localShellEditable"
+                  @update:value="(v: boolean) => ((draft!.localShell = v), v || (draft!.localShellLan = false))"
+                />
+              </div>
+              <div class="setting">
+                <div>
+                  <div class="title">允许局域网设备使用本机终端</div>
+                  <p class="hint">
+                    关闭时只有这台机器自己的浏览器能用本机终端。打开后，能登录这个界面的局域网设备都能拿到这台机器的
+                    shell，而且内容在局域网内是明文。
+                  </p>
+                </div>
+                <NSwitch
+                  v-model:value="draft.localShellLan"
+                  :disabled="!draft.localShellEditable || !draft.localShell || !draft.lan"
+                />
+              </div>
+              <div class="setting">
+                <div>
+                  <div class="title">允许其他 Agent 打开本机终端</div>
+                  <p class="hint">
+                    打开后，登录了同一个账号的其他 Agent 会在"终端"里看到这台机器，可以经隧道打开它的
+                    shell。这台机器要先登记为出口节点。注意：拿到账号隧道密钥就等于拿到这台机器的 shell。默认关闭。
+                    <template v-if="!draft.localShellEditable">这一项只能在 Agent 所在机器自己的浏览器里修改。</template>
+                  </p>
+                </div>
+                <NSwitch v-model:value="draft.remoteShell" :disabled="!draft.localShellEditable" />
               </div>
             </template>
 

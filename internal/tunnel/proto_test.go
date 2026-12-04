@@ -1,0 +1,202 @@
+package tunnel
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+)
+
+// fakeProxy 模拟出口端的会话进程：新建时连目标并记住，续传时把新通道接到原来的目标连接上。
+type fakeProxy struct {
+	mu    sync.Mutex
+	conns map[string]net.Conn
+	reqs  []ProxyRequest
+}
+
+func (f *fakeProxy) handle(_ context.Context, req ProxyRequest) (func(net.Conn), error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reqs = append(f.reqs, req)
+	if req.Resume != "" {
+		target := f.conns[req.Resume]
+		if target == nil {
+			return nil, ErrResumeGone
+		}
+		return func(ch net.Conn) { go pipeConns(ch, target) }, nil
+	}
+	target, err := net.DialTimeout("tcp", req.Addr, 2*time.Second)
+	if err != nil {
+		return nil, &TargetError{Reason: "连接被拒绝或不可达"}
+	}
+	if f.conns == nil {
+		f.conns = map[string]net.Conn{}
+	}
+	f.conns["c1"] = target
+	return func(ch net.Conn) {
+		if ch == nil {
+			target.Close()
+			return
+		}
+		go pipeConns(ch, target)
+	}, nil
+}
+
+// 两端都是新版本：协商到版本 2，目标连接走 proxy 通道。
+func TestProxyChannel(t *testing.T) {
+	e := setup(t)
+	fp := &fakeProxy{}
+	e.exit.Proxy = fp.handle
+	addr := echoServer(t)
+
+	conn, resumable, err := e.dialer.DialProxy(context.Background(), "office", addr, 90*time.Second)
+	if err != nil || !resumable {
+		t.Fatalf("resumable=%v err=%v", resumable, err)
+	}
+	roundTrip(t, conn, "via proxy")
+	conn.Close()
+	if len(fp.reqs) != 1 || fp.reqs[0].Addr != addr || fp.reqs[0].Keep != 90*time.Second {
+		t.Fatalf("出口端收到的请求不对: %+v", fp.reqs)
+	}
+
+	// 目标连不上：和 direct-tcpip 一样是 TargetError。
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	dead := ln.Addr().String()
+	ln.Close()
+	var te *TargetError
+	if _, _, err := e.dialer.DialProxy(context.Background(), "office", dead, time.Minute); !errors.As(err, &te) {
+		t.Fatalf("应为 TargetError，实际 %v", err)
+	}
+
+	// 续传：不存在的名字明确报"已不存在"，不重建隧道重试。
+	if _, err := e.dialer.Resume(context.Background(), "office", "nope"); !errors.Is(err, ErrResumeGone) {
+		t.Fatalf("应为 ErrResumeGone，实际 %v", err)
+	}
+	if e.dialer.Active() != 1 {
+		t.Fatalf("隧道数 %d，应仍为 1", e.dialer.Active())
+	}
+
+	// 禁止访问的网段同样拦在出口节点。
+	_, deny, _ := net.ParseCIDR("127.0.0.0/8")
+	e.exit.Deny = []*net.IPNet{deny}
+	if _, _, err := e.dialer.DialProxy(context.Background(), "office", addr, time.Minute); !errors.As(err, &te) {
+		t.Fatalf("应被禁止，实际 %v", err)
+	}
+}
+
+// 出口节点是旧版本（只会版本 1）：新的发起端照常能用，只是不能续传。
+func TestNegotiateWithOldExit(t *testing.T) {
+	e := setup(t) // 没有设置 Proxy 的出口节点按版本 1 应答
+	conn, resumable, err := e.dialer.DialProxy(context.Background(), "office", echoServer(t), time.Minute)
+	if err != nil || resumable {
+		t.Fatalf("resumable=%v err=%v", resumable, err)
+	}
+	roundTrip(t, conn, "old exit")
+	conn.Close()
+	if _, err := e.dialer.Resume(context.Background(), "office", "x"); !errors.Is(err, ErrResumeGone) {
+		t.Fatalf("旧出口节点不支持续传，应为 ErrResumeGone，实际 %v", err)
+	}
+}
+
+// 发起端是旧版本：它要求出口节点回的版本和自己的完全相等。新的出口节点要回版本 1。
+func TestNegotiateWithOldDialer(t *testing.T) {
+	e := setup(t)
+	e.exit.Proxy = (&fakeProxy{}).handle
+	for _, tc := range []struct{ client, want int }{{1, 1}, {2, 2}, {9, ProtoVersion}} {
+		nc, err := RelayTransport(func() RelayConfig { return e.relayCfg })(context.Background(), "office")
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn, chans, reqs, err := ssh.NewClientConn(nc, "office", &ssh.ClientConfig{
+			User: "webssh", Auth: []ssh.AuthMethod{ssh.PublicKeys(e.tunnelKey)},
+			ClientVersion:   versionPrefix + strconv.Itoa(tc.client),
+			HostKeyCallback: ssh.FixedHostKey(e.node.PublicKey()), Timeout: 5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("版本 %d 的发起端握手失败: %v", tc.client, err)
+		}
+		got, ok := peerProto(conn.ServerVersion())
+		if !ok || got != tc.want {
+			t.Fatalf("发起端版本 %d：出口节点回了 %d，应为 %d", tc.client, got, tc.want)
+		}
+		client := ssh.NewClient(conn, chans, reqs)
+		// 旧功能照常可用。
+		c, err := client.Dial("tcp", echoServer(t))
+		if err != nil {
+			t.Fatalf("direct-tcpip 应可用: %v", err)
+		}
+		roundTrip(t, c, "legacy")
+		// 版本 1 的隧道里不提供 proxy 通道。
+		_, _, err = client.OpenChannel(proxyChannel, ssh.Marshal(&proxyOpen{Resume: "x"}))
+		if tc.want < 2 && err == nil {
+			t.Fatalf("版本 1 的隧道不应接受 proxy 通道")
+		}
+		client.Close()
+	}
+}
+
+// 版本 3：功能查询和远程终端通道。对端没有允许时明确拒绝。
+func TestShellChannelAndCaps(t *testing.T) {
+	e := setup(t)
+	fp := &fakeProxy{}
+	e.exit.Proxy = func(ctx context.Context, req ProxyRequest) (func(net.Conn), error) {
+		fp.mu.Lock()
+		fp.reqs = append(fp.reqs, req)
+		fp.mu.Unlock()
+		return func(ch net.Conn) {
+			if ch != nil {
+				go io.Copy(ch, ch)
+			}
+		}, nil
+	}
+	allowed := false
+	var mu sync.Mutex
+	e.exit.Shell = func() bool { mu.Lock(); defer mu.Unlock(); return allowed }
+	ctx := context.Background()
+
+	caps, err := e.dialer.Caps(ctx, "office")
+	if err != nil || caps.Shell {
+		t.Fatalf("caps=%+v err=%v", caps, err)
+	}
+	if e.dialer.Active() != 0 {
+		t.Fatal("只为查询而建的隧道应当关掉")
+	}
+	if _, err := e.dialer.DialShell(ctx, "office", 80, 24, time.Minute); !errors.Is(err, ErrShellDisabled) {
+		t.Fatalf("应为 ErrShellDisabled，实际 %v", err)
+	}
+
+	mu.Lock()
+	allowed = true
+	mu.Unlock()
+	conn, err := e.dialer.DialShell(ctx, "office", 132, 43, 2*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundTrip(t, conn, "shell carrier")
+	// 已经有在用的隧道时，查询不会把它关掉。
+	if caps, err := e.dialer.Caps(ctx, "office"); err != nil || !caps.Shell || e.dialer.Active() != 1 {
+		t.Fatalf("caps=%+v err=%v active=%d", caps, err, e.dialer.Active())
+	}
+	roundTrip(t, conn, "still alive")
+	conn.Close()
+	fp.mu.Lock()
+	defer fp.mu.Unlock()
+	if len(fp.reqs) != 1 || !fp.reqs[0].Shell || fp.reqs[0].Cols != 132 || fp.reqs[0].Rows != 43 || fp.reqs[0].Keep != 2*time.Minute {
+		t.Fatalf("出口端收到的请求不对: %+v", fp.reqs)
+	}
+
+	// 没有会话进程能力的节点（旧版本）：查询结果是什么都不允许，打开时说明版本不支持。
+	old := setup(t)
+	if caps, err := old.dialer.Caps(ctx, "office"); err != nil || caps.Shell {
+		t.Fatalf("caps=%+v err=%v", caps, err)
+	}
+	if _, err := old.dialer.DialShell(ctx, "office", 80, 24, time.Minute); !errors.Is(err, ErrShellUnsupported) {
+		t.Fatalf("应为 ErrShellUnsupported，实际 %v", err)
+	}
+}

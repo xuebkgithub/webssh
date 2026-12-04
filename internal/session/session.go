@@ -43,6 +43,9 @@ type Meta struct {
 	Transport string `json:"transport,omitempty"`
 	Cols      int    `json:"cols"`
 	Rows      int    `json:"rows"`
+	// Kind 是终端的种类：空是 SSH 资产，"local" 是本机终端，"remote" 是另一台 Agent 的终端
+	// （这时 Path 是那台 Agent 的节点 ID）。
+	Kind string `json:"kind,omitempty"`
 }
 
 // Info 是会话的对外状态。
@@ -54,11 +57,15 @@ type Info struct {
 	Exited    bool      `json:"exited"`
 	ExitCode  int       `json:"exitCode"`
 	ExitError string    `json:"exitError,omitempty"`
+	// Notice 是会话当前的提示（例如"到出口节点的连接中断，正在重新接上"），没有时为空。
+	Notice string `json:"notice,omitempty"`
 }
 
-// Event 是发给订阅者的一条消息。三个字段只有一个有效。
+// Event 是发给订阅者的一条消息。几个字段只有一个有效。
 type Event struct {
-	Data   []byte
+	Data []byte
+	// Notice 是会话的提示发生了变化；指向空串表示提示已消除。
+	Notice *string
 	Exit   *Info // 远端进程结束或连接中断
 	Kicked bool  // 订阅者处理太慢，已被断开，可重新附着
 }
@@ -90,27 +97,40 @@ type Session struct {
 	exited     bool
 	exitCode   int
 	exitErr    string
+	notice     string
 	closed     bool
 	detachedAt time.Time
 }
 
 var discard = slog.New(slog.NewTextHandler(io.Discard, nil))
 
-func newSession(term Terminal, meta Meta, ringSize int, window int64, log *slog.Logger) *Session {
+// NewID 生成一个会话 ID。
+func NewID() string {
 	b := make([]byte, 8)
 	rand.Read(b)
-	id := hex.EncodeToString(b)
+	return hex.EncodeToString(b)
+}
+
+func newSession(id string, created time.Time, term Terminal, meta Meta, ringSize int, window int64, log *slog.Logger) *Session {
 	if log == nil {
 		log = discard
 	}
 	s := &Session{
-		id: id, created: time.Now(), term: term, window: window, meta: meta, log: log.With("session", id),
+		id: id, created: created, term: term, window: window, meta: meta, log: log.With("session", id),
 		ring: make([]byte, ringSize), subs: map[*Subscriber]struct{}{}, detachedAt: time.Now(),
 	}
 	s.cond = sync.NewCond(&s.mu)
 	go s.readLoop()
 	return s
 }
+
+// New 创建一个不归 Manager 管的会话，会话进程用它持有自己的那一个终端。
+func New(id string, created time.Time, term Terminal, meta Meta, log *slog.Logger) *Session {
+	return newSession(id, created, term, meta, DefaultRingSize, DefaultFlowWindow, log)
+}
+
+// Close 结束会话。reason 写进日志。
+func (s *Session) Close(reason string) { s.close(reason, false) }
 
 // ID 返回会话 ID。
 func (s *Session) ID() string { return s.id }
@@ -124,7 +144,20 @@ func (s *Session) Info() Info {
 
 func (s *Session) infoLocked() Info {
 	return Info{ID: s.id, Meta: s.meta, CreatedAt: s.created, Attached: len(s.subs),
-		Exited: s.exited, ExitCode: s.exitCode, ExitError: s.exitErr}
+		Exited: s.exited, ExitCode: s.exitCode, ExitError: s.exitErr, Notice: s.notice}
+}
+
+// SetNotice 设置或消除会话的提示，并通知所有附着者。会话本身不受影响。
+func (s *Session) SetNotice(text string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.notice == text || s.closed {
+		return
+	}
+	s.notice = text
+	for sub := range s.subs {
+		s.sendLocked(sub, Event{Notice: &text})
+	}
 }
 
 func (s *Session) readLoop() {
@@ -249,22 +282,49 @@ func (s *Session) snapshotLocked() []byte {
 // Attach 附着到会话。返回订阅者、需要先重放的输出，以及重放内容之前是否有
 // 输出已被覆盖。重放内容和之后的事件之间没有丢失或重复。
 func (s *Session) Attach() (sub *Subscriber, replay []byte, truncated bool, err error) {
+	sub, replay, base, err := s.AttachFrom(0)
+	return sub, replay, base > 0, err
+}
+
+// AttachFrom 从累计输出的第 offset 个字节开始附着：重放内容是 offset 之后仍在缓冲里
+// 的部分，base 是重放内容实际的起始偏移。base 大于 offset 说明中间有输出已被覆盖。
+// 会话进程和主进程之间断线重连时用它续上，不重复也不多丢。
+func (s *Session) AttachFrom(offset int64) (sub *Subscriber, replay []byte, base int64, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return nil, nil, false, ErrGone
+		return nil, nil, 0, ErrGone
 	}
 	replay = s.snapshotLocked()
+	base = s.total - int64(len(replay))
+	if offset > s.total {
+		offset = s.total
+	}
+	if offset > base {
+		replay = replay[offset-base:]
+		base = offset
+	}
 	sub = &Subscriber{C: make(chan Event, subscriberQueue), s: s}
-	sub.base = s.total - int64(len(replay))
-	sub.acked = sub.base
+	sub.base = base
+	sub.acked = base
 	s.subs[sub] = struct{}{}
+	if s.notice != "" {
+		notice := s.notice
+		sub.C <- Event{Notice: &notice}
+	}
 	if s.exited {
 		info := s.infoLocked()
 		sub.C <- Event{Exit: &info}
 	}
-	s.log.Info("浏览器已附着", "attached", len(s.subs), "replay", len(replay))
-	return sub, replay, s.total > int64(len(s.ring)), nil
+	s.log.Info("已附着", "attached", len(s.subs), "replay", len(replay))
+	return sub, replay, base, nil
+}
+
+// Total 返回累计输出的字节数。
+func (s *Session) Total() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.total
 }
 
 // Ack 记录浏览器已渲染的累计字节数（从附着时的重放内容算起）。
@@ -322,8 +382,15 @@ func (s *Session) Resize(cols, rows int) error {
 	return s.term.Resize(cols, rows)
 }
 
-// close 结束会话并断开所有订阅者。reason 写进日志。
-func (s *Session) close(reason string) {
+// Detacher 由“终端实际在别的进程里”的 Terminal 实现：Detach 只断开与那个进程的
+// 联系，终端本身继续运行。主进程退出时用它，会话因此能在主进程重启后接回来。
+type Detacher interface {
+	Detach()
+}
+
+// close 结束会话并断开所有订阅者。reason 写进日志。detach 为 true 且终端支持时
+// 只断开联系，不结束终端。
+func (s *Session) close(reason string, detach bool) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -333,6 +400,11 @@ func (s *Session) close(reason string) {
 	exited, total := s.exited, s.total
 	s.cond.Broadcast()
 	s.mu.Unlock()
+	if d, ok := s.term.(Detacher); ok && detach {
+		s.log.Info("已与会话进程断开，会话继续运行", "reason", reason, "bytes", total)
+		d.Detach()
+		return
+	}
 	s.log.Info("会话已关闭", "reason", reason, "exited", exited, "lasted", time.Since(s.created), "bytes", total)
 	s.term.Close()
 }
@@ -361,7 +433,13 @@ func NewManager(keep func() time.Duration) *Manager {
 
 // Add 用一个已就绪的终端创建会话。
 func (m *Manager) Add(term Terminal, meta Meta) *Session {
-	s := newSession(term, meta, m.RingSize, m.FlowWindow, m.Log)
+	return m.AddWithID(NewID(), time.Now(), term, meta)
+}
+
+// AddWithID 用指定的 ID 和创建时间创建会话：主进程重启后把仍在运行的会话接回来时，
+// 沿用原来的 ID，浏览器里的标签才能对上。
+func (m *Manager) AddWithID(id string, created time.Time, term Terminal, meta Meta) *Session {
+	s := newSession(id, created, term, meta, m.RingSize, m.FlowWindow, m.Log)
 	m.mu.Lock()
 	m.sessions[s.id] = s
 	m.mu.Unlock()
@@ -418,11 +496,12 @@ func (m *Manager) remove(id, reason string) error {
 	if !ok {
 		return ErrGone
 	}
-	s.close(reason)
+	s.close(reason, false)
 	return nil
 }
 
-// Shutdown 结束所有会话并停止回收循环。
+// Shutdown 停止回收循环并放下所有会话：终端在本进程里的直接结束；终端在会话进程里的
+// 只断开联系，留给下一次启动的主进程接回。
 func (m *Manager) Shutdown() {
 	close(m.stop)
 	m.mu.Lock()
@@ -430,7 +509,7 @@ func (m *Manager) Shutdown() {
 	m.sessions = map[string]*Session{}
 	m.mu.Unlock()
 	for _, s := range all {
-		s.close("Agent 退出")
+		s.close("Agent 退出", true)
 	}
 }
 

@@ -24,8 +24,38 @@ import (
 	"github.com/xuebkgithub/webssh/internal/relay"
 )
 
-// ProtoVersion 是 Agent 间隧道的协议版本，写在 SSH 版本串里交换。
-const ProtoVersion = 1
+// ProtoVersion 是本程序支持的最高隧道协议版本，MinProto 是最低的。版本写在 SSH 版本串里：
+// 发起端报自己的最高版本，出口节点回两者中较低的那个，这条隧道就按它工作。
+//
+//	1  目标连接是 direct-tcpip 通道，由出口节点的主进程直接转发
+//	2  增加 proxy@webssh 通道：目标连接由出口端的会话进程持有，隧道断开后可以续传
+//	3  增加 shell@webssh 通道（打开对端机器自己的终端）和 caps@webssh 请求（问对端允许什么）
+const (
+	ProtoVersion = 3
+	MinProto     = 1
+)
+
+// 版本 2、3 的通道类型、请求和拒绝原因。
+const (
+	proxyChannel  = "proxy@webssh"
+	shellChannel  = "shell@webssh"
+	capsRequest   = "caps@webssh"
+	resumeGone    = "RESUME_GONE"
+	shellDisabled = "SHELL_DISABLED"
+)
+
+// Caps 是出口节点当前允许的可选功能。
+type Caps struct {
+	// Shell 表示它允许本账号的其他 Agent 打开它自己的终端。
+	Shell bool `json:"shell"`
+}
+
+// shellOpen 是 shell@webssh 通道的开通请求。接回已有的终端用 proxy@webssh 的 Resume。
+type shellOpen struct {
+	Cols        uint32
+	Rows        uint32
+	KeepSeconds uint32
+}
 
 const versionPrefix = "SSH-2.0-WebSSH_"
 
@@ -40,6 +70,12 @@ var (
 	ErrProtoMismatch = errors.New("tunnel: 协议版本不兼容")
 	// ErrTunnelLost 表示到出口节点的隧道在使用中断开，重建一次后仍然不通。
 	ErrTunnelLost = errors.New("tunnel: 到出口节点的隧道中断")
+	// ErrResumeGone 表示出口端已经没有要续传的那条连接（保留时间已过，或出口机重启过）。
+	ErrResumeGone = errors.New("tunnel: 出口端的连接已不存在")
+	// ErrShellDisabled 表示对端没有允许其他 Agent 打开它的终端。
+	ErrShellDisabled = errors.New("tunnel: 对端没有允许其他 Agent 打开终端")
+	// ErrShellUnsupported 表示对端的版本还不支持远程终端。
+	ErrShellUnsupported = errors.New("tunnel: 对端的 Agent 版本不支持远程终端")
 	// ErrNotConfigured 表示还没有配置 Relay。
 	ErrNotConfigured = errors.New("tunnel: 尚未配置 Relay")
 )
@@ -177,7 +213,9 @@ func peerProto(version []byte) (int, bool) {
 	if !ok {
 		return 0, false
 	}
-	n, err := strconv.Atoi(strings.TrimSpace(rest))
+	// 版本号后面可以跟空格和说明，只取版本号。
+	rest, _, _ = strings.Cut(strings.TrimSpace(rest), " ")
+	n, err := strconv.Atoi(rest)
 	return n, err == nil
 }
 
@@ -191,8 +229,10 @@ func pipeConns(a, b io.ReadWriteCloser) {
 	<-done
 }
 
-// keepalive 每 30 秒发一次 SSH keepalive，失败就关闭连接。
-func keepalive(conn ssh.Conn, stop <-chan struct{}) {
+// keepalive 每 30 秒发一次 SSH keepalive，失败就关闭连接。replyTimeout 大于 0 时，
+// 这么久等不到应答也关闭：会话能续传的隧道宁可早点断开重建，也不要卡在一条
+// 已经不通的连接上。
+func keepalive(conn ssh.Conn, stop <-chan struct{}, replyTimeout time.Duration) {
 	t := time.NewTicker(30 * time.Second)
 	defer t.Stop()
 	for {
@@ -200,12 +240,81 @@ func keepalive(conn ssh.Conn, stop <-chan struct{}) {
 		case <-stop:
 			return
 		case <-t.C:
-			if _, _, err := conn.SendRequest("keepalive@webssh", true, nil); err != nil {
+			var timer *time.Timer
+			if replyTimeout > 0 {
+				timer = time.AfterFunc(replyTimeout, func() { conn.Close() })
+			}
+			_, _, err := conn.SendRequest("keepalive@webssh", true, nil)
+			if timer != nil {
+				timer.Stop()
+			}
+			if err != nil {
 				conn.Close()
 				return
 			}
 		}
 	}
+}
+
+// keepaliveReply 是版本 2 的隧道等保活应答的时间。
+const keepaliveReply = 20 * time.Second
+
+// proxyOpen 是 proxy@webssh 通道的开通请求。
+type proxyOpen struct {
+	// Resume 为空表示新建：让出口端连到 Host:Port。非空表示续传：接回名为 Resume 的那条连接。
+	Resume string
+	Host   string
+	Port   uint32
+	// KeepSeconds 是发起端不回来时，出口端保留连接的时长。
+	KeepSeconds uint32
+}
+
+// chanConn 把 SSH 通道包成 net.Conn。
+type chanConn struct {
+	ssh.Channel
+}
+
+func (chanConn) LocalAddr() net.Addr              { return chanAddr{} }
+func (chanConn) RemoteAddr() net.Addr             { return chanAddr{} }
+func (chanConn) SetDeadline(time.Time) error      { return nil }
+func (chanConn) SetReadDeadline(time.Time) error  { return nil }
+func (chanConn) SetWriteDeadline(time.Time) error { return nil }
+
+type chanAddr struct{}
+
+func (chanAddr) Network() string { return "tunnel" }
+func (chanAddr) String() string  { return "tunnel" }
+
+// readVersionLine 读出对端的 SSH 版本行，返回其中的隧道协议版本，以及一条把读走的
+// 字节放回去的连接。发起端一连上就发版本行，所以出口节点可以先看它再决定回哪个版本。
+func readVersionLine(nc net.Conn) (proto int, ok bool, _ net.Conn, err error) {
+	line := make([]byte, 0, 64)
+	one := make([]byte, 1)
+	for len(line) < 255 {
+		if _, err := io.ReadFull(nc, one); err != nil {
+			return 0, false, nil, err
+		}
+		line = append(line, one[0])
+		if one[0] == '\n' {
+			break
+		}
+	}
+	proto, ok = peerProto([]byte(strings.TrimRight(string(line), "\r\n")))
+	return proto, ok, &prefixConn{Conn: nc, prefix: line}, nil
+}
+
+type prefixConn struct {
+	net.Conn
+	prefix []byte
+}
+
+func (c *prefixConn) Read(p []byte) (int, error) {
+	if len(c.prefix) > 0 {
+		n := copy(p, c.prefix)
+		c.prefix = c.prefix[n:]
+		return n, nil
+	}
+	return c.Conn.Read(p)
 }
 
 // wsNetConn 把 WebSocket 包成字节流。Close 立即断开，不等对端的关闭握手。

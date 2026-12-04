@@ -268,23 +268,34 @@ func TestRelayEndToEnd(t *testing.T) {
 	send(t, ws2, "after restart\n")
 	readUntil(t, ws2, "echo:after restart")
 
-	// B09：Relay 重启（所有连接被掐断）→ 中继终端收到断开通知；出口节点自动重连；重新连接即可恢复。
+	// B09：Relay 重启（所有连接被掐断）→ 会话不结束：出口节点自动重连，隧道重建后续传，
+	// 原来的终端接着用，断开期间输入的内容也不丢。
+	sid2 := res["session"].(map[string]any)["id"].(string)
 	tracked.killAll()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	for {
-		_, data, err := ws2.Read(ctx)
-		if err != nil {
-			t.Fatalf("没有收到断开通知: %v", err)
-		}
-		if strings.Contains(string(data), `"t":"exit"`) {
-			break
+	send(t, ws2, "survived\n")
+	_, msgs = readUntilWithin(t, ws2, "echo:survived", 30*time.Second)
+	for _, m := range msgs {
+		if m["t"] == "exit" {
+			t.Fatalf("隧道断开后会话不应结束: %v", m)
 		}
 	}
 	eventually(t, "出口节点重连", func() bool {
-		n := away.must("GET", "/nodes", nil)["nodes"].([]any)[0].(map[string]any)
-		return n["online"] == true && away.api.ActiveTunnels() == 0
+		return away.must("GET", "/nodes", nil)["nodes"].([]any)[0].(map[string]any)["online"] == true
 	})
+	// 提示在接上之后消除；重新附着能看到之前的输出。
+	eventually(t, "断线提示消除", func() bool {
+		for _, s := range away.must("GET", "/sessions", nil)["sessions"].([]any) {
+			if m := s.(map[string]any); m["id"] == sid2 {
+				return m["notice"] == nil && m["exited"] == false
+			}
+		}
+		return false
+	})
+	ws2.CloseNow()
+	ws2 = away.stream(sid2)
+	readUntil(t, ws2, "echo:survived")
+	send(t, ws2, "again\n")
+	readUntil(t, ws2, "echo:again")
 	res = away.must("POST", "/sessions", map[string]any{"assetId": only})
 	ws3 := away.stream(res["session"].(map[string]any)["id"].(string))
 	send(t, ws3, "reconnected\n")

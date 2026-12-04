@@ -111,8 +111,19 @@ type sessionView struct {
 	Via string `json:"via,omitempty"`
 }
 
-func (s *Server) sessionViews(ctx context.Context) []sessionView {
+func (s *Server) sessionViews(r *http.Request) []sessionView {
+	ctx := r.Context()
 	list := s.sessions.List()
+	if !s.localShellAllowed(r) {
+		// 这个浏览器不能用本机终端：已经开着的也不给它看。
+		kept := list[:0]
+		for _, info := range list {
+			if info.Path != pathLocal {
+				kept = append(kept, info)
+			}
+		}
+		list = kept
+	}
 	out := make([]sessionView, len(list))
 	var peers map[string]tsnode.Peer
 	for i, info := range list {

@@ -52,6 +52,10 @@ type Manager struct {
 	Busy func() bool
 	// Tailnet 在使用 Tailscale 传输时必须设置。
 	Tailnet Tailnet
+	// Proxy 把目标连接交给出口端的会话进程持有，见 tunnel.Exit.Proxy。可为 nil。
+	Proxy func(ctx context.Context, req tunnel.ProxyRequest) (attach func(net.Conn), err error)
+	// Shell 报告本机是否允许其他 Agent 打开它的终端，见 tunnel.Exit.Shell。可为 nil。
+	Shell func() bool
 
 	mu      sync.Mutex
 	started bool
@@ -177,7 +181,7 @@ func (m *Manager) start() {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m.exit = &tunnel.Exit{NodeID: l.NodeID, Relay: l.Relay, HostKey: host, TunnelPub: pub, Deny: deny,
-		Version: m.version, Log: m.log.With("component", "tunnel"), Busy: m.Busy}
+		Version: m.version, Log: m.log.With("component", "tunnel"), Busy: m.Busy, Proxy: m.Proxy, Shell: m.Shell}
 	m.cancel = cancel
 	if l.Mode() == TransportRelay {
 		go m.exit.Run(ctx)

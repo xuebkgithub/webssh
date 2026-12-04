@@ -11,12 +11,15 @@ export type PaneState = 'connecting' | 'open' | 'exited' | 'lost'
 
 const props = defineProps<{ sessionId: string; active: boolean }>()
 const emit = defineEmits<{
-  state: [state: PaneState, detail: string]
+  // abnormal：会话不是远端正常退出，而是连接中断。上层据此决定要不要自动重连。
+  state: [state: PaneState, detail: string, abnormal?: boolean]
   status: [truncated: boolean]
 }>()
 
 const host = ref<HTMLDivElement>()
 const banner = ref('')
+// notice 是会话还在、但暂时不通时的提示（经出口节点的连接中断，正在重新接上）。
+const notice = ref('')
 let term: Terminal
 let fit: FitAddon
 let ws: WebSocket | null = null
@@ -73,6 +76,7 @@ function attach() {
   sock.onopen = () => {
     retries = 0
     banner.value = ''
+    notice.value = ''
     // 重新附着时 Agent 会重放缓冲，先清屏避免重复。
     term.reset()
   }
@@ -85,11 +89,14 @@ function attach() {
         if (msg.truncated) term.write('\x1b[2m[更早的输出已被覆盖]\x1b[0m\r\n')
         // 附着后发一次尺寸，Agent 会让全屏程序重绘。
         nextTick(sendSize)
+      } else if (msg.t === 'notice') {
+        notice.value = msg.text ?? ''
       } else if (msg.t === 'exit') {
         ended = true
+        notice.value = ''
         const detail = msg.error ? msg.error : `退出码 ${msg.code}`
         banner.value = `会话已结束（${detail}）`
-        emit('state', 'exited', detail)
+        emit('state', 'exited', detail, !!msg.error)
       } else if (msg.t === 'error') {
         banner.value = msg.message ?? msg.code
       }
@@ -215,6 +222,9 @@ defineExpose({ reattach, focus: () => term.focus() })
 <template>
   <div class="pane">
     <div ref="host" class="term" />
+    <div v-if="notice && !banner" class="banner notice" role="status">
+      <span>{{ notice }}</span>
+    </div>
     <div v-if="banner" class="banner">
       <span>{{ banner }}</span>
       <slot name="banner-actions" />
@@ -235,5 +245,6 @@ defineExpose({ reattach, focus: () => term.focus() })
   animation: banner-in 0.2s var(--ease) both;
 }
 .banner span { flex: 1; }
+.banner.notice { color: var(--text); background: color-mix(in srgb, var(--accent) 10%, var(--panel)); }
 @keyframes banner-in { from { opacity: 0; transform: translateY(6px); } }
 </style>

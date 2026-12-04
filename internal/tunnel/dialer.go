@@ -3,6 +3,7 @@ package tunnel
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -49,7 +50,11 @@ type Dialer struct {
 }
 
 type clientTunnel struct {
-	client   *ssh.Client
+	client *ssh.Client
+	// proto 是这条隧道协商出的协议版本。
+	proto int
+	// probe 表示这条隧道是为了查询对端的功能才建的，还没有别的用途。
+	probe    bool
 	stop     chan struct{}
 	open     int
 	lastUsed time.Time
@@ -64,27 +69,179 @@ func (d *Dialer) log() *slog.Logger {
 	return d.Log
 }
 
-// Dial 经指定的出口节点连到 addr（host:port）。
+// Dial 经指定的出口节点连到 addr（host:port）。连接由出口节点的主进程直接转发，
+// 隧道断开它就断开。
 func (d *Dialer) Dial(ctx context.Context, nodeID, addr string) (net.Conn, error) {
+	conn, _, err := d.open(ctx, nodeID, func(t *clientTunnel) (net.Conn, bool, error) {
+		conn, err := t.client.DialContext(ctx, "tcp", addr)
+		return conn, false, err
+	})
+	return conn, err
+}
+
+// DialProxy 经指定的出口节点连到 addr。出口节点支持时，目标连接由它那边的会话进程持有，
+// 返回的是到那个会话进程的一条载体，resumable 为 true：上面要跑续传协议，隧道断开后
+// 用 Resume 重新取一条载体。出口节点是旧版本时和 Dial 一样，resumable 为 false。
+// keep 是发起端不回来时出口端保留连接的时长。
+func (d *Dialer) DialProxy(ctx context.Context, nodeID, addr string, keep time.Duration) (conn net.Conn, resumable bool, err error) {
+	host, portStr, err := net.SplitHostPort(addr)
+	port, perr := strconv.Atoi(portStr)
+	if err != nil || perr != nil || port < 1 || port > 65535 {
+		return nil, false, &TargetError{Reason: "目标地址无效"}
+	}
+	return d.open(ctx, nodeID, func(t *clientTunnel) (net.Conn, bool, error) {
+		if t.proto < 2 {
+			conn, err := t.client.DialContext(ctx, "tcp", addr)
+			return conn, false, err
+		}
+		conn, err := openProxy(ctx, t.client, proxyOpen{Host: host, Port: uint32(port), KeepSeconds: uint32(keep / time.Second)})
+		return conn, true, err
+	})
+}
+
+// DialShell 让指定的节点打开它自己机器上的终端。返回的是到那边会话进程的载体，
+// 上面跑续传协议，断开后同样用 Resume 重新取。
+func (d *Dialer) DialShell(ctx context.Context, nodeID string, cols, rows int, keep time.Duration) (net.Conn, error) {
+	conn, _, err := d.open(ctx, nodeID, func(t *clientTunnel) (net.Conn, bool, error) {
+		if t.proto < 3 {
+			return nil, false, ErrShellUnsupported
+		}
+		ch, reqs, err := t.client.OpenChannel(shellChannel, ssh.Marshal(&shellOpen{Cols: uint32(cols), Rows: uint32(rows), KeepSeconds: uint32(keep / time.Second)}))
+		if err != nil {
+			return nil, false, err
+		}
+		go ssh.DiscardRequests(reqs)
+		return chanConn{ch}, true, nil
+	})
+	var te *TargetError
+	if errors.As(err, &te) && te.Reason == shellDisabled {
+		return nil, ErrShellDisabled
+	}
+	return conn, err
+}
+
+// Caps 问指定的节点现在允许哪些可选功能。旧版本的节点什么都不允许。
+// 只为了问这一句而建的隧道，问完就关掉。
+func (d *Dialer) Caps(ctx context.Context, nodeID string) (Caps, error) {
+	d.mu.Lock()
+	existed := d.tunnels[nodeID] != nil
+	d.mu.Unlock()
+	t, err := d.tunnel(ctx, nodeID)
+	if err != nil {
+		return Caps{}, err
+	}
+	d.mu.Lock()
+	if !existed {
+		t.probe = true
+	}
+	d.mu.Unlock()
+	defer func() {
+		d.release(t)
+		d.mu.Lock()
+		idleProbe := t.probe && t.open <= 0
+		d.mu.Unlock()
+		if idleProbe {
+			d.drop(nodeID, t)
+		}
+	}()
+	var caps Caps
+	if t.proto < 3 {
+		return caps, nil
+	}
+	type result struct {
+		payload []byte
+		err     error
+	}
+	done := make(chan result, 1)
+	go func() {
+		_, payload, err := t.client.SendRequest(capsRequest, true, nil)
+		done <- result{payload, err}
+	}()
+	select {
+	case r := <-done:
+		if r.err != nil {
+			return caps, r.err
+		}
+		json.Unmarshal(r.payload, &caps)
+		return caps, nil
+	case <-ctx.Done():
+		return caps, ctx.Err()
+	}
+}
+
+// Resume 重新取一条到出口端某条连接的载体。id 是续传协议握手时对方给出的名字。
+// 出口端已经没有这条连接时返回 ErrResumeGone。
+func (d *Dialer) Resume(ctx context.Context, nodeID, id string) (net.Conn, error) {
+	conn, _, err := d.open(ctx, nodeID, func(t *clientTunnel) (net.Conn, bool, error) {
+		if t.proto < 2 {
+			return nil, false, ErrResumeGone
+		}
+		conn, err := openProxy(ctx, t.client, proxyOpen{Resume: id})
+		return conn, true, err
+	})
+	var te *TargetError
+	if errors.As(err, &te) && te.Reason == resumeGone {
+		return nil, ErrResumeGone
+	}
+	return conn, err
+}
+
+func openProxy(ctx context.Context, client *ssh.Client, req proxyOpen) (net.Conn, error) {
+	type result struct {
+		ch  ssh.Channel
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		ch, reqs, err := client.OpenChannel(proxyChannel, ssh.Marshal(&req))
+		if err == nil {
+			go ssh.DiscardRequests(reqs)
+		}
+		done <- result{ch, err}
+	}()
+	select {
+	case r := <-done:
+		if r.err != nil {
+			return nil, r.err
+		}
+		return chanConn{r.ch}, nil
+	case <-ctx.Done():
+		go func() {
+			if r := <-done; r.err == nil {
+				r.ch.Close()
+			}
+		}()
+		return nil, ctx.Err()
+	}
+}
+
+// open 在到某个节点的隧道里开一条连接。隧道本身断了就重建一次再试。
+func (d *Dialer) open(ctx context.Context, nodeID string, dial func(*clientTunnel) (net.Conn, bool, error)) (net.Conn, bool, error) {
 	for attempt := 0; ; attempt++ {
 		t, err := d.tunnel(ctx, nodeID)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		conn, err := t.client.DialContext(ctx, "tcp", addr)
+		d.mu.Lock()
+		t.probe = false
+		d.mu.Unlock()
+		conn, flag, err := dial(t)
 		if err == nil {
-			return &trackedConn{Conn: conn, release: func() { d.release(t) }}, nil
+			return &trackedConn{Conn: conn, release: func() { d.release(t) }}, flag, nil
 		}
 		d.release(t)
 		var oce *ssh.OpenChannelError
 		if errors.As(err, &oce) {
-			return nil, &TargetError{Reason: oce.Message}
+			return nil, false, &TargetError{Reason: oce.Message}
+		}
+		if errors.Is(err, ErrResumeGone) || errors.Is(err, ErrShellUnsupported) || ctx.Err() != nil {
+			return nil, false, err
 		}
 		// 隧道本身断了（Relay 重启、网络切换等）：丢掉重建一次。
 		d.log().Warn("隧道在使用中断开", "node", nodeID, "err", err, "retry", attempt == 0)
 		d.drop(nodeID, t)
 		if attempt > 0 || ctx.Err() != nil {
-			return nil, ErrTunnelLost
+			return nil, false, ErrTunnelLost
 		}
 	}
 }
@@ -161,16 +318,22 @@ func (d *Dialer) tunnel(ctx context.Context, nodeID string) (*clientTunnel, erro
 		return nil, fmt.Errorf("%w: 出口节点没有应答（%v）", ErrNodeOffline, err)
 	}
 	nc.SetDeadline(time.Time{})
-	if p, ok := peerProto(conn.ServerVersion()); !ok || p != ProtoVersion {
+	// 出口节点回的是双方都支持的最高版本；落在本机支持的范围里就能用。
+	proto, ok := peerProto(conn.ServerVersion())
+	if !ok || proto < MinProto || proto > ProtoVersion {
 		conn.Close()
 		who := "出口节点"
-		if ok && p > ProtoVersion {
+		if ok && proto > ProtoVersion {
 			who = "本机"
 		}
 		return nil, fmt.Errorf("%w: 请先更新%s的 Agent", ErrProtoMismatch, who)
 	}
-	t := &clientTunnel{client: ssh.NewClient(conn, chans, reqs), stop: make(chan struct{}), open: 1, lastUsed: time.Now()}
-	go keepalive(conn, t.stop)
+	t := &clientTunnel{client: ssh.NewClient(conn, chans, reqs), proto: proto, stop: make(chan struct{}), open: 1, lastUsed: time.Now()}
+	var replyTimeout time.Duration
+	if proto >= 2 {
+		replyTimeout = keepaliveReply
+	}
+	go keepalive(conn, t.stop, replyTimeout)
 
 	d.mu.Lock()
 	if d.tunnels == nil {
@@ -186,7 +349,7 @@ func (d *Dialer) tunnel(ctx context.Context, nodeID string) (*clientTunnel, erro
 	}
 	d.tunnels[nodeID] = t
 	d.mu.Unlock()
-	d.log().Info("到出口节点的隧道已建立", "node", nodeID, "transport", transportTook, "total", time.Since(started))
+	d.log().Info("到出口节点的隧道已建立", "node", nodeID, "proto", proto, "transport", transportTook, "total", time.Since(started))
 	go d.watch(nodeID, t)
 	return t, nil
 }

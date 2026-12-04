@@ -116,7 +116,12 @@ func (h *harness) stream(id string) *websocket.Conn {
 // readUntil 读终端输出直到包含 want；返回期间收到的全部输出和 JSON 消息。
 func readUntil(t *testing.T, c *websocket.Conn, want string) (string, []map[string]any) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	return readUntilWithin(t, c, want, 5*time.Second)
+}
+
+func readUntilWithin(t *testing.T, c *websocket.Conn, want string, limit time.Duration) (string, []map[string]any) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	var out strings.Builder
 	var msgs []map[string]any

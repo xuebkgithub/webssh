@@ -3,23 +3,27 @@ package webapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"time"
 
 	"github.com/coder/websocket"
 
 	"github.com/xuebkgithub/webssh/internal/asset"
+	"github.com/xuebkgithub/webssh/internal/ipc"
 	"github.com/xuebkgithub/webssh/internal/session"
-	"github.com/xuebkgithub/webssh/internal/sshx"
 	"github.com/xuebkgithub/webssh/internal/vault"
 )
 
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) error {
-	writeJSON(w, http.StatusOK, map[string]any{"sessions": s.sessionViews(r.Context())})
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": s.sessionViews(r)})
 	return nil
 }
 
 func (s *Server) handleCloseSession(w http.ResponseWriter, r *http.Request) error {
+	if _, err := s.sessionFor(r); err != nil {
+		return err
+	}
 	if err := s.sessions.Close(r.PathValue("id")); err != nil {
 		return err
 	}
@@ -42,12 +46,21 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) err
 		AcceptHostKey string `json:"acceptHostKey"`
 		// Path 指定路径："direct" 或出口节点 ID。为空时按资产的路由设置自动选择。
 		Path string `json:"path"`
+		// Kind 为 "local" 时打开本机终端；为 "remote" 时打开 Node 那台 Agent 的终端。都不需要 assetId。
+		Kind string `json:"kind"`
+		Node string `json:"node"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		return err
 	}
 	if in.Cols < 2 || in.Rows < 1 || in.Cols > 1000 || in.Rows > 1000 {
 		in.Cols, in.Rows = 80, 24
+	}
+	if in.Kind == "local" {
+		return s.createLocalSession(w, r, in.Cols, in.Rows)
+	}
+	if in.Kind == "remote" {
+		return s.createRemoteSession(w, r, in.Node, in.Cols, in.Rows)
 	}
 	it, err := v.Item(in.AssetID)
 	if err != nil {
@@ -71,13 +84,23 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) err
 	if err != nil {
 		return err
 	}
-	client, presented := res.client, res.presented
-	shell, err := sshx.StartShell(client, in.Cols, in.Rows)
-	if err != nil {
-		client.Close()
+	link, presented := res.link, res.presented
+	path := "direct"
+	if res.node != "" {
+		path = res.node
+	}
+	meta := session.Meta{AssetID: a.ID, Title: a.Name, Path: path, PathName: res.nodeName, Transport: res.transport, Cols: in.Cols, Rows: in.Rows}
+	// 在会话进程里开终端。描述信息也交给它保存，主进程重启后靠它恢复会话列表。
+	reply, err := link.request(ctx, ipc.Msg{T: "start", Cols: in.Cols, Rows: in.Rows, Meta: &meta}, "started")
+	if err != nil || !reply.OK {
+		link.Close()
+		if err == nil && reply.Err != nil {
+			err = errors.New(reply.Err.Message)
+		}
 		s.connLog.Warn("已登录，但主机拒绝打开终端", "asset", a.ID, "name", a.Name, "err", err)
 		return &apiError{Status: http.StatusBadGateway, Code: "SHELL_FAILED", Message: "已登录，但主机拒绝打开终端"}
 	}
+	link.markStarted()
 
 	var warning string
 	// 自动找到的出口节点记回条目，下次不用再逐个探测。用户手动指定路径的那次不算。
@@ -103,11 +126,9 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) err
 		scancel()
 	}
 
-	path := "direct"
-	if res.node != "" {
-		path = res.node
-	}
-	sess := s.sessions.Add(shell, session.Meta{AssetID: a.ID, Title: a.Name, Path: path, PathName: res.nodeName, Transport: res.transport, Cols: in.Cols, Rows: in.Rows})
+	sess := s.sessions.AddWithID(link.id, time.Now(), link, meta)
+	// 让会话进程从头开始发输出。
+	link.send(ipc.Msg{T: "resume"})
 	out := map[string]any{"session": sess.Info(), "steps": res.steps}
 	if warning != "" {
 		out["warning"] = warning
@@ -131,7 +152,7 @@ type streamMsg struct {
 
 // handleStream 是终端数据流，帧格式见 docs/接口与协议.md 第 4 节。
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) error {
-	sess, err := s.sessions.Get(r.PathValue("id"))
+	sess, err := s.sessionFor(r)
 	if err != nil {
 		return err
 	}
@@ -217,6 +238,10 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) error {
 				switch {
 				case ev.Data != nil:
 					if err := sendData(ev.Data); err != nil {
+						return
+					}
+				case ev.Notice != nil:
+					if err := sendJSON(map[string]any{"t": "notice", "text": *ev.Notice}); err != nil {
 						return
 					}
 				case ev.Exit != nil:

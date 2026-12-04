@@ -3,7 +3,9 @@ module github.com/xuebkgithub/webssh
 go 1.27.4
 
 require (
+	github.com/UserExistsError/conpty v0.1.4
 	github.com/coder/websocket v1.8.15
+	github.com/creack/pty v1.1.24
 	golang.org/x/crypto v0.59.0
 	tailscale.com v1.106.3
 )

@@ -165,6 +165,8 @@ export interface Status {
   serverUrl?: string
   lastSync?: string
   sessions?: number
+  // 这个浏览器能不能用本机终端（开关打开，并且是本机，或允许了局域网设备）。
+  localShell?: boolean
   loginRetryAfter?: number
   update?: UpdateInfo
 }
@@ -209,6 +211,8 @@ export interface SessionInfo {
   id: string
   assetId: string
   title: string
+  // 空是 SSH 资产，local 是本机终端，remote 是另一台 Agent 的终端（此时 path 是它的节点 ID）。
+  kind?: string
   path: string
   pathName?: string
   // 经出口节点时 Agent 之间的传输方式；via 是经 Tailscale 时此刻的实际路径（"p2p"、"derp:<区域>"、"peer-relay"）。
@@ -223,6 +227,11 @@ export interface SessionInfo {
   exitError?: string
 }
 
+export interface RemoteTerminal {
+  node: string
+  name: string
+}
+
 export interface Settings {
   lan: boolean
   port: number
@@ -232,6 +241,12 @@ export interface Settings {
   serverUrl: string
   email: string
   dataDir: string
+  localShell: boolean
+  localShellLan: boolean
+  // 允许本账号的其他 Agent 打开这台机器的终端。
+  remoteShell: boolean
+  // 本机终端的两个开关只能在 Agent 所在机器自己的浏览器里改。
+  localShellEditable: boolean
 }
 
 export class ApiError extends Error {
@@ -307,6 +322,13 @@ export const api = {
   relay: () => call<RelaySettings>('GET', '/relay'),
   saveRelay: (url: string, token: string | null, headers: Record<string, string> | null) =>
     call<{ relay: RelaySummary }>('PUT', '/relay', { url, token, headers }),
+  // 这个浏览器能打开的终端：本机的，以及在线并且允许了的其他 Agent。
+  terminals: (refresh = false) =>
+    call<{ local: boolean; remotes: RemoteTerminal[] }>('GET', `/terminals${refresh ? '?refresh=1' : ''}`),
+  openRemoteSession: (node: string, cols: number, rows: number) =>
+    call<{ session: SessionInfo }>('POST', '/sessions', { kind: 'remote', node, cols, rows }),
+  openLocalSession: (cols: number, rows: number) =>
+    call<{ session: SessionInfo }>('POST', '/sessions', { kind: 'local', cols, rows }),
   closeSession: (id: string) => call('DELETE', `/sessions/${id}`),
   settings: () => call<Settings>('GET', '/settings'),
   saveSettings: (s: Partial<Settings>) => call<Settings>('PUT', '/settings', s),

@@ -67,6 +67,7 @@ func LaunchdPlist(exe, dataDir string) string {
 	</array>
 	<key>RunAtLoad</key><true/>
 	<key>KeepAlive</key><true/>
+	<key>AbandonProcessGroup</key><true/>
 	<key>ProcessType</key><string>Background</string>
 	<key>StandardOutPath</key><string>` + log + `</string>
 	<key>StandardErrorPath</key><string>` + log + `</string>
@@ -86,6 +87,8 @@ Wants=network-online.target
 ExecStart=` + strconv.Quote(exe) + ` -data ` + strconv.Quote(dataDir) + `
 Restart=always
 RestartSec=2
+# 只结束主进程：会话进程留着，主进程重启后把终端会话接回来。
+KillMode=process
 
 [Install]
 WantedBy=default.target

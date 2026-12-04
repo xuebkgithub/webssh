@@ -43,6 +43,9 @@ type Store struct {
 	// MaxSize 和 Keep 控制文件轮转，在写第一条之前设置。
 	MaxSize int64
 	Keep    int
+	// Tap 不为 nil 时，每条 Info 及以上的日志都交给它一份。会话进程用它把日志转给主进程。
+	// 它在持锁时被调用，不能阻塞，也不能再写日志。
+	Tap func(Entry)
 
 	path    string
 	console io.Writer
@@ -128,6 +131,9 @@ func (s *Store) Add(t time.Time, level slog.Level, component, msg string) {
 	}
 	s.seq++
 	e := Entry{Seq: s.seq, Time: t, Level: name, Component: component, Msg: msg}
+	if s.Tap != nil && level >= slog.LevelInfo {
+		s.Tap(e)
+	}
 	if s.count < len(s.ring) {
 		s.ring[(s.start+s.count)%len(s.ring)] = e
 		s.count++
@@ -175,6 +181,19 @@ func (s *Store) Since(after int64, minLevel, component string) (entries []Entry,
 		entries = entries[len(entries)-MaxBatch:]
 	}
 	return entries, s.seq
+}
+
+// ParseLevel 把 Entry.Level 的写法还原成 slog 的级别。
+func ParseLevel(name string) slog.Level {
+	switch name {
+	case "debug":
+		return slog.LevelDebug
+	case "warn":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	}
+	return slog.LevelInfo
 }
 
 func levelName(l slog.Level) string {

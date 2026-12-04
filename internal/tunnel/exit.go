@@ -31,6 +31,11 @@ type Exit struct {
 	Log       *slog.Logger
 	// Busy 返回 true 时拒绝新的隧道（例如正在更新）。
 	Busy func() bool
+	// Proxy 把一条目标连接交给出口端的会话进程持有，这样隧道断开后可以续传。
+	// 为 nil 时本节点只提供版本 1 的隧道。
+	Proxy func(ctx context.Context, req ProxyRequest) (attach func(net.Conn), err error)
+	// Shell 报告本机现在是否允许其他 Agent 打开它的终端。为 nil 表示不允许。
+	Shell func() bool
 
 	mu           sync.Mutex
 	connected    bool
@@ -38,6 +43,19 @@ type Exit struct {
 	relayLatest  string
 	lastErr      string
 	tunnels      atomic.Int32
+}
+
+// ProxyRequest 是发起端要一条由会话进程持有的目标连接。
+type ProxyRequest struct {
+	// Resume 非空表示接回名为 Resume 的那条连接，其余字段不用。
+	Resume string
+	// Addr 是要连的目标地址。已经过禁止访问网段的检查。
+	Addr string
+	// Keep 是发起端不回来时保留连接的时长。
+	Keep time.Duration
+	// Shell 为 true 时不连目标地址，而是打开本机的终端，Cols 和 Rows 是窗口尺寸。
+	Shell      bool
+	Cols, Rows int
 }
 
 // ExitStatus 是出口节点的在线状态。Relay 模式下 Connected 表示控制连接在线，
@@ -202,9 +220,30 @@ func (e *Exit) serveConn(ctx context.Context, nc net.Conn) {
 	stop := context.AfterFunc(ctx, func() { nc.Close() })
 	defer stop()
 
+	// 先看发起端的版本，再回双方都支持的最高版本。
+	nc.SetDeadline(time.Now().Add(20 * time.Second))
+	peer, ok, wrapped, err := readVersionLine(nc)
+	if err != nil {
+		e.Log.Warn("隧道握手失败（对方没有发来版本）", "err", err)
+		return
+	}
+	nc = wrapped
+	own := ProtoVersion
+	if e.Proxy == nil {
+		own = 1
+	}
+	proto := own
+	if ok && peer < proto {
+		proto = peer
+	}
+	if !ok || proto < MinProto {
+		// 不认识的版本串：按最低版本应答，对方通不过认证就会被拒绝。
+		proto = MinProto
+	}
+
 	want := e.TunnelPub.Marshal()
 	cfg := &ssh.ServerConfig{
-		ServerVersion: versionPrefix + strconv.Itoa(ProtoVersion),
+		ServerVersion: versionPrefix + strconv.Itoa(proto),
 		MaxAuthTries:  2,
 		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
 			if bytes.Equal(key.Marshal(), want) {
@@ -214,7 +253,6 @@ func (e *Exit) serveConn(ctx context.Context, nc net.Conn) {
 		},
 	}
 	cfg.AddHostKey(e.HostKey)
-	nc.SetDeadline(time.Now().Add(20 * time.Second))
 	conn, chans, reqs, err := ssh.NewServerConn(nc, cfg)
 	if err != nil {
 		e.Log.Warn("隧道握手失败（对方没有通过认证）", "err", err)
@@ -224,22 +262,33 @@ func (e *Exit) serveConn(ctx context.Context, nc net.Conn) {
 	defer conn.Close()
 	e.tunnels.Add(1)
 	defer e.tunnels.Add(-1)
-	e.Log.Info("隧道已建立")
+	e.Log.Info("隧道已建立", "proto", proto)
 
-	// 只回应保活，拒绝端口监听等其余全局请求。
+	// 只回应保活和功能查询，拒绝端口监听等其余全局请求。
 	go func() {
 		for r := range reqs {
-			if r.WantReply {
-				r.Reply(r.Type == "keepalive@webssh", nil)
+			if !r.WantReply {
+				continue
 			}
+			if r.Type == capsRequest && proto >= 3 {
+				b, _ := json.Marshal(Caps{Shell: e.shellAllowed()})
+				r.Reply(true, b)
+				continue
+			}
+			r.Reply(r.Type == "keepalive@webssh", nil)
 		}
 	}()
 	for nc := range chans {
-		if nc.ChannelType() != "direct-tcpip" {
-			nc.Reject(ssh.Prohibited, "只允许 direct-tcpip")
-			continue
+		switch {
+		case nc.ChannelType() == "direct-tcpip":
+			go e.forward(nc)
+		case nc.ChannelType() == proxyChannel && proto >= 2:
+			go e.proxy(ctx, nc)
+		case nc.ChannelType() == shellChannel && proto >= 3:
+			go e.shell(ctx, nc)
+		default:
+			nc.Reject(ssh.Prohibited, "不支持的通道类型")
 		}
-		go e.forward(nc)
 	}
 	e.Log.Info("隧道已关闭")
 }
@@ -260,6 +309,72 @@ func (e *Exit) denied(host string) bool {
 		}
 	}
 	return false
+}
+
+func (e *Exit) shellAllowed() bool { return e.Proxy != nil && e.Shell != nil && e.Shell() }
+
+// shell 处理一个 shell@webssh 通道：对方要打开本机的终端。本机没有允许时拒绝。
+func (e *Exit) shell(ctx context.Context, nc ssh.NewChannel) {
+	var open shellOpen
+	if err := ssh.Unmarshal(nc.ExtraData(), &open); err != nil {
+		nc.Reject(ssh.ConnectionFailed, "请求格式错误")
+		return
+	}
+	if !e.shellAllowed() {
+		e.Log.Warn("拒绝了其他 Agent 打开本机终端的请求：本机没有允许")
+		nc.Reject(ssh.Prohibited, shellDisabled)
+		return
+	}
+	e.handOver(ctx, nc, ProxyRequest{Shell: true, Cols: int(open.Cols), Rows: int(open.Rows), Keep: time.Duration(open.KeepSeconds) * time.Second})
+}
+
+// proxy 处理一个 proxy@webssh 通道：目标连接由会话进程持有，这里只把通道交给它。
+func (e *Exit) proxy(ctx context.Context, nc ssh.NewChannel) {
+	var open proxyOpen
+	if err := ssh.Unmarshal(nc.ExtraData(), &open); err != nil {
+		nc.Reject(ssh.ConnectionFailed, "请求格式错误")
+		return
+	}
+	req := ProxyRequest{Resume: open.Resume, Keep: time.Duration(open.KeepSeconds) * time.Second}
+	if open.Resume == "" {
+		if open.Port == 0 || open.Port > 65535 {
+			nc.Reject(ssh.ConnectionFailed, "请求格式错误")
+			return
+		}
+		req.Addr = net.JoinHostPort(open.Host, strconv.Itoa(int(open.Port)))
+		if e.denied(open.Host) {
+			e.Log.Warn("拒绝替对方拨号：地址在禁止访问的网段里", "target", req.Addr)
+			nc.Reject(ssh.Prohibited, "这个出口节点禁止访问该地址")
+			return
+		}
+	}
+	e.handOver(ctx, nc, req)
+}
+
+// handOver 让会话进程准备好，然后接受通道并交给它。
+func (e *Exit) handOver(ctx context.Context, nc ssh.NewChannel, req ProxyRequest) {
+	attach, err := e.Proxy(ctx, req)
+	if err != nil {
+		var te *TargetError
+		reason := "出口节点内部错误"
+		switch {
+		case errors.Is(err, ErrResumeGone):
+			reason = resumeGone
+		case errors.As(err, &te):
+			reason = te.Reason
+		default:
+			e.Log.Warn("无法把连接交给会话进程", "target", req.Addr, "resume", req.Resume, "err", err)
+		}
+		nc.Reject(ssh.ConnectionFailed, reason)
+		return
+	}
+	ch, reqs, err := nc.Accept()
+	if err != nil {
+		attach(nil)
+		return
+	}
+	go ssh.DiscardRequests(reqs)
+	attach(chanConn{ch})
 }
 
 // forward 处理一个 direct-tcpip 通道：拨目标地址并双向转发。

@@ -26,6 +26,12 @@ type Config struct {
 	AutoLockMinutes    int  `json:"autoLockMinutes"`    // 0 表示不自动锁定
 	SessionKeepMinutes int  `json:"sessionKeepMinutes"` // 无人附着的会话保留多久
 	AutoUpdate         bool `json:"autoUpdate"`
+	// LocalShell 允许在界面里打开本机的 shell。默认关闭。
+	LocalShell bool `json:"localShell,omitempty"`
+	// LocalShellLAN 允许经局域网访问的浏览器也使用本机终端。默认关闭。
+	LocalShellLAN bool `json:"localShellLan,omitempty"`
+	// RemoteShell 允许本账号的其他 Agent 经隧道打开这台机器的 shell。默认关闭。
+	RemoteShell bool `json:"remoteShell,omitempty"`
 	// UpdateURL 是更新源；为空用默认的 GitHub Releases 地址。
 	UpdateURL string `json:"updateUrl,omitempty"`
 }

@@ -9,9 +9,8 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/crypto/ssh"
-
 	"github.com/xuebkgithub/webssh/internal/asset"
+	"github.com/xuebkgithub/webssh/internal/ipc"
 	"github.com/xuebkgithub/webssh/internal/node"
 	"github.com/xuebkgithub/webssh/internal/sshx"
 	"github.com/xuebkgithub/webssh/internal/tunnel"
@@ -93,7 +92,8 @@ type diagStep struct {
 }
 
 type connectResult struct {
-	client    *ssh.Client
+	// link 是持有这条连接的会话进程：已经登录到目标主机，还没有开终端。
+	link      *holderLink
 	presented string
 	node      string // 空表示直连
 	nodeName  string
@@ -104,7 +104,14 @@ type connectResult struct {
 // connectAsset 按 docs/架构方案.md 第 5 节的顺序选择路径并完成 SSH 登录。
 // wantPath 非空时只走指定的路径（"direct" 或节点 ID）。
 // 主机公钥校验总在发送凭据之前；认证失败立即停止，不换路径重试。
-func (s *Server) connectAsset(ctx context.Context, a asset.Asset, known, accept, wantPath string) (*connectResult, error) {
+// 连接由一个会话进程建立并持有，各条路径在同一个会话进程里依次尝试。
+func (s *Server) connectAsset(ctx context.Context, a asset.Asset, known, accept, wantPath string) (_ *connectResult, retErr error) {
+	var link *holderLink
+	defer func() {
+		if retErr != nil && link != nil {
+			link.Close()
+		}
+	}()
 	acc, accErr := s.account()
 	if acc == nil {
 		acc = &node.Account{}
@@ -160,20 +167,34 @@ func (s *Server) connectAsset(ctx context.Context, a asset.Asset, known, accept,
 		"candidates", strings.Join(candidates, ","), "firstTime", known == "")
 	try := func(nodeID string, timeout time.Duration) error {
 		started := time.Now()
-		var conn net.Conn
 		var err error
 		step := diagStep{Path: "direct", Name: "直连"}
-		if nodeID == "" {
-			conn, err = s.dialDirect(ctx, a.Addr(), timeout)
-		} else {
+		req := ipc.Msg{T: "connect", Addr: a.Addr(), TimeoutMs: int(timeout / time.Millisecond), User: a.Username, Password: a.Password,
+			PrivateKey: a.PrivateKey, Passphrase: a.Passphrase, KnownHostKey: known, AcceptFingerprint: accept}
+		if nodeID != "" {
 			step.Path, step.Name = nodeID, "经 "+nodeName(nodeID)
-			conn, err = s.dialer.Dial(ctx, nodeID, a.Addr())
+			// 到出口节点的流由主进程拨（Tailscale 节点和隧道都在主进程里），会话进程凭票来取。
+			// 出口节点支持时，目标连接由它那边的会话进程持有，隧道断了可以续传。
+			var conn net.Conn
+			keep := time.Duration(max(s.cfg.Get().SessionKeepMinutes, 1)) * time.Minute
+			if conn, req.Resumable, err = s.dialer.DialProxy(ctx, nodeID, a.Addr(), keep); err == nil {
+				req.Ticket, req.Node = s.putTicket(conn), nodeID
+			}
+		}
+		if err == nil && link == nil {
+			link, err = s.spawnHolder(ctx)
 		}
 		var presented string
-		var client *ssh.Client
 		if err == nil {
-			client, presented, err = sshx.Connect(ctx, conn, a.Addr(), sshx.Target{User: a.Username, Password: a.Password,
-				PrivateKey: a.PrivateKey, Passphrase: a.Passphrase, KnownHostKey: known, AcceptFingerprint: accept})
+			var reply ipc.Msg
+			if reply, err = link.request(ctx, req, "result"); err == nil {
+				presented = reply.Presented
+				if !reply.OK && reply.Err != nil {
+					err = reply.Err.Decode()
+				} else if !reply.OK {
+					err = errHolderLost
+				}
+			}
 		}
 		if err != nil {
 			e := s.toAPIError(err)
@@ -185,7 +206,7 @@ func (s *Server) connectAsset(ctx context.Context, a asset.Asset, known, accept,
 		step.OK, step.Message = true, "已连接"
 		res.steps = append(res.steps, step)
 		s.connLog.Info("连接成功", "asset", a.ID, "name", a.Name, "path", step.Path, "took", time.Since(started), "total", time.Since(began))
-		res.client, res.presented, res.node = client, presented, nodeID
+		res.link, res.presented, res.node = link, presented, nodeID
 		if nodeID != "" {
 			res.nodeName, res.transport = nodeName(nodeID), acc.Mode()
 		}

@@ -304,3 +304,75 @@ func TestReap(t *testing.T) {
 		t.Fatal("关闭后不应再附着")
 	}
 }
+
+// 会话进程和主进程之间断线后按偏移续传：不重复，也不多丢。
+func TestAttachFrom(t *testing.T) {
+	m := newMgr()
+	m.RingSize = 16
+	defer m.Shutdown()
+	f := newFake()
+	s := m.Add(f, Meta{})
+	f.pw.Write([]byte("0123456789"))
+	waitFor(t, func() bool { return f.consumed() == 10 })
+
+	sub, replay, base, err := s.AttachFrom(4)
+	if err != nil || string(replay) != "456789" || base != 4 {
+		t.Fatalf("从中间续传不对: %q base=%d %v", replay, base, err)
+	}
+	f.pw.Write([]byte("ab"))
+	if got := collect(t, sub, 2); string(got) != "ab" {
+		t.Fatalf("%q", got)
+	}
+	sub.Detach()
+
+	// 对方已经收到全部内容：没有可重放的。偏移比实际还大时按实际算。
+	for _, off := range []int64{12, 99} {
+		sub, replay, base, _ = s.AttachFrom(off)
+		if len(replay) != 0 || base != 12 {
+			t.Fatalf("偏移 %d: %q base=%d", off, replay, base)
+		}
+		sub.Detach()
+	}
+
+	// 要的那一段已被覆盖：base 大于请求的偏移，调用方由此知道中间丢了。
+	f.pw.Write([]byte("cdefghijkl"))
+	waitFor(t, func() bool { return f.consumed() == 22 })
+	sub, replay, base, _ = s.AttachFrom(2)
+	if string(replay) != "6789abcdefghijkl" || base != 6 || s.Total() != 22 {
+		t.Fatalf("覆盖后续传不对: %q base=%d total=%d", replay, base, s.Total())
+	}
+	sub.Detach()
+}
+
+// detachTerm 是由别的进程持有的终端：主进程退出时只断开，不结束它。
+type detachTerm struct {
+	*fakeTerm
+	detached chan struct{}
+}
+
+func (d *detachTerm) Detach() { close(d.detached) }
+
+func TestShutdownDetaches(t *testing.T) {
+	m := newMgr()
+	d := &detachTerm{fakeTerm: newFake(), detached: make(chan struct{})}
+	defer d.fakeTerm.Close()
+	m.Add(d, Meta{})
+	plain := newFake()
+	m.Add(plain, Meta{})
+	m.Shutdown()
+	select {
+	case <-d.detached:
+	case <-time.After(time.Second):
+		t.Fatal("没有调用 Detach")
+	}
+	select {
+	case <-d.closed:
+		t.Fatal("由别的进程持有的终端被结束了")
+	default:
+	}
+	select {
+	case <-plain.closed:
+	case <-time.After(time.Second):
+		t.Fatal("普通终端没有被结束")
+	}
+}

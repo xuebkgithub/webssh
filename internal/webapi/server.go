@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/xuebkgithub/webssh/internal/config"
+	"github.com/xuebkgithub/webssh/internal/ipc"
 	"github.com/xuebkgithub/webssh/internal/logx"
 	"github.com/xuebkgithub/webssh/internal/node"
 	"github.com/xuebkgithub/webssh/internal/session"
@@ -53,6 +54,9 @@ type Server struct {
 	Updater Updater
 	// Logs 是界面读取日志的来源；为 nil 时日志接口返回空。
 	Logs *logx.Store
+	// SpawnSession 启动一个独立的会话进程。为 nil 时会话进程的代码在本进程里运行，
+	// 会话不能在主进程重启后存活（测试和开发时如此）。
+	SpawnSession func(ipc.Launch) error
 
 	cfg      *config.Store
 	sessions *session.Manager
@@ -61,16 +65,24 @@ type Server struct {
 	authLog  *slog.Logger
 	vaultLog *slog.Logger
 	connLog  *slog.Logger
-	hostKeys *pendingHostKeys
-	node     *node.Manager  // 本机作为出口节点
-	dialer   *tunnel.Dialer // 经出口节点拨号
-	tailnet  tailnet        // 内嵌的 Tailscale 节点
+	sessLog  *slog.Logger
+	internal internalState
+	// holdCtx 结束时，在本进程里运行的会话进程代码随之停止。
+	holdCtx    context.Context
+	holdCancel context.CancelFunc
+	hostKeys   *pendingHostKeys
+	node       *node.Manager  // 本机作为出口节点
+	dialer     *tunnel.Dialer // 经出口节点拨号
+	tailnet    tailnet        // 内嵌的 Tailscale 节点
 	// tailAddrs 记住拨过的出口节点的 tailnet 地址，保险库锁定后仍能查询会话的路径。
 	tailAddrs sync.Map
 	paths     *pathCache
+	caps      capsCache // 各节点允许的可选功能
 	relay     relayState
 	// dialDirect 是直连拨号，测试里替换它来模拟“连不上”或“同一地址上是另一台主机”。
 	dialDirect func(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error)
+	// fromThisMachine 判断请求是否来自本机的浏览器，测试里替换它来模拟局域网访问。
+	fromThisMachine func(r *http.Request) bool
 
 	mu           sync.Mutex
 	vault        *vault.Vault
@@ -87,6 +99,7 @@ func New(cfg *config.Store, static fs.FS, log *slog.Logger) *Server {
 	s := &Server{
 		cfg: cfg, static: static, log: logx.Component(log, "web"),
 		authLog: logx.Component(log, "auth"), vaultLog: logx.Component(log, "vault"), connLog: logx.Component(log, "connect"),
+		sessLog:     logx.Component(log, "session"),
 		webSessions: map[string]time.Time{}, streams: map[*stream]struct{}{},
 		lastActivity: time.Now(), stop: make(chan struct{}),
 		hostKeys: newPendingHostKeys(cfg.Path("pending-hostkeys.json")),
@@ -94,13 +107,17 @@ func New(cfg *config.Store, static fs.FS, log *slog.Logger) *Server {
 	s.sessions = session.NewManager(func() time.Duration {
 		return time.Duration(max(cfg.Get().SessionKeepMinutes, 1)) * time.Minute
 	})
-	s.sessions.Log = logx.Component(log, "session")
+	s.holdCtx, s.holdCancel = context.WithCancel(context.Background())
+	s.sessions.Log = s.sessLog
 	s.node = node.Open(cfg.Path("node.json"), logx.Component(log, "node"))
 	s.node.Busy = func() bool { return s.Busy != nil && s.Busy() }
+	s.node.Proxy = s.exitProxy
+	s.node.Shell = func() bool { return s.cfg.Get().RemoteShell }
 	s.setTailnet(tsnode.Open(cfg.Path("tailscale"), logx.Component(log, "tailscale")))
 	s.dialer = &tunnel.Dialer{Transport: s.dialNode, TunnelKey: s.tunnelSigner, NodeKey: s.nodeHostKey, Log: logx.Component(log, "tunnel")}
 	s.paths = newPathCache()
 	s.dialDirect = sshx.DialTCP
+	s.fromThisMachine = fromLoopback
 	s.openVault()
 	go s.background()
 	return s
@@ -126,7 +143,10 @@ func (s *Server) Close() {
 	default:
 	}
 	close(s.stop)
+	// 会话进程里的终端不结束，只断开联系，留给下一次启动的主进程接回。
 	s.sessions.Shutdown()
+	s.closeInternal()
+	s.holdCancel()
 	s.dialer.Close()
 	s.node.Close()
 	s.tailnet.Close()
@@ -255,6 +275,7 @@ func (s *Server) Handler() http.Handler {
 	api("POST /sessions", true, s.handleCreateSession)
 	api("DELETE /sessions/{id}", true, s.handleCloseSession)
 	api("GET /sessions/{id}/stream", true, s.handleStream)
+	api("GET /terminals", true, s.handleListTerminals)
 	api("GET /nodes", true, s.handleListNodes)
 	api("POST /nodes/enroll", true, s.handleEnrollNode)
 	api("DELETE /nodes/{id}", true, s.handleDeleteNode)
