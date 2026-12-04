@@ -1,12 +1,17 @@
 name: CI
 
+# 只在合并请求和手动触发时运行。推送到 main 不触发任何构建；
+# 发布由版本标签触发，见 release.yml（那里会完整地测一遍）。
 on:
-  push:
-    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -38,4 +43,5 @@ jobs:
           cache-dependency-path: web/pnpm-lock.yaml
       - run: make web
       - run: make test
-      - run: make cross VERSION=0.0.0
+      # 只确认各个系统都编得过，每个系统编一种架构就够了。
+      - run: make cross VERSION=0.0.0 PLATFORMS="darwin/arm64 linux/amd64 windows/amd64"

@@ -3,7 +3,7 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null | sed "s/^v/
 LDFLAGS := -s -w -X main.version=$(VERSION)
 PLATFORMS := darwin/amd64 darwin/arm64 linux/amd64 linux/arm64 windows/amd64 windows/arm64
 
-.PHONY: all web agent relay relay-image test cross clean
+.PHONY: all web agent relay relay-image relay-cross test cross clean
 
 all: web agent relay
 
@@ -34,6 +34,14 @@ cross:
 		echo "building $$os/$$arch"; \
 		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build -trimpath -ldflags '$(LDFLAGS)' \
 			-o dist/webssh-agent-$$os-$$arch$$ext ./cmd/agent || exit 1; \
+	done
+
+# 两种架构的 Linux 版 Relay，发布流程用它们直接装镜像（docker build --build-arg BIN=prebuilt）。
+relay-cross:
+	@for arch in amd64 arm64; do \
+		echo "building relay linux/$$arch"; \
+		CGO_ENABLED=0 GOOS=linux GOARCH=$$arch go build -trimpath -ldflags '$(LDFLAGS)' \
+			-o dist/relay/webssh-relay-linux-$$arch ./cmd/relay || exit 1; \
 	done
 
 clean:

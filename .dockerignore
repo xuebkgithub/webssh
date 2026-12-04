@@ -4,3 +4,5 @@
 !go.sum
 !cmd/relay
 !internal
+# 发布流程里事先编好的 Relay（make relay-cross）。
+!dist/relay

@@ -1,42 +1,82 @@
 name: Release
 
-# 打 v主.次.修订 的标签时发布：六个平台的 Agent、版本清单和签名。
-# 需要仓库的加密变量 WEBSSH_RELEASE_KEY（cmd/release keygen 生成的私钥）。
+# 打 v主.次.修订 的标签时发布。所有事情在一个任务、一台机器上做完，为的是少占用 CI 时长：
+# 环境只准备一次，测试只跑一遍，测试和各平台的编译共用同一份 Go 编译缓存。
+# 顺序：前端 → 测试 → 编译 Agent 和 Relay → 签名清单 → 推送 Relay 镜像 → 发布到 GitHub Releases。
+# 需要仓库的加密变量 WEBSSH_RELEASE_KEY（cmd/release keygen 生成的私钥）；镜像用 CI 自带的仓库令牌。
+#
+# 跨次运行的缓存不开：标签上存的缓存别的标签读不到，只会白花保存的时间。
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
 
 permissions:
   contents: write
+  packages: write
 
 jobs:
   release:
     runs-on: ubuntu-latest
+    services:
+      # 集成测试用的临时 Vaultwarden，数据不落盘。
+      vaultwarden:
+        image: vaultwarden/server:latest
+        ports: ["18480:80"]
+        env:
+          SIGNUPS_ALLOWED: "true"
+          I_REALLY_WANT_VOLATILE_STORAGE: "true"
+          LOGIN_RATELIMIT_MAX_BURST: "1000"
+          LOGIN_RATELIMIT_SECONDS: "1"
+    env:
+      WEBSSH_LOCAL_VW_URL: http://127.0.0.1:18480
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache: false
       - uses: pnpm/action-setup@v4
         with:
           version: 10
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: pnpm
-          cache-dependency-path: web/pnpm-lock.yaml
-      - name: 版本号
-        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+      - name: 版本号与标签
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+          echo "MINOR=${v%.*}" >> "$GITHUB_ENV"
       - run: make web
       - run: go vet ./... && go test ./...
-      - run: make cross VERSION="$VERSION"
+      - run: make cross relay-cross VERSION="$VERSION"
       - name: 生成并签名版本清单
         env:
           WEBSSH_RELEASE_KEY: ${{ secrets.WEBSSH_RELEASE_KEY }}
         run: go run ./cmd/release manifest -version "$VERSION" -dir dist 2> sign.err || { cat sign.err; exit 1; }
       - name: 私钥与内置公钥必须匹配
         run: "! grep -q '警告' sign.err"
+      # 镜像直接装进上面编好的 Relay，不在 Docker 里再编译一遍。
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          build-args: BIN=prebuilt
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/xuebkgithub/webssh-relay:latest
+            ghcr.io/xuebkgithub/webssh-relay:${{ env.VERSION }}
+            ghcr.io/xuebkgithub/webssh-relay:${{ env.MINOR }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/xuebkgithub/webssh
+            org.opencontainers.image.version=${{ env.VERSION }}
+      # 最后才发布：Agent 的自动更新认的是这一步，前面任何一步失败都不会有新版本出去。
       - name: 发布
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" dist/webssh-agent-* dist/manifest.json dist/manifest.json.sig --title "$GITHUB_REF_NAME" --generate-notes
