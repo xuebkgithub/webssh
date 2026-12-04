@@ -5,6 +5,7 @@ export interface ConfirmOptions {
   title: string
   content?: string
   confirmText?: string
+  cancelText?: string
   danger?: boolean
 }
 
@@ -23,7 +24,7 @@ export function useConfirm() {
         title: opts.title,
         content: opts.content,
         positiveText: opts.confirmText ?? '确定',
-        negativeText: '取消',
+        negativeText: opts.cancelText ?? '取消',
         positiveButtonProps: { type: opts.danger ? 'error' : 'primary' },
         onPositiveClick: () => done(true),
         onNegativeClick: () => done(false),

@@ -1,50 +1,61 @@
 package webapi
 
 import (
-	"context"
+	"errors"
 	"net/http"
-	"time"
+	"strconv"
+
+	"github.com/xuebkgithub/webssh/internal/update"
 )
 
 var errNoUpdater = &apiError{Status: http.StatusNotImplemented, Code: "UPDATE_UNAVAILABLE", Message: "这个构建不支持更新"}
 
-// handleUpdateCheck 立即检查更新；有新版本就顺便下载并校验好。
-func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) error {
+// startUpdateTask 在后台开始一个更新任务并立即返回。进度和日志用 GET /update 取。
+func (s *Server) startUpdateTask(w http.ResponseWriter, kind string) error {
 	if s.Updater == nil {
 		return errNoUpdater
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
-	defer cancel()
-	info, err := s.Updater.Check(ctx)
-	if err != nil {
-		return &apiError{Status: http.StatusBadGateway, Code: "UPDATE_FAILED", Message: err.Error()}
+	switch err := s.Updater.Start(kind); {
+	case errors.Is(err, update.ErrBusy):
+		return &apiError{Status: http.StatusConflict, Code: "UPDATE_BUSY", Message: "已有更新任务在执行"}
+	case errors.Is(err, update.ErrNotStaged):
+		return badRequest("没有已下载的新版本，请先检查更新")
+	case err != nil:
+		return err
 	}
-	if info.Available {
-		if err := s.Updater.Download(ctx); err != nil {
-			return &apiError{Status: http.StatusBadGateway, Code: "UPDATE_FAILED", Message: err.Error()}
-		}
-	}
-	writeJSON(w, http.StatusOK, s.Updater.Info())
+	writeJSON(w, http.StatusAccepted, s.Updater.Snapshot(0))
 	return nil
 }
 
-// handleUpdateApply 立即安装已下载的版本并重启。所有终端会话会断开。
+// handleUpdateCheck 开始检查更新；有新版本就接着下载并校验好。
+func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) error {
+	return s.startUpdateTask(w, update.TaskCheck)
+}
+
+// handleUpdateApply 开始安装已下载的版本，装好后重启。所有终端会话会断开。
 func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) error {
+	return s.startUpdateTask(w, update.TaskInstall)
+}
+
+// handleUpdateCancel 取消正在执行的任务。开始改动程序文件之后不能取消。
+func (s *Server) handleUpdateCancel(w http.ResponseWriter, r *http.Request) error {
 	if s.Updater == nil {
 		return errNoUpdater
 	}
-	if !s.Updater.Info().Staged {
-		return badRequest("没有已下载的新版本，请先检查更新")
+	if err := s.Updater.Cancel(); err != nil {
+		return &apiError{Status: http.StatusConflict, Code: "UPDATE_NOT_CANCELABLE", Message: "当前没有可以取消的任务"}
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true})
-	// 等响应发完再替换进程。失败原因会出现在状态里的 update.error。
-	go func() {
-		time.Sleep(300 * time.Millisecond)
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cancel()
-		if err := s.Updater.Apply(ctx); err != nil {
-			s.log.Error("安装更新失败", "err", err)
-		}
-	}()
+	writeJSON(w, http.StatusAccepted, s.Updater.Snapshot(0))
+	return nil
+}
+
+// handleGetUpdate 返回更新状态和任务。after 是界面已经拿到的最后一条日志的序号，
+// 只返回它之后的日志；不带就返回全部。
+func (s *Server) handleGetUpdate(w http.ResponseWriter, r *http.Request) error {
+	if s.Updater == nil {
+		return errNoUpdater
+	}
+	after, _ := strconv.Atoi(r.URL.Query().Get("after"))
+	writeJSON(w, http.StatusOK, s.Updater.Snapshot(after))
 	return nil
 }

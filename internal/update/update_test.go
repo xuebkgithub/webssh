@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // fixture 是一个假的更新源和一个假的"正在运行的程序"。
@@ -24,6 +25,8 @@ type fixture struct {
 	u        *Updater
 	restarts int
 	selfTest error
+	// gate 不为空时，程序文件只发出一半，等它关闭后才发完。
+	gate chan struct{}
 }
 
 func newFixture(t *testing.T, current string) *fixture {
@@ -36,9 +39,21 @@ func newFixture(t *testing.T, current string) *fixture {
 			http.NotFound(w, r)
 			return
 		}
+		if f.gate != nil && r.URL.Path == "/"+LocalAssetName() {
+			w.Write(b[:len(b)/2])
+			w.(http.Flusher).Flush()
+			select {
+			case <-f.gate:
+			case <-r.Context().Done():
+				return
+			}
+			b = b[len(b)/2:]
+		}
 		w.Write(b)
 	}))
 	t.Cleanup(srv.Close)
+	// 先于关服务器执行：不管测试怎么结束，都放开还卡在半路的下载。
+	t.Cleanup(func() { f.u.Cancel(); f.u.Wait() })
 	dir := t.TempDir()
 	exe := filepath.Join(dir, "bin", "agent")
 	os.MkdirAll(filepath.Dir(exe), 0o755)
@@ -241,4 +256,200 @@ func TestRollbackAfterCrashLoop(t *testing.T) {
 	if info.Available || info.RolledBack != "1.1.0" {
 		t.Fatalf("%+v", info)
 	}
+}
+
+// waitTask 等任务满足条件，返回当时的任务（带全部日志）。
+func (f *fixture) waitTask(ok func(*Task) bool) *Task {
+	f.t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if t := f.u.Snapshot(0).Task; t != nil && ok(t) {
+			return t
+		}
+	}
+	f.t.Fatalf("等不到预期的任务状态: %+v", f.u.Snapshot(0).Task)
+	return nil
+}
+
+// reopen 模拟进程重启：同一个数据目录和程序文件，换一个更新器。
+func (f *fixture) reopen(current string) {
+	old := f.u
+	f.u = &Updater{Current: current, BaseURL: old.BaseURL, DataDir: old.DataDir, Pub: old.Pub, HTTP: old.HTTP,
+		ExePath: old.ExePath, Restart: old.Restart, SelfTest: old.SelfTest}
+}
+
+// 检查任务：进度来自真实的下载字节数，日志按序号增量读取，结束后新版本待安装。
+func TestTaskCheckProgressAndLogs(t *testing.T) {
+	f := newFixture(t, "1.0.0")
+	f.publish("1.1.0")
+	f.gate = make(chan struct{})
+	if err := f.u.Start(TaskCheck); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.u.Start(TaskCheck); !errors.Is(err, ErrBusy) {
+		t.Fatalf("同时只能有一个任务，得到 %v", err)
+	}
+	mid := f.waitTask(func(k *Task) bool { return k.Phase == PhaseDownload && k.BytesDone > 0 })
+	if mid.State != StateRunning || mid.To != "1.1.0" || !mid.Cancelable || mid.Percent == nil || *mid.Percent <= 0 || *mid.Percent >= 100 {
+		t.Fatalf("下载到一半的任务不对: %+v", mid)
+	}
+	if f.u.Info().Task.Logs != nil {
+		t.Fatal("状态里的任务不带日志")
+	}
+	close(f.gate)
+	f.u.Wait()
+	done := f.u.Snapshot(0).Task
+	if done.State != StateSucceeded || done.Percent == nil || *done.Percent != 100 || done.EndedAt.IsZero() || !f.u.Info().Staged {
+		t.Fatalf("%+v", done)
+	}
+	for i, e := range done.Logs {
+		if e.Seq != i+1 || e.Time.IsZero() || e.Msg == "" {
+			t.Fatalf("日志序号应连续: %+v", done.Logs)
+		}
+	}
+	rest := f.u.Snapshot(mid.LastSeq).Task.Logs
+	if len(rest) != done.LastSeq-mid.LastSeq || rest[0].Seq != mid.LastSeq+1 {
+		t.Fatalf("增量日志不对: 从 %d 起得到 %+v", mid.LastSeq, rest)
+	}
+
+	// 已是最新版本时任务直接成功，没有可算的下载进度以外的东西。
+	f = newFixture(t, "1.1.0")
+	f.publish("1.1.0")
+	f.u.Start(TaskCheck)
+	f.u.Wait()
+	if k := f.u.Snapshot(0).Task; k.State != StateSucceeded || k.To != "" || f.u.Info().Staged {
+		t.Fatalf("%+v", k)
+	}
+	if err := f.u.Start(TaskInstall); !errors.Is(err, ErrNotStaged) {
+		t.Fatalf("没有下载好的版本不能安装，得到 %v", err)
+	}
+}
+
+// 取消：下载中途取消不留下任何东西，也不算出错；之后可以重试。
+func TestTaskCancelAndRetry(t *testing.T) {
+	f := newFixture(t, "1.0.0")
+	f.publish("1.1.0")
+	f.gate = make(chan struct{})
+	if err := f.u.Cancel(); !errors.Is(err, ErrNotCancelable) {
+		t.Fatalf("没有任务时取消应报错，得到 %v", err)
+	}
+	f.u.Start(TaskCheck)
+	f.waitTask(func(k *Task) bool { return k.Phase == PhaseDownload && k.BytesDone > 0 })
+	if err := f.u.Cancel(); err != nil {
+		t.Fatal(err)
+	}
+	f.u.Wait()
+	info := f.u.Snapshot(0)
+	if info.Task.State != StateCanceled || info.Task.Cancelable || info.Staged || info.Error != "" {
+		t.Fatalf("%+v %+v", info, info.Task)
+	}
+	if _, err := os.Stat(filepath.Join(f.u.DataDir, "update")); !os.IsNotExist(err) {
+		t.Fatal("取消后不应留下下载的文件")
+	}
+	close(f.gate)
+	first := info.Task.ID
+	if err := f.u.Start(TaskCheck); err != nil {
+		t.Fatal(err)
+	}
+	f.u.Wait()
+	if k := f.u.Snapshot(0).Task; k.ID == first || k.State != StateSucceeded || !f.u.Info().Staged {
+		t.Fatalf("重试应成功: %+v", k)
+	}
+}
+
+// 自检被取消打断时，不能把这个版本记成坏版本。
+func TestTaskCancelDuringSelfTest(t *testing.T) {
+	f := newFixture(t, "1.0.0")
+	f.publish("1.1.0")
+	f.u.Start(TaskCheck)
+	f.u.Wait()
+	f.u.SelfTest = func(ctx context.Context, _, _ string) error { <-ctx.Done(); return ctx.Err() }
+	f.u.Start(TaskInstall)
+	f.waitTask(func(k *Task) bool { return k.Phase == PhaseSelfTest && k.LastSeq > 0 })
+	if err := f.u.Cancel(); err != nil {
+		t.Fatal(err)
+	}
+	f.u.Wait()
+	if k := f.u.Snapshot(0).Task; k.State != StateCanceled || f.exe() != "binary 1.0.0" || f.restarts != 0 {
+		t.Fatalf("%+v", k)
+	}
+	if !f.u.Info().Staged || len(f.u.loadState().Bad) != 0 {
+		t.Fatal("取消后新版本应仍待安装，且不进坏版本名单")
+	}
+}
+
+// 安装任务跨一次重启：重启后的进程接着同一个任务，历史日志都在，确认健康后才算成功。
+func TestTaskInstallAcrossRestart(t *testing.T) {
+	f := newFixture(t, "1.0.0")
+	f.publish("1.1.0")
+	f.u.Start(TaskCheck)
+	f.u.Wait()
+	if err := f.u.Start(TaskInstall); err != nil {
+		t.Fatal(err)
+	}
+	f.u.Wait()
+	before := f.u.Snapshot(0).Task
+	if before.State != StateRunning || before.Phase != PhaseRestart || before.Cancelable || before.Percent != nil || f.restarts != 1 {
+		t.Fatalf("%+v", before)
+	}
+	if err := f.u.Cancel(); !errors.Is(err, ErrNotCancelable) {
+		t.Fatal("开始改动程序之后不能取消")
+	}
+
+	f.reopen("1.1.0")
+	if err := f.u.Startup(); err != nil {
+		t.Fatal(err)
+	}
+	k := f.u.Snapshot(0).Task
+	if k.ID != before.ID || k.State != StateRunning || k.Phase != PhaseConfirm || len(k.Logs) != before.LastSeq+1 {
+		t.Fatalf("重启后应接着原来的任务: %+v", k)
+	}
+	if err := f.u.Start(TaskCheck); !errors.Is(err, ErrBusy) {
+		t.Fatal("确认健康之前不能开始新任务")
+	}
+	f.u.Confirm()
+	if k = f.u.Snapshot(0).Task; k.State != StateSucceeded || k.From != "1.0.0" || k.To != "1.1.0" {
+		t.Fatalf("%+v", k)
+	}
+}
+
+// 回滚：新版本反复起不来，任务以失败结束，回到旧版本后还能看到原因。
+func TestTaskFailsOnRollback(t *testing.T) {
+	f := newFixture(t, "1.0.0")
+	f.publish("1.1.0")
+	f.u.Start(TaskCheck)
+	f.u.Wait()
+	f.u.Start(TaskInstall)
+	f.u.Wait()
+	for i := 0; i <= maxStartAttempts; i++ {
+		f.reopen("1.1.0")
+		if err := f.u.Startup(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.reopen("1.0.0")
+	f.u.Startup()
+	k := f.u.Snapshot(0).Task
+	if k.State != StateFailed || !strings.Contains(k.Error, "回滚") || f.exe() != "binary 1.0.0" {
+		t.Fatalf("%+v", k)
+	}
+	if last := k.Logs[len(k.Logs)-1]; last.Level != LevelError {
+		t.Fatalf("最后一条应是错误日志: %+v", last)
+	}
+}
+
+// 进程在下载途中退出：重新启动后任务标成失败，可以重试。
+func TestTaskInterruptedByExit(t *testing.T) {
+	f := newFixture(t, "1.0.0")
+	f.publish("1.1.0")
+	f.gate = make(chan struct{})
+	f.u.Start(TaskCheck)
+	f.waitTask(func(k *Task) bool { return k.Phase == PhaseDownload && k.BytesDone > 0 })
+	old := f.u
+	f.reopen("1.0.0")
+	f.u.Startup()
+	if k := f.u.Snapshot(0).Task; k.State != StateFailed {
+		t.Fatalf("%+v", k)
+	}
+	old.Cancel()
+	old.Wait()
 }

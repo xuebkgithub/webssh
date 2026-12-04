@@ -259,29 +259,40 @@ func updateLoop(upd *update.Updater, cfg *config.Store, api *webapi.Server, log 
 	for {
 		// 开发构建没有正式版本号，不参与自动更新。
 		if cfg.Get().AutoUpdate && update.IsRelease(version) {
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
-			info, err := upd.Check(ctx)
-			switch {
-			case err != nil:
-				log.Warn("检查更新失败", "err", err)
-			case info.Available:
-				if err := upd.Download(ctx); err != nil {
-					log.Warn("下载更新失败", "version", info.Latest, "err", err)
-				} else if api.Sessions().Active() == 0 && api.ActiveTunnels() == 0 {
-					log.Info("安装更新并重启", "from", version, "to", info.Latest)
-					if err := upd.Apply(ctx); err != nil {
-						log.Error("安装更新失败", "err", err)
-					}
-				} else {
-					log.Info("新版本已下载，有活动会话或中继隧道，等待用户确认", "version", info.Latest)
-				}
-			}
-			cancel()
+			autoUpdate(upd, api, log)
 		}
 		select {
 		case <-stop:
 			return
 		case <-t.C:
+		}
+	}
+}
+
+// autoUpdate 走一遍自动更新。它和界面上手动点的是同一套任务，进度和日志在界面里一样看得到；
+// 用户正好在手动更新时这一轮就跳过。
+func autoUpdate(upd *update.Updater, api *webapi.Server, log *slog.Logger) {
+	if err := upd.Start(update.TaskCheck); err != nil {
+		log.Info("跳过这一轮自动更新", "reason", err)
+		return
+	}
+	upd.Wait()
+	info := upd.Info()
+	switch {
+	case info.Task != nil && info.Task.State == update.StateFailed:
+		log.Warn("检查或下载更新失败", "err", info.Task.Error)
+	case !info.Staged:
+	case api.Sessions().Active() > 0 || api.ActiveTunnels() > 0:
+		log.Info("新版本已下载，有活动会话或中继隧道，等待用户确认", "version", info.Latest)
+	default:
+		log.Info("安装更新并重启", "from", version, "to", info.Latest)
+		if err := upd.Start(update.TaskInstall); err != nil {
+			log.Error("安装更新失败", "err", err)
+			return
+		}
+		upd.Wait()
+		if t := upd.Info().Task; t != nil && t.State == update.StateFailed {
+			log.Error("安装更新失败", "err", t.Error)
 		}
 	}
 }

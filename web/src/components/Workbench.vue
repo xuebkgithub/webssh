@@ -9,7 +9,6 @@ import {
   FolderPlus,
   LoaderCircle,
   Lock,
-  Network,
   PanelLeft,
   Pencil,
   Play,
@@ -24,12 +23,12 @@ import {
 } from '@lucide/vue'
 import { api, ApiError, type Asset, type ConnectStep, type Folder, type NodeInfo, type PathChoice, type Status } from '../api'
 import { useConfirm } from '../ui'
+import { noticeUpdate, resetUpdate, setUpdateAuthLost, updateOffline, updateTask } from '../updateTask'
 import AppLogo from './AppLogo.vue'
 import AssetDialog from './AssetDialog.vue'
 import IconBtn from './IconBtn.vue'
 import LoginForm from './LoginForm.vue'
-import NodesDialog from './NodesDialog.vue'
-import SettingsDialog from './SettingsDialog.vue'
+import SettingsDialog, { type SettingsSection } from './SettingsDialog.vue'
 import TerminalPane, { type PaneState } from './TerminalPane.vue'
 
 const props = defineProps<{ status: Status; unreachable: boolean }>()
@@ -62,8 +61,8 @@ const syncing = ref(false)
 const stage = ref<HTMLElement>()
 
 const editing = ref<Asset | null | undefined>(undefined) // undefined 关闭，null 新建
-const showSettings = ref(false)
-const showNodes = ref(false)
+// 设置对话框：null 为关闭，否则是打开时显示的分类。
+const settingsSection = ref<SettingsSection | null>(null)
 const nodes = ref<NodeInfo[]>([])
 const hostKeyPrompt = ref<{
   asset: Asset
@@ -202,6 +201,42 @@ function groupMenu(ev: MouseEvent, g: { id: string; name: string }) {
     { key: 'delete', label: '删除分组', icon: Trash, action: () => removeFolder(g.id, g.name), disabled: off, danger: true },
   ])
 }
+
+// ---- 更新任务 ----
+
+// 任务在 Agent 后台执行。设置对话框关着的时候（最小化），进度显示在状态栏，点一下回到更新页面。
+watch(() => props.status.update, noticeUpdate, { immediate: true })
+setUpdateAuthLost(() => emit('refresh'))
+onBeforeUnmount(() => {
+  setUpdateAuthLost(null)
+  resetUpdate()
+})
+
+const SEEN_KEY = 'webssh.updateTaskSeen'
+const seenTask = ref(readStore(SEEN_KEY) ?? '')
+// 安装任务的结果要让用户看到一次：之后打开过设置就算看过。
+watch([settingsSection, () => updateTask.value?.id, () => updateTask.value?.state], () => {
+  const t = updateTask.value
+  if (settingsSection.value && t && t.state !== 'running' && seenTask.value !== t.id) {
+    seenTask.value = t.id
+    writeStore(SEEN_KEY, t.id)
+  }
+})
+
+const taskChip = computed<{ text: string; cls: string; busy: boolean; title: string } | null>(() => {
+  const t = updateTask.value
+  if (!t) return null
+  if (t.state === 'running') {
+    const title = '更新任务在后台执行，点击查看进度和日志'
+    if (updateOffline.value) return { text: 'Agent 正在重启…', cls: 'upd', busy: true, title }
+    if (t.percent !== undefined) return { text: `正在下载 ${t.to ?? ''} ${Math.floor(t.percent)}%`, cls: 'upd', busy: true, title }
+    return { text: t.kind === 'install' ? `正在安装 ${t.to ?? ''}` : '正在检查更新', cls: 'upd', busy: true, title }
+  }
+  if (t.kind !== 'install' || seenTask.value === t.id) return null
+  if (t.state === 'succeeded') return { text: `已更新到 ${t.to}`, cls: 'ok', busy: false, title: '点击查看日志' }
+  if (t.state === 'failed') return { text: '更新失败', cls: 'bad', busy: false, title: t.error ?? '' }
+  return null
+})
 
 // ---- 数据 ----
 
@@ -553,8 +588,7 @@ const liveAssets = computed(() => new Set(tabs.value.filter((t) => t.state === '
           <IconBtn label="从 Vaultwarden 同步" :disabled="syncing || !status.unlocked" @click="sync">
             <RefreshCw :size="16" :class="{ spin: syncing }" />
           </IconBtn>
-          <IconBtn label="出口节点与 Relay" :disabled="!status.unlocked" @click="showNodes = true"><Network :size="16" /></IconBtn>
-          <IconBtn label="设置" @click="showSettings = true"><Settings :size="16" /></IconBtn>
+          <IconBtn label="设置" @click="settingsSection = 'appearance'"><Settings :size="16" /></IconBtn>
           <IconBtn label="锁定保险库" @click="lock"><Lock :size="16" /></IconBtn>
         </header>
         <div class="tools">
@@ -687,16 +721,21 @@ const liveAssets = computed(() => new Set(tabs.value.filter((t) => t.state === '
       <footer class="statusbar">
         <span class="item"><span class="dot" :class="status.online ? 'ok' : 'warn'" />{{ status.online ? '在线' : '离线（只读）' }}</span>
         <span class="item">上次同步 {{ lastSync }}</span>
-        <a v-if="relayHint" href="#" class="item" :title="relayHint.title" @click.prevent="showNodes = true">
+        <a v-if="relayHint" href="#" class="item" :title="relayHint.title" @click.prevent="settingsSection = 'nodes'">
           <span class="dot" :class="relayHint.cls" />{{ relayHint.text }}
         </a>
-        <a v-if="status.relay?.updateAvailable" href="#" class="item upd" @click.prevent="showNodes = true">
+        <a v-if="status.relay?.updateAvailable" href="#" class="item upd" @click.prevent="settingsSection = 'nodes'">
           <CircleArrowUp :size="13" />Relay 有新版本 {{ status.relay.latest }}
         </a>
         <span v-if="unreachable" class="item bad"><span class="dot bad" />连不上 Agent</span>
         <span class="spacer" />
         <span v-if="status.lan" class="item lan">局域网访问已打开</span>
-        <a v-if="status.update?.available" href="#" class="item upd" @click.prevent="showSettings = true">
+        <a v-if="taskChip" href="#" class="item" :class="taskChip.cls" :title="taskChip.title" @click.prevent="settingsSection = 'update'">
+          <LoaderCircle v-if="taskChip.busy" :size="13" class="spin" />
+          <component :is="taskChip.cls === 'bad' ? CircleX : CircleCheck" v-else :size="13" />
+          {{ taskChip.text }}
+        </a>
+        <a v-else-if="status.update?.available" href="#" class="item upd" @click.prevent="settingsSection = 'update'">
           <CircleArrowUp :size="13" />有新版本 {{ status.update.latest }}
         </a>
         <span class="item email">{{ status.email }}</span>
@@ -725,16 +764,10 @@ const liveAssets = computed(() => new Set(tabs.value.filter((t) => t.state === '
       @saved="onSaved"
     />
     <SettingsDialog
-      v-if="showSettings"
-      :update="status.update"
-      :sessions="status.sessions ?? 0"
-      @close="showSettings = false"
-      @changed="emit('refresh')"
-    />
-    <NodesDialog
-      v-if="showNodes"
-      :online="status.online"
-      @close="((showNodes = false), loadNodes())"
+      v-if="settingsSection"
+      :status="status"
+      :section="settingsSection"
+      @close="((settingsSection = null), loadNodes())"
       @changed="emit('refresh')"
     />
 
@@ -958,6 +991,7 @@ kbd {
 .statusbar a.item:hover { color: var(--text); text-decoration: none; }
 .statusbar .upd { color: var(--accent); }
 .statusbar .bad { color: var(--danger); }
+.statusbar .ok { color: var(--ok); font-size: inherit; }
 .statusbar .lan { color: var(--warn); }
 .statusbar .email { overflow: hidden; text-overflow: ellipsis; }
 

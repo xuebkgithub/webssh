@@ -1,212 +1,290 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref, type Component } from 'vue'
 import { NButton, NInputNumber, NModal, NSwitch } from 'naive-ui'
-import { LoaderCircle, Monitor, Moon, Sun, X } from '@lucide/vue'
+import { CircleArrowUp, Globe, Info, LoaderCircle, Monitor, Moon, Network, Palette, Sun, Timer, X } from '@lucide/vue'
 import { setThemeMode, themeMode, type ThemeMode } from '../theme'
-import { useConfirm } from '../ui'
-import { api, ApiError, type Settings, type UpdateInfo } from '../api'
+import { api, ApiError, type Settings, type Status } from '../api'
+import { updateInfo, updateRunning } from '../updateTask'
+import NodesPane from './NodesPane.vue'
+import UpdatePane from './UpdatePane.vue'
 
-const props = defineProps<{ update?: UpdateInfo; sessions: number }>()
+export type SettingsSection = 'appearance' | 'access' | 'session' | 'nodes' | 'update' | 'about'
+
+const props = defineProps<{ status: Status; section?: SettingsSection }>()
 const emit = defineEmits<{ close: []; changed: [] }>()
-const confirm = useConfirm()
 const show = ref(true)
 
-// 外观只影响这个浏览器，选了立刻生效，不需要点保存。
+// 左侧按类型分组，右侧只显示选中的那一类。
+const sections: { id: SettingsSection; label: string; icon: Component }[] = [
+  { id: 'appearance', label: '外观', icon: Palette },
+  { id: 'access', label: '访问', icon: Globe },
+  { id: 'session', label: '会话', icon: Timer },
+  { id: 'nodes', label: '节点与中继', icon: Network },
+  { id: 'update', label: '更新', icon: CircleArrowUp },
+  { id: 'about', label: '关于', icon: Info },
+]
+const current = ref<SettingsSection>(props.section ?? 'appearance')
+const title = computed(() => sections.find((s) => s.id === current.value)?.label)
+const updateAvailable = computed(() => (updateInfo.value ?? props.status.update)?.available)
+
+// 上下方向键在导航项之间移动，和竖排的标签页一致。
+function onNavKey(ev: KeyboardEvent) {
+  const step = ev.key === 'ArrowDown' ? 1 : ev.key === 'ArrowUp' ? -1 : 0
+  if (!step) return
+  ev.preventDefault()
+  const i = sections.findIndex((s) => s.id === current.value)
+  current.value = sections[(i + step + sections.length) % sections.length].id
+  const nav = ev.currentTarget as HTMLElement
+  requestAnimationFrame(() => nav.querySelector<HTMLElement>('[aria-selected="true"]')?.focus())
+}
+
+// 外观只影响这个浏览器，选了立刻生效。
 const themes: { value: ThemeMode; label: string; icon: typeof Sun }[] = [
   { value: 'system', label: '跟随系统', icon: Monitor },
   { value: 'light', label: '浅色', icon: Sun },
   { value: 'dark', label: '深色', icon: Moon },
 ]
-const settings = ref<Settings | null>(null)
+
+// saved 是 Agent 上的值，draft 是正在改的。访问和会话各自保存自己那几项。
+const saved = ref<Settings | null>(null)
+const draft = ref<Settings | null>(null)
 const error = ref('')
 const note = ref('')
 const busy = ref(false)
-const checking = ref(false)
-const updateNote = ref('')
+
+type Key = 'lan' | 'port' | 'autoLockMinutes' | 'sessionKeepMinutes' | 'autoUpdate'
+const KEYS: Partial<Record<SettingsSection, Key[]>> = {
+  access: ['lan', 'port'],
+  session: ['autoLockMinutes', 'sessionKeepMinutes'],
+}
+const dirty = computed(() => (KEYS[current.value] ?? []).some((k) => draft.value?.[k] !== saved.value?.[k]))
 
 onMounted(async () => {
   try {
-    settings.value = await api.settings()
+    saved.value = await api.settings()
+    draft.value = { ...saved.value }
   } catch (e) {
     error.value = (e as ApiError).message
   }
 })
 
-async function checkUpdate() {
-  checking.value = true
-  updateNote.value = ''
-  try {
-    const info = await api.checkUpdate()
-    updateNote.value = info.available ? '' : '已是最新版本。'
-    emit('changed')
-  } catch (e) {
-    updateNote.value = (e as ApiError).message
-  } finally {
-    checking.value = false
-  }
+function go(id: SettingsSection) {
+  current.value = id
+  error.value = ''
+  note.value = ''
 }
 
-async function applyUpdate() {
-  const warn = props.sessions > 0 ? `有 ${props.sessions} 个终端会话，更新会把它们全部断开。` : undefined
-  if (!(await confirm({ title: `现在安装 ${props.update?.latest} 并重启 Agent？`, content: warn, confirmText: '安装并重启', danger: props.sessions > 0 }))) return
-  try {
-    await api.applyUpdate()
-    updateNote.value = '正在安装并重启，页面稍后会自动恢复…'
-  } catch (e) {
-    updateNote.value = (e as ApiError).message
-  }
-}
-
-async function save() {
-  if (!settings.value) return
+async function put(keys: Key[]) {
+  if (!draft.value || !saved.value) return
   busy.value = true
   error.value = ''
+  note.value = ''
   try {
-    const before = await api.settings()
-    const s = settings.value
-    settings.value = await api.saveSettings({
-      lan: s.lan,
-      port: Number(s.port),
-      autoLockMinutes: Number(s.autoLockMinutes),
-      sessionKeepMinutes: Number(s.sessionKeepMinutes),
-      autoUpdate: s.autoUpdate,
-    })
+    const before = saved.value
+    const patch: Partial<Settings> = {}
+    for (const k of keys) (patch as Record<Key, unknown>)[k] = draft.value[k]
+    const now = await api.saveSettings(patch)
+    saved.value = now
+    // 别的分类里没保存的改动留着。
+    for (const k of keys) (draft.value as Record<Key, unknown>)[k] = now[k]
     emit('changed')
-    if (before.port !== settings.value.port) {
-      note.value = `端口已改为 ${settings.value.port}，请用新地址重新打开页面。`
-    } else {
-      show.value = false
-    }
+    note.value = before.port !== now.port ? `端口已改为 ${now.port}，请用新地址重新打开页面。` : '已保存。'
   } catch (e) {
     error.value = (e as ApiError).message
   } finally {
     busy.value = false
   }
 }
+
+const save = () => put(KEYS[current.value] ?? [])
+
+// 自动更新是个开关，拨了就生效。
+async function setAutoUpdate(v: boolean) {
+  if (!draft.value) return
+  draft.value.autoUpdate = v
+  await put(['autoUpdate'])
+  if (error.value && saved.value) draft.value.autoUpdate = saved.value.autoUpdate
+  else note.value = ''
+}
 </script>
 
 <template>
   <NModal v-model:show="show" @after-leave="emit('close')">
-    <div class="dialog" role="dialog" aria-modal="true"><form @submit.prevent="save">
-      <header>
+    <div class="dialog settings" role="dialog" aria-modal="true" aria-label="设置">
+      <nav class="nav" aria-label="设置分类">
         <h2>设置</h2>
-        <button type="button" class="icon-btn" aria-label="关闭" @click="show = false"><X :size="16" /></button>
-      </header>
-      <div class="body">
-        <h3>外观</h3>
-        <div class="segmented" role="radiogroup" aria-label="主题">
+        <div role="tablist" aria-orientation="vertical" class="tabs" @keydown="onNavKey">
           <button
-            v-for="t in themes"
-            :key="t.value"
+            v-for="s in sections"
+            :id="`settings-tab-${s.id}`"
+            :key="s.id"
             type="button"
-            role="radio"
-            :aria-checked="themeMode === t.value"
-            :class="{ on: themeMode === t.value }"
-            @click="setThemeMode(t.value)"
+            role="tab"
+            :aria-selected="current === s.id"
+            :tabindex="current === s.id ? 0 : -1"
+            aria-controls="settings-pane"
+            :class="{ on: current === s.id }"
+            @click="go(s.id)"
           >
-            <component :is="t.icon" :size="14" />
-            {{ t.label }}
+            <component :is="s.icon" :size="15" />
+            <span class="label">{{ s.label }}</span>
+            <LoaderCircle v-if="s.id === 'update' && updateRunning" :size="13" class="spin mark" aria-label="任务执行中" />
+            <span v-else-if="s.id === 'update' && updateAvailable" class="mark dot-new" aria-label="有新版本" />
           </button>
         </div>
+      </nav>
 
-        <template v-if="settings">
-          <h3>访问</h3>
-          <div class="setting">
-            <div>
-              <div class="title">允许局域网内的其他设备访问</div>
-              <p class="hint">
-                打开后监听所有网卡，其他设备用 http://本机IP:{{ settings.port }} 访问，主密码登录。
-                走的是 HTTP，主密码和终端内容在局域网内是明文，只在你信任的网络里打开。
-              </p>
-            </div>
-            <NSwitch v-model:value="settings.lan" />
-          </div>
-          <div class="setting">
-            <div class="title">端口</div>
-            <NInputNumber
-              :value="settings.port"
-              :min="1024"
-              :max="65535"
-              :show-button="false"
-              class="num"
-              @update:value="(v: number | null) => v !== null && (settings!.port = v)"
-            />
-          </div>
+      <section id="settings-pane" class="pane" role="tabpanel" :aria-labelledby="`settings-tab-${current}`">
+        <header>
+          <h2>{{ title }}</h2>
+          <button type="button" class="icon-btn" aria-label="关闭" @click="show = false"><X :size="16" /></button>
+        </header>
 
-          <h3>会话</h3>
-          <div class="setting">
-            <div>
-              <div class="title">空闲自动锁定</div>
-              <p class="hint">分钟，0 为不锁定</p>
+        <div class="content">
+          <template v-if="current === 'appearance'">
+            <div class="segmented" role="radiogroup" aria-label="主题">
+              <button
+                v-for="t in themes"
+                :key="t.value"
+                type="button"
+                role="radio"
+                :aria-checked="themeMode === t.value"
+                :class="{ on: themeMode === t.value }"
+                @click="setThemeMode(t.value)"
+              >
+                <component :is="t.icon" :size="14" />
+                {{ t.label }}
+              </button>
             </div>
-            <NInputNumber
-              :value="settings.autoLockMinutes"
-              :min="0"
-              :max="1440"
-              :show-button="false"
-              class="num"
-              @update:value="(v: number | null) => v !== null && (settings!.autoLockMinutes = v)"
-            />
-          </div>
-          <div class="setting">
-            <div>
-              <div class="title">无人查看的终端会话保留</div>
-              <p class="hint">分钟</p>
-            </div>
-            <NInputNumber
-              :value="settings.sessionKeepMinutes"
-              :min="1"
-              :max="10080"
-              :show-button="false"
-              class="num"
-              @update:value="(v: number | null) => v !== null && (settings!.sessionKeepMinutes = v)"
-            />
-          </div>
+            <p class="hint after">主题只保存在这个浏览器里。</p>
+          </template>
 
-          <h3>更新</h3>
-          <div class="setting">
-            <div>
-              <div class="title">自动更新</div>
-              <p class="hint">每 6 小时检查一次。没有终端会话时自动安装并重启；有会话时只下载，等你点"立即更新"。</p>
-            </div>
-            <NSwitch v-model:value="settings.autoUpdate" />
-          </div>
-          <div class="setting">
-            <div>
-              <div class="title">当前版本 {{ update?.current ?? '未知' }}</div>
-              <p v-if="update?.available" class="hint new">新版本 {{ update.latest }}{{ update.staged ? '（已下载）' : '' }}</p>
-              <p v-if="updateNote || update?.error" class="hint">{{ updateNote || update?.error }}</p>
-            </div>
-            <div class="btns">
-              <NButton size="small" :loading="checking" :disabled="checking" @click="checkUpdate">{{ checking ? '检查中…' : '检查更新' }}</NButton>
-              <NButton v-if="update?.staged" size="small" type="primary" @click="applyUpdate">立即更新</NButton>
-            </div>
-          </div>
-          <p v-if="update?.rolledBack" class="callout warn">上次更新到 {{ update.rolledBack }} 后无法启动，已自动回滚。这个版本不会再安装。</p>
+          <NodesPane v-else-if="current === 'nodes' && status.unlocked" :online="status.online" @changed="emit('changed')" />
+          <p v-else-if="current === 'nodes'" class="callout warn">保险库已锁定。节点和 Relay 的设置保存在保险库里，解锁后才能查看和修改。</p>
 
-          <h3>关于</h3>
-          <dl>
-            <dt>Vaultwarden</dt>
-            <dd>{{ settings.serverUrl }}</dd>
-            <dt>账号</dt>
-            <dd>{{ settings.email }}</dd>
-            <dt>数据目录</dt>
-            <dd class="mono">{{ settings.dataDir }}</dd>
-          </dl>
-        </template>
-        <p v-else-if="!error" class="loading hint"><LoaderCircle :size="16" class="spin" />正在读取设置…</p>
-        <p v-if="note" class="callout warn">{{ note }}</p>
-        <p v-if="error" class="callout error" role="alert">{{ error }}</p>
-      </div>
-      <footer>
-        <NButton @click="show = false">关闭</NButton>
-        <NButton type="primary" attr-type="submit" :loading="busy" :disabled="busy || !settings">保存</NButton>
-      </footer>
-    </form></div>
+          <UpdatePane
+            v-else-if="current === 'update'"
+            :auto-update="draft?.autoUpdate"
+            :sessions="status.sessions ?? 0"
+            @update:auto-update="setAutoUpdate"
+            @minimize="show = false"
+            @changed="emit('changed')"
+          />
+
+          <template v-else-if="draft">
+            <template v-if="current === 'access'">
+              <div class="setting">
+                <div>
+                  <div class="title">允许局域网内的其他设备访问</div>
+                  <p class="hint">
+                    打开后监听所有网卡，其他设备用 http://本机IP:{{ draft.port }} 访问，主密码登录。
+                    走的是 HTTP，主密码和终端内容在局域网内是明文，只在你信任的网络里打开。
+                  </p>
+                </div>
+                <NSwitch v-model:value="draft.lan" />
+              </div>
+              <div class="setting">
+                <div>
+                  <div class="title">端口</div>
+                  <p class="hint">1024 到 65535。改了以后要用新地址重新打开页面。</p>
+                </div>
+                <NInputNumber
+                  :value="draft.port"
+                  :min="1024"
+                  :max="65535"
+                  :show-button="false"
+                  class="num"
+                  @update:value="(v: number | null) => v !== null && (draft!.port = v)"
+                />
+              </div>
+            </template>
+
+            <template v-else-if="current === 'session'">
+              <div class="setting">
+                <div>
+                  <div class="title">空闲自动锁定</div>
+                  <p class="hint">分钟，0 为不锁定</p>
+                </div>
+                <NInputNumber
+                  :value="draft.autoLockMinutes"
+                  :min="0"
+                  :max="1440"
+                  :show-button="false"
+                  class="num"
+                  @update:value="(v: number | null) => v !== null && (draft!.autoLockMinutes = v)"
+                />
+              </div>
+              <div class="setting">
+                <div>
+                  <div class="title">无人查看的终端会话保留</div>
+                  <p class="hint">分钟</p>
+                </div>
+                <NInputNumber
+                  :value="draft.sessionKeepMinutes"
+                  :min="1"
+                  :max="10080"
+                  :show-button="false"
+                  class="num"
+                  @update:value="(v: number | null) => v !== null && (draft!.sessionKeepMinutes = v)"
+                />
+              </div>
+            </template>
+
+            <dl v-else-if="current === 'about'">
+              <dt>版本</dt>
+              <dd class="mono">{{ status.version }}</dd>
+              <dt>Vaultwarden</dt>
+              <dd>{{ draft.serverUrl }}</dd>
+              <dt>账号</dt>
+              <dd>{{ draft.email }}</dd>
+              <dt>数据目录</dt>
+              <dd class="mono">{{ draft.dataDir }}</dd>
+            </dl>
+          </template>
+          <p v-else-if="!error" class="loading hint"><LoaderCircle :size="16" class="spin" />正在读取设置…</p>
+
+          <template v-if="current !== 'nodes'">
+            <p v-if="note" class="callout" :class="note === '已保存。' ? 'ok' : 'warn'">{{ note }}</p>
+            <p v-if="error" class="callout error" role="alert">{{ error }}</p>
+          </template>
+        </div>
+
+        <footer v-if="KEYS[current]">
+          <span v-if="dirty" class="hint">有未保存的改动</span>
+          <NButton type="primary" :loading="busy" :disabled="busy || !dirty" @click="save">保存</NButton>
+        </footer>
+      </section>
+    </div>
   </NModal>
 </template>
 
 <style scoped>
+.settings { flex-direction: row; width: min(880px, calc(100vw - 32px)); height: min(640px, calc(100vh - 48px)); }
+
+.nav { flex: none; width: 184px; display: flex; flex-direction: column; padding: 16px 10px; background: var(--hover); border-right: 1px solid var(--line); }
+.nav h2 { margin: 0 0 12px; padding: 0 10px; font-size: 15px; font-weight: 600; }
+.tabs { display: flex; flex-direction: column; gap: 2px; }
+.tabs button {
+  display: flex; align-items: center; gap: 9px; height: 32px; padding: 0 10px; border: 0; border-radius: 7px;
+  background: transparent; color: var(--muted); font: inherit; font-size: 13px; text-align: left; cursor: pointer;
+  transition: background 0.15s var(--ease), color 0.15s var(--ease);
+}
+.tabs button > svg { flex: none; }
+.tabs button:hover { background: var(--hover); color: var(--text); }
+.tabs button.on { background: var(--accent-soft); color: var(--text); }
+.tabs button.on > svg:first-child { color: var(--accent); }
+.tabs button:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+.tabs .label { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tabs .mark { flex: none; color: var(--accent); }
+.dot-new { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+
+.pane { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.pane > header { flex: none; display: flex; align-items: center; gap: 10px; padding: 14px 14px 10px 24px; }
+.pane > header h2 { flex: 1; margin: 0; font-size: 15px; font-weight: 600; }
+.content { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 24px 20px; }
+.pane > footer { flex: none; display: flex; align-items: center; justify-content: flex-end; gap: 12px; padding: 12px 24px 16px; border-top: 1px solid var(--line); }
+.pane > footer .hint { margin: 0; }
+
 .segmented { display: flex; gap: 2px; padding: 3px; border-radius: 10px; background: var(--hover); }
 .segmented button {
   flex: 1; display: flex; align-items: center; justify-content: center; gap: 6px; height: 28px;
@@ -217,17 +295,31 @@ async function save() {
 .segmented button.on { background: var(--panel); color: var(--text); box-shadow: 0 0 0 1px var(--line), 0 1px 3px rgba(0, 0, 0, 0.18); }
 :root[data-theme='dark'] .segmented button.on { background: var(--active); }
 .segmented button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.after { margin-top: 10px; }
 
-.setting { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 9px 0; }
+.setting { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 10px 0; }
 .setting + .setting { border-top: 1px solid var(--line); }
 .setting .title { font-size: 13px; }
 .setting .hint { margin: 2px 0 0; }
-.setting .new { color: var(--accent); }
 .setting > :last-child { flex: none; }
 .num { width: 96px; }
-.btns { display: flex; gap: 8px; }
-dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; margin: 0 0 8px; font-size: 13px; }
+dl { display: grid; grid-template-columns: auto 1fr; gap: 8px 20px; margin: 4px 0 8px; font-size: 13px; }
 dt { color: var(--muted); }
 dd { margin: 0; word-break: break-all; }
 .loading { display: flex; align-items: center; gap: 8px; padding: 20px 0; }
+.content > .callout { margin-top: 12px; }
+
+/* 窄屏：导航横到上面，可以左右滑。 */
+@media (max-width: 720px) {
+  .settings { flex-direction: column; height: calc(100vh - 32px); }
+  .nav { width: auto; padding: 12px 10px 8px; border-right: 0; border-bottom: 1px solid var(--line); }
+  .nav h2 { display: none; }
+  .tabs { flex-direction: row; overflow-x: auto; scrollbar-width: none; }
+  .tabs button { flex: none; }
+  .tabs .label { flex: none; }
+  .pane { min-height: 0; }
+  .pane > header { padding-left: 16px; }
+  .content { padding: 4px 16px 16px; }
+  .pane > footer { padding: 12px 16px; }
+}
 </style>

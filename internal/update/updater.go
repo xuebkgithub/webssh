@@ -33,6 +33,8 @@ type Info struct {
 	Error     string    `json:"error,omitempty"`
 	// RolledBack 非空表示上次更新到这个版本失败，已回滚。
 	RolledBack string `json:"rolledBack,omitempty"`
+	// Task 是最近一次更新任务，没执行过任务时为空。
+	Task *Task `json:"task,omitempty"`
 }
 
 type pending struct {
@@ -60,12 +62,19 @@ type Updater struct {
 	ExePath  string
 	Restart  func(exe string) error
 	SelfTest func(ctx context.Context, exe, wantVersion string) error
+	// RestartDelay 是装好之后到重启之前的停顿，让界面来得及取走最后几条日志。
+	RestartDelay time.Duration
 
 	mu      sync.Mutex
 	latest  *Manifest
 	staged  string // 已下载文件的路径
 	checked time.Time
 	lastErr string
+	// 以下是更新任务，见 task.go。
+	task       *Task
+	taskLoaded bool
+	cancel     context.CancelFunc
+	done       chan struct{}
 }
 
 // New 创建更新器。baseURL 为空时使用默认更新源。
@@ -83,6 +92,7 @@ func New(current, baseURL, dataDir string) (*Updater, error) {
 	u := &Updater{
 		Current: current, BaseURL: strings.TrimRight(baseURL, "/"), DataDir: dataDir,
 		HTTP: &http.Client{Timeout: 10 * time.Minute}, ExePath: exe, Restart: restart,
+		RestartDelay: time.Second,
 	}
 	u.SelfTest = func(ctx context.Context, exe, want string) error { return runSelfTest(ctx, exe, want, dataDir) }
 	// 没有公钥时照常运行，只是所有检查都会报错。
@@ -118,7 +128,7 @@ func (u *Updater) Info() Info {
 
 func (u *Updater) infoLocked() Info {
 	i := Info{Current: u.Current, CheckedAt: u.checked, Error: u.lastErr, Staged: u.staged != "",
-		RolledBack: u.loadState().RolledBack}
+		RolledBack: u.loadState().RolledBack, Task: u.viewLocked(-1)}
 	if u.latest != nil {
 		i.Latest = u.latest.Version
 		i.Available = Newer(u.latest.Version, u.Current)
@@ -152,15 +162,27 @@ func (u *Updater) fetch(ctx context.Context, name string, limit int64) ([]byte, 
 
 // Check 下载并校验版本清单。只有签名正确、版本更高、且不在坏版本名单里的才算可用。
 func (u *Updater) Check(ctx context.Context) (Info, error) {
+	u.setPhase(PhaseCheck, true)
+	u.logf(LevelInfo, "当前版本 %s，读取版本清单 %s/manifest.json", u.Current, u.BaseURL)
 	m, err := u.check(ctx)
+	if err == nil {
+		if Newer(m.Version, u.Current) {
+			u.logf(LevelInfo, "清单签名校验通过，发现新版本 %s", m.Version)
+			u.setTarget(m.Version)
+		} else {
+			u.logf(LevelInfo, "清单签名校验通过，最新版本是 %s", m.Version)
+		}
+	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.checked = time.Now()
 	if err != nil {
-		u.lastErr = err.Error()
+		// 用户取消不算检查失败，不留在状态里。
+		if !errors.Is(err, context.Canceled) {
+			u.checked, u.lastErr = time.Now(), err.Error()
+		}
 		return u.infoLocked(), err
 	}
-	u.lastErr = ""
+	u.checked, u.lastErr = time.Now(), ""
 	if u.latest == nil || u.latest.Version != m.Version {
 		u.staged = ""
 	}
@@ -186,6 +208,7 @@ func (u *Updater) check(ctx context.Context) (*Manifest, error) {
 	}
 	if slices.Contains(u.loadState().Bad, m.Version) {
 		// 这个版本装过但起不来。当作没有新版本，等下一个版本。
+		u.logf(LevelWarn, "版本 %s 之前安装失败过，跳过，等下一个版本", m.Version)
 		m.Version = u.Current
 	}
 	return m, nil
@@ -196,22 +219,32 @@ func (u *Updater) Download(ctx context.Context) error {
 	u.mu.Lock()
 	m, staged := u.latest, u.staged
 	u.mu.Unlock()
-	if m == nil || !Newer(m.Version, u.Current) || staged != "" {
+	if m == nil || !Newer(m.Version, u.Current) {
+		return nil
+	}
+	if staged != "" {
+		u.logf(LevelInfo, "版本 %s 之前已经下载并校验过，不重复下载", m.Version)
 		return nil
 	}
 	name := LocalAssetName()
 	f, ok := m.Files[name]
 	if !ok || f.Size <= 0 || f.Size > 200<<20 {
-		return fmt.Errorf("update: 版本 %s 没有提供 %s", m.Version, name)
+		return u.fail(fmt.Errorf("update: 版本 %s 没有提供 %s", m.Version, name))
 	}
-	data, err := u.fetch(ctx, name, f.Size)
+	u.setPhase(PhaseDownload, true)
+	u.setProgress(0, f.Size, 0)
+	u.logf(LevelInfo, "下载 %s（%s）", name, formatBytes(float64(f.Size)))
+	data, err := u.fetchFile(ctx, name, f.Size)
 	if err != nil {
 		return u.fail(err)
 	}
+	u.setPhase(PhaseVerify, true)
+	u.logf(LevelInfo, "核对文件大小和 SHA-256")
 	sum := sha256.Sum256(data)
 	if int64(len(data)) != f.Size || !strings.EqualFold(hex.EncodeToString(sum[:]), f.SHA256) {
 		return u.fail(ErrBadFile)
 	}
+	u.logf(LevelInfo, "校验通过，sha256 %s", hex.EncodeToString(sum[:]))
 	dir := filepath.Join(u.DataDir, "update")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return u.fail(err)
@@ -226,7 +259,65 @@ func (u *Updater) Download(ctx context.Context) error {
 	return nil
 }
 
+// fetchFile 下载程序文件，边下边报告进度。size 是清单里写的大小，多一个字节都不收。
+func (u *Updater) fetchFile(ctx context.Context, name string, size int64) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.BaseURL+"/"+name, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "webssh-agent/"+u.Current)
+	resp, err := u.HTTP.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("update: 下载 %s 失败: %w", name, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("update: 下载 %s 失败: HTTP %d", name, resp.StatusCode)
+	}
+	data := make([]byte, 0, size)
+	chunk := make([]byte, 64<<10)
+	start := time.Now()
+	markT, markN, logT, speed := start, 0, start, 0.0
+	for {
+		n, err := resp.Body.Read(chunk)
+		data = append(data, chunk[:n]...)
+		if int64(len(data)) > size {
+			return nil, fmt.Errorf("update: %s 超过大小上限", name)
+		}
+		// 字节数每读一块就更新；速度按不短于 400 毫秒的窗口算，免得跳得太厉害。
+		now := time.Now()
+		window := now.Sub(markT) >= 400*time.Millisecond
+		if window {
+			speed = float64(len(data)-markN) / now.Sub(markT).Seconds()
+			markT, markN = now, len(data)
+		}
+		u.setProgress(int64(len(data)), size, speed)
+		if window {
+			if now.Sub(logT) >= 3*time.Second {
+				logT = now
+				u.logf(LevelInfo, "已下载 %s / %s（%d%%），%s/s", formatBytes(float64(len(data))),
+					formatBytes(float64(size)), int64(len(data))*100/size, formatBytes(speed))
+			}
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("update: 下载 %s 失败: %w", name, err)
+		}
+	}
+	took := time.Since(start)
+	avg := float64(len(data)) / max(took.Seconds(), 0.001)
+	u.setProgress(int64(len(data)), size, avg)
+	u.logf(LevelInfo, "下载完成，用时 %s，平均 %s/s", took.Round(100*time.Millisecond), formatBytes(avg))
+	return data, nil
+}
+
 func (u *Updater) fail(err error) error {
+	// 用户取消不算出错，不留在状态里。
+	if errors.Is(err, context.Canceled) {
+		return err
+	}
 	u.mu.Lock()
 	u.lastErr = err.Error()
 	u.mu.Unlock()
@@ -242,7 +333,13 @@ func (u *Updater) Apply(ctx context.Context) error {
 	if m == nil || staged == "" {
 		return errors.New("update: 没有已下载的新版本")
 	}
+	u.setPhase(PhaseSelfTest, true)
+	u.logf(LevelInfo, "安装前自检：运行新版本 %s，确认它能读配置、能监听端口", m.Version)
 	if err := u.SelfTest(ctx, staged, m.Version); err != nil {
+		if ctx.Err() != nil {
+			// 自检是被取消或超时打断的，不能据此认定这个版本是坏的。
+			return ctx.Err()
+		}
 		s := u.loadState()
 		s.Bad = append(s.Bad, m.Version)
 		u.saveState(s)
@@ -252,7 +349,14 @@ func (u *Updater) Apply(ctx context.Context) error {
 		u.mu.Unlock()
 		return u.fail(fmt.Errorf("update: 版本 %s 自检失败，没有安装: %w", m.Version, err))
 	}
+	u.logf(LevelInfo, "自检通过")
+	// 从这里开始改动程序文件，不能再取消。
+	u.setPhase(PhaseBackup, false)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	backup := filepath.Join(u.DataDir, "previous", filepath.Base(u.ExePath))
+	u.logf(LevelInfo, "备份当前程序 %s 到 %s", u.Current, backup)
 	if err := os.MkdirAll(filepath.Dir(backup), 0o700); err != nil {
 		return u.fail(err)
 	}
@@ -265,17 +369,26 @@ func (u *Updater) Apply(ctx context.Context) error {
 	if err := u.saveState(s); err != nil {
 		return u.fail(err)
 	}
+	u.setPhase(PhaseSwap, false)
+	u.logf(LevelInfo, "替换程序文件 %s", u.ExePath)
 	if err := swap(staged, u.ExePath); err != nil {
 		s.Pending = nil
 		u.saveState(s)
 		return u.fail(fmt.Errorf("update: 替换程序失败: %w", err))
 	}
-	return u.Restart(u.ExePath)
+	u.setPhase(PhaseRestart, false)
+	u.logf(LevelInfo, "程序已替换，重启 Agent，所有终端会话会断开")
+	time.Sleep(u.RestartDelay)
+	if err := u.Restart(u.ExePath); err != nil {
+		return u.fail(fmt.Errorf("update: 重启失败: %w", err))
+	}
+	return nil
 }
 
 // Startup 在程序启动时调用。如果上次更新后的新版本一直没能确认健康，
 // 换回上一版并重启（成功时不返回）。
 func (u *Updater) Startup() error {
+	u.resumeTask()
 	s := u.loadState()
 	p := s.Pending
 	if p == nil {
@@ -296,6 +409,8 @@ func (u *Updater) Startup() error {
 	if err := u.saveState(s); err != nil {
 		return err
 	}
+	u.logf(LevelError, "新版本 %s 连续 %d 次没能正常运行，换回 %s", p.To, maxStartAttempts, p.From)
+	u.endTask(StateFailed, fmt.Sprintf("新版本 %s 无法正常运行，已回滚到 %s", p.To, p.From))
 	if err := swap(p.Backup, u.ExePath); err != nil {
 		return fmt.Errorf("update: 回滚到 %s 失败: %w", p.From, err)
 	}
@@ -311,6 +426,12 @@ func (u *Updater) Confirm() {
 	}
 	os.RemoveAll(filepath.Join(u.DataDir, "update"))
 	os.Remove(u.ExePath + ".old")
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.runningLocked() && u.task.Phase == PhaseConfirm {
+		u.appendLogLocked(LevelSuccess, fmt.Sprintf("新版本 %s 运行正常，更新完成", u.Current))
+		u.finishLocked(StateSucceeded, "")
+	}
 }
 
 // swap 把 src 的内容装到 dst（正在运行的程序）。

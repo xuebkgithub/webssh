@@ -33,9 +33,10 @@ import (
 // Updater 是接口层用到的更新能力。
 type Updater interface {
 	Info() update.Info
-	Check(ctx context.Context) (update.Info, error)
-	Download(ctx context.Context) error
-	Apply(ctx context.Context) error
+	// Snapshot 带上序号大于 after 的任务日志。
+	Snapshot(after int) update.Info
+	Start(kind string) error
+	Cancel() error
 }
 
 const cookieName = "webssh_session"
@@ -249,7 +250,9 @@ func (s *Server) Handler() http.Handler {
 	api("PUT /relay", true, s.handlePutRelay)
 	api("GET /settings", true, s.handleGetSettings)
 	api("PUT /settings", true, s.handlePutSettings)
+	api("GET /update", true, s.handleGetUpdate)
 	api("POST /update/check", true, s.handleUpdateCheck)
+	api("POST /update/cancel", true, s.handleUpdateCancel)
 	api("POST /update/apply", true, s.handleUpdateApply)
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, &apiError{Status: http.StatusNotFound, Code: "NOT_FOUND", Message: "接口不存在"})
@@ -381,9 +384,9 @@ func (s *Server) toAPIError(err error) *apiError {
 	case errors.As(err, &ae):
 		return ae
 	case errors.Is(err, tunnel.ErrNotConfigured):
-		return &apiError{Status: http.StatusConflict, Code: "RELAY_UNAVAILABLE", Message: "还没有配置 Relay，请先在“节点与中继”里填写"}
+		return &apiError{Status: http.StatusConflict, Code: "RELAY_UNAVAILABLE", Message: "还没有配置 Relay，请先在设置的“节点与中继”里填写"}
 	case errors.Is(err, tsnode.ErrNotJoined):
-		return &apiError{Status: http.StatusConflict, Code: "TAILNET_NOT_JOINED", Message: "本机还没有加入 Tailscale 网络，请先在“节点与中继”里加入"}
+		return &apiError{Status: http.StatusConflict, Code: "TAILNET_NOT_JOINED", Message: "本机还没有加入 Tailscale 网络，请先在设置的“节点与中继”里加入"}
 	case errors.Is(err, tunnel.ErrNodeOffline):
 		return &apiError{Status: http.StatusBadGateway, Code: "NODE_OFFLINE", Message: strings.TrimPrefix(err.Error(), "tunnel: ")}
 	case errors.Is(err, tunnel.ErrTunnelLost):

@@ -8,6 +8,38 @@ export interface UpdateInfo {
   checkedAt?: string
   error?: string
   rolledBack?: string
+  // 最近一次更新任务。GET /status 里不带日志，GET /update 里带。
+  task?: UpdateTask
+}
+
+export interface UpdateLog {
+  seq: number
+  time: string
+  level: 'info' | 'success' | 'warn' | 'error'
+  msg: string
+}
+
+export type UpdatePhase = 'check' | 'download' | 'verify' | 'selftest' | 'backup' | 'swap' | 'restart' | 'confirm'
+
+// 一次更新任务。所有数字都由 Agent 给出；percent 只在算得出来时才有。
+export interface UpdateTask {
+  id: string
+  kind: 'check' | 'install'
+  state: 'running' | 'succeeded' | 'failed' | 'canceled'
+  phase: UpdatePhase
+  from: string
+  to?: string
+  startedAt: string
+  endedAt?: string
+  elapsedMs: number
+  percent?: number
+  bytesDone?: number
+  bytesTotal?: number
+  speed?: number
+  error?: string
+  cancelable: boolean
+  lastSeq: number
+  logs?: UpdateLog[]
 }
 
 // 内嵌 Tailscale 节点的状态。
@@ -222,8 +254,12 @@ export const api = {
   closeSession: (id: string) => call('DELETE', `/sessions/${id}`),
   settings: () => call<Settings>('GET', '/settings'),
   saveSettings: (s: Partial<Settings>) => call<Settings>('PUT', '/settings', s),
+  // 更新任务在 Agent 后台执行：下面三个只是开始或取消，进度和日志用 update(after) 取，
+  // after 是已经拿到的最后一条日志的序号。
+  update: (after = 0) => call<UpdateInfo>('GET', `/update?after=${after}`),
   checkUpdate: () => call<UpdateInfo>('POST', '/update/check'),
-  applyUpdate: () => call('POST', '/update/apply'),
+  applyUpdate: () => call<UpdateInfo>('POST', '/update/apply'),
+  cancelUpdate: () => call<UpdateInfo>('POST', '/update/cancel'),
 }
 
 export function streamURL(sessionId: string): string {
