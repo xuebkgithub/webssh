@@ -4,6 +4,7 @@
 //	webssh-agent install [-data 目录]       注册开机（登录）自启并立即启动（Linux 上是系统服务，要 root）
 //	webssh-agent uninstall                  移除自启注册，数据目录保留
 //	webssh-agent -version                   显示版本
+//	webssh-agent help                       列出管理命令（status、login、config、node……，见 cli.go）
 package main
 
 import (
@@ -48,12 +49,17 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) > 1 && (os.Args[1] == "help" || findCommand(os.Args[1]) != nil) {
+		// 管理命令：对着运行中的 Agent 操作。
+		os.Exit(runCLI(os.Args[1], os.Args[2:]))
+	}
 	sub := ""
 	args := os.Args[1:]
 	if len(args) > 0 && (args[0] == "install" || args[0] == "uninstall") {
 		sub, args = args[0], args[1:]
 	}
 	fs := flag.NewFlagSet("webssh-agent", flag.ExitOnError)
+	fs.Usage = func() { printHelp(os.Stderr, "") }
 	dataDir := fs.String("data", os.Getenv("WEBSSH_DATA"), "数据目录（默认在用户配置目录下的 webssh）")
 	logFile := fs.String("log", "", "日志文件（默认是数据目录下的 agent.log）")
 	showVersion := fs.Bool("version", false, "显示版本后退出")
@@ -238,6 +244,14 @@ func run(dataDir string, logs *logx.Store, log *slog.Logger) error {
 	api.Version = version
 	api.Updater = upd
 	api.Logs = logs
+	// 文件操作每个文件记一条，量大，单独写一个文件，免得把别的日志冲掉。
+	if fileLogs, err := logx.Open(filepath.Join(dataDir, "files.log"), nil); err != nil {
+		log.Warn("文件操作的日志文件打不开，改记进主日志", "err", err)
+	} else {
+		fileLogs.MaxSize, fileLogs.Keep = 20<<20, 10
+		api.SetFileLogs(fileLogs)
+		defer fileLogs.Close()
+	}
 	// 每个终端会话由一个独立的进程持有，主进程重启或更新时会话不断。
 	if exe, err := os.Executable(); err == nil {
 		if resolved, err := filepath.EvalSymlinks(exe); err == nil {

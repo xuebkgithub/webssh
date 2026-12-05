@@ -71,9 +71,12 @@ type Vault struct {
 	protectedKey string // 用主密钥保护的用户密钥，用于再次校验主密码
 	userID       string
 	passwordHash string // 离线解锁后保留，联网时用来登录
-	items        map[string]*Item
-	folders      []Folder
-	lastSync     time.Time
+	// 离线的原因，以及它是不是"连不上"这一类（值得很快再试）。在线时为空。
+	offlineReason string
+	offlineRetry  bool
+	items         map[string]*Item
+	folders       []Folder
+	lastSync      time.Time
 }
 
 // Open 创建一个未解锁的保险库。
@@ -91,13 +94,19 @@ type Status struct {
 	Unlocked bool
 	Online   bool
 	LastSync time.Time
+	// OfflineReason 是离线的原因，在线时为空。
+	OfflineReason string
+	// OfflineRetry 表示离线是因为连不上服务器，过一会儿重试可能就好了；
+	// 服务器明确拒绝（要两步验证、限流等）时为 false。
+	OfflineRetry bool
 }
 
 // Status 返回当前状态。
 func (v *Vault) Status() Status {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
-	return Status{Unlocked: v.unlocked, Online: v.online, LastSync: v.lastSync}
+	return Status{Unlocked: v.unlocked, Online: v.online, LastSync: v.lastSync,
+		OfflineReason: v.offlineReason, OfflineRetry: v.offlineRetry}
 }
 
 // KDF 返回账号的密钥派生参数（解锁后有效）。
@@ -118,13 +127,38 @@ func isUnavailable(err error) bool {
 	return errors.As(err, &ae) && ae.Status >= 500
 }
 
+// describeOffline 把错误写成给人看的离线原因。
+func describeOffline(err error) string {
+	var ue *url.Error
+	var ae *APIError
+	switch {
+	case errors.As(err, &ue) && ue.Timeout():
+		return "连接 Vaultwarden 超时"
+	case errors.As(err, &ue):
+		return "连不上 Vaultwarden：" + ue.Err.Error()
+	case errors.Is(err, ErrTwoFactorRequired):
+		return "账号开了两步验证，离线解锁后不能自动登录，请锁定后重新输入主密码和验证码"
+	case errors.Is(err, ErrRateLimited):
+		return "Vaultwarden 限制了登录频率，稍后会再试"
+	case errors.As(err, &ae):
+		return strings.TrimPrefix(ae.Error(), "vault: ")
+	}
+	return strings.TrimPrefix(err.Error(), "vault: ")
+}
+
+// setOffline 记下离线和原因。调用方持有写锁。
+func (v *Vault) setOffline(err error) {
+	v.online = false
+	v.offlineReason, v.offlineRetry = describeOffline(err), isUnavailable(err)
+}
+
 // Unlock 用主密码解锁。能连上服务器时在线登录并同步；连不上时用本地缓存
 // 离线解锁（只读）。返回值表示是否在线。主密码错误返回 ErrInvalidCredentials。
 func (v *Vault) Unlock(ctx context.Context, password, totp string) (online bool, err error) {
 	kdf, err := v.client.Prelogin(ctx, v.cfg.Email)
 	if err != nil {
 		if isUnavailable(err) {
-			return false, v.unlockOffline(password)
+			return false, v.unlockOffline(password, err)
 		}
 		return false, err
 	}
@@ -140,7 +174,7 @@ func (v *Vault) Unlock(ctx context.Context, password, totp string) (online bool,
 	tok, err := v.client.Login(ctx, v.cfg.Email, hash, totp)
 	if err != nil {
 		if isUnavailable(err) {
-			return false, v.unlockOffline(password)
+			return false, v.unlockOffline(password, err)
 		}
 		return false, err
 	}
@@ -153,6 +187,7 @@ func (v *Vault) Unlock(ctx context.Context, password, totp string) (online bool,
 	v.userKey.Wipe()
 	v.userKey, v.kdf, v.protectedKey, v.passwordHash = userKey, kdf, tok.Key, hash
 	v.unlocked, v.online = true, true
+	v.offlineReason, v.offlineRetry = "", false
 	v.mu.Unlock()
 	if err := v.Sync(ctx); err != nil {
 		// 登录成功但同步失败：尽量用缓存里的条目，保持解锁。
@@ -183,7 +218,8 @@ func unwrapUserKey(masterKey []byte, protected string) (SymmetricKey, error) {
 	return NewSymmetricKey(kb)
 }
 
-func (v *Vault) unlockOffline(password string) error {
+// unlockOffline 用本地缓存解锁。cause 是连不上服务器的那个错误。
+func (v *Vault) unlockOffline(password string, cause error) error {
 	c, err := v.loadCache()
 	if err != nil {
 		return ErrNoCache
@@ -209,7 +245,8 @@ func (v *Vault) unlockOffline(password string) error {
 	defer v.mu.Unlock()
 	v.userKey.Wipe()
 	v.userKey, v.kdf, v.protectedKey, v.passwordHash = userKey, c.KDF, s.Profile.Key, hash
-	v.unlocked, v.online = true, false
+	v.unlocked = true
+	v.setOffline(cause)
 	v.applySync(c.Sync, c.SavedAt)
 	return nil
 }
@@ -246,6 +283,7 @@ func (v *Vault) Lock() {
 	v.userKey, v.protectedKey, v.passwordHash = SymmetricKey{}, "", ""
 	v.items, v.folders = nil, nil
 	v.unlocked, v.online = false, false
+	v.offlineReason, v.offlineRetry = "", false
 	v.client.Logout()
 }
 
@@ -267,11 +305,13 @@ func (v *Vault) Sync(ctx context.Context) error {
 		}
 	}
 	if err != nil {
-		if isUnavailable(err) {
-			v.mu.Lock()
-			v.online = false
-			v.mu.Unlock()
+		// 连不上才转为离线；服务器明确拒绝时在线状态不变，但已经离线的要更新原因
+		// （比如离线解锁后服务器要两步验证）。
+		v.mu.Lock()
+		if v.unlocked && (isUnavailable(err) || !v.online) {
+			v.setOffline(err)
 		}
+		v.mu.Unlock()
 		return err
 	}
 	now := time.Now()
@@ -282,6 +322,7 @@ func (v *Vault) Sync(ctx context.Context) error {
 	}
 	v.applySync(raw, now)
 	v.online = true
+	v.offlineReason, v.offlineRetry = "", false
 	v.mu.Unlock()
 	return v.saveCache(cacheFile{Version: 1, ServerURL: v.cfg.ServerURL, Email: v.cfg.Email, KDF: kdf, SavedAt: now, Sync: raw})
 }
@@ -403,6 +444,19 @@ func (v *Vault) Folders() ([]Folder, error) {
 	return slices.Clone(v.folders), nil
 }
 
+// reconnect 在离线时先试着连一次服务器。离线可能只是上一次请求超时留下的，
+// 写之前值得再试，而不是直接拒绝。失败就保持离线，由 writable 报错。
+func (v *Vault) reconnect(ctx context.Context) {
+	v.mu.RLock()
+	try := v.unlocked && !v.online
+	v.mu.RUnlock()
+	if try {
+		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		v.Sync(ctx)
+	}
+}
+
 func (v *Vault) writable() error {
 	if !v.unlocked {
 		return ErrLocked
@@ -416,6 +470,7 @@ func (v *Vault) writable() error {
 // SaveItem 新建（ID 为空）或修改条目，返回服务器保存后的结果。
 // 修改时带上已知的修订时间，服务器上已被改动则返回 ErrConflict。
 func (v *Vault) SaveItem(ctx context.Context, it Item) (Item, error) {
+	v.reconnect(ctx)
 	v.mu.RLock()
 	if err := v.writable(); err != nil {
 		v.mu.RUnlock()
@@ -487,6 +542,7 @@ func (v *Vault) SaveItem(ctx context.Context, it Item) (Item, error) {
 
 // TrashItem 把条目移入回收站。
 func (v *Vault) TrashItem(ctx context.Context, id string) error {
+	v.reconnect(ctx)
 	v.mu.RLock()
 	err := v.writable()
 	_, ok := v.items[id]
@@ -511,6 +567,7 @@ func (v *Vault) TrashItem(ctx context.Context, id string) error {
 
 // SaveFolder 新建（id 为空）或重命名文件夹。
 func (v *Vault) SaveFolder(ctx context.Context, id, name string) (Folder, error) {
+	v.reconnect(ctx)
 	v.mu.RLock()
 	err := v.writable()
 	key := v.userKey
@@ -549,6 +606,7 @@ func (v *Vault) SaveFolder(ctx context.Context, id, name string) (Folder, error)
 
 // DeleteFolder 删除文件夹，其中的条目变为无文件夹。
 func (v *Vault) DeleteFolder(ctx context.Context, id string) error {
+	v.reconnect(ctx)
 	v.mu.RLock()
 	err := v.writable()
 	v.mu.RUnlock()
@@ -573,7 +631,9 @@ func (v *Vault) DeleteFolder(ctx context.Context, id string) error {
 func (v *Vault) noteUnavailable(err error) {
 	if isUnavailable(err) {
 		v.mu.Lock()
-		v.online = false
+		if v.unlocked {
+			v.setOffline(err)
+		}
 		v.mu.Unlock()
 	}
 }

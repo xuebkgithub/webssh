@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/xuebkgithub/webssh/internal/ipc"
+	"github.com/xuebkgithub/webssh/internal/logx"
 	"github.com/xuebkgithub/webssh/internal/session"
 	"github.com/xuebkgithub/webssh/internal/tunnel"
 )
@@ -63,6 +64,8 @@ func (s *Server) handleListTerminals(w http.ResponseWriter, r *http.Request) err
 	type remote struct {
 		Node string `json:"node"`
 		Name string `json:"name"`
+		// Files 表示还能打开它的磁盘（它的版本够新）。
+		Files bool `json:"files"`
 	}
 	out := map[string]any{"local": s.localShellAllowed(r), "remotes": []remote{}}
 	acc, err := s.account()
@@ -74,7 +77,7 @@ func (s *Server) handleListTerminals(w http.ResponseWriter, r *http.Request) err
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
 	ids, _ := s.onlineNodes(ctx, acc, s.node.NodeID())
-	allowed := make([]bool, len(ids))
+	allowed := make([]tunnel.Caps, len(ids))
 	var wg sync.WaitGroup
 	for i, id := range ids {
 		if r.URL.Query().Get("refresh") != "" {
@@ -83,14 +86,14 @@ func (s *Server) handleListTerminals(w http.ResponseWriter, r *http.Request) err
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			allowed[i] = s.nodeCaps(ctx, id).Shell
+			allowed[i] = s.nodeCaps(ctx, id)
 		}()
 	}
 	wg.Wait()
 	remotes := []remote{}
 	for i, id := range ids {
-		if n, ok := acc.Node(id); ok && allowed[i] {
-			remotes = append(remotes, remote{Node: id, Name: n.Name})
+		if n, ok := acc.Node(id); ok && allowed[i].Shell {
+			remotes = append(remotes, remote{Node: id, Name: n.Name, Files: allowed[i].Files})
 		}
 	}
 	out["remotes"] = remotes
@@ -115,7 +118,7 @@ func (s *Server) createRemoteSession(w http.ResponseWriter, r *http.Request, nod
 	conn, err := s.dialer.DialShell(ctx, nodeID, cols, rows, keep)
 	if err != nil {
 		s.forgetCaps(nodeID)
-		s.connLog.Warn("打不开远程终端", "node", nodeID, "name", n.Name, "err", err)
+		logx.Machine(s.connLog, nodeID, n.Name).Warn("打不开远程终端", "err", err)
 		var te *tunnel.TargetError
 		switch {
 		case errors.Is(err, tunnel.ErrShellDisabled):
@@ -141,25 +144,29 @@ func (s *Server) createRemoteSession(w http.ResponseWriter, r *http.Request, nod
 		if err == nil && reply.Err != nil {
 			msg += "：" + reply.Err.Message
 		}
-		s.connLog.Warn("打不开远程终端", "node", nodeID, "err", err, "reply", msg)
+		logx.Machine(s.connLog, nodeID, n.Name).Warn("打不开远程终端", "err", err, "reply", msg)
 		return &apiError{Status: http.StatusBadGateway, Code: "SHELL_FAILED", Message: msg}
 	}
 	link.markStarted()
 	sess := s.sessions.AddWithID(link.id, time.Now(), link, meta)
 	link.send(ipc.Msg{T: "resume"})
-	s.connLog.Info("已打开远程终端", "session", link.id, "node", nodeID, "name", n.Name)
+	logx.Machine(s.connLog, nodeID, n.Name).Info("已打开远程终端", "session", link.id)
 	writeJSON(w, http.StatusCreated, map[string]any{"session": sess.Info()})
 	return nil
 }
 
-// closeRemoteShells 结束别的 Agent 在本机打开的全部终端（开关被关掉时）。
+// closeRemoteShells 结束别的 Agent 在本机打开的全部终端和文件（开关被关掉时）。
 func (s *Server) closeRemoteShells() {
 	in := &s.internal
 	in.mu.Lock()
 	var shells []*proxyLink
+	nfiles := 0
 	for _, p := range in.proxies {
 		if p.shell {
 			shells = append(shells, p)
+			if p.files {
+				nfiles++
+			}
 		}
 	}
 	in.mu.Unlock()
@@ -167,6 +174,9 @@ func (s *Server) closeRemoteShells() {
 		p.send(ipc.Msg{T: "close"})
 	}
 	if len(shells) > 0 {
-		s.authLog.Warn("已结束其他 Agent 在本机打开的终端", "count", len(shells))
+		s.authLog.Warn("已结束其他 Agent 在本机打开的终端和文件", "terminals", len(shells)-nfiles, "files", nfiles)
+	}
+	if nfiles > 0 && s.filesLog != nil {
+		logx.Machine(s.filesLog, logx.MachineLocal, "本机").Warn("开关已关掉，已断开其他 Agent 对本机文件的访问", "count", nfiles)
 	}
 }

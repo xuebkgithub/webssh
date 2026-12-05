@@ -226,3 +226,21 @@ func TestPerSourceLimit(t *testing.T) {
 		t.Fatal("连接断开后名额应释放")
 	}
 }
+
+// 更换令牌立即生效；运行情况里能看到在线节点和它的来源。
+func TestSetTokenAndStats(t *testing.T) {
+	s, url := start(t, Config{})
+	control := ws(t, url+"/v1/control", hdr("tok-0123456789abcdef", "1", "node-a"))
+	readJSON(t, control)
+	st := s.Stats()
+	if len(st.Nodes) != 1 || st.Nodes[0].ID != "node-a" || st.Nodes[0].IP == "" || st.MaxConnections != 64 || st.MaxPerSource != 16 {
+		t.Fatalf("运行情况不对: %+v", st)
+	}
+	s.SetToken("new-0123456789abcdef")
+	if code, _ := get(t, url+"/v1/nodes", hdr("tok-0123456789abcdef", "1", "")); code != http.StatusUnauthorized {
+		t.Fatalf("旧令牌应失效: %d", code)
+	}
+	if code, out := get(t, url+"/v1/nodes", hdr("new-0123456789abcdef", "1", "")); code != http.StatusOK || len(out["nodes"].([]any)) != 1 {
+		t.Fatalf("新令牌应可用，已上线的节点应保留: %d %v", code, out)
+	}
+}

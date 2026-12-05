@@ -18,6 +18,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xuebkgithub/webssh/internal/config"
@@ -66,7 +67,16 @@ type Server struct {
 	vaultLog *slog.Logger
 	connLog  *slog.Logger
 	sessLog  *slog.Logger
-	internal internalState
+	// filesLog 记文件操作。有 FileLogs 时写进它（files.log），否则和别的日志在一起。
+	filesLog *slog.Logger
+	// adoptMu 让"挑出没人管的任务交给新的文件会话"一次只做一个。
+	adoptMu sync.Mutex
+	// FileLogs 是文件操作日志的存储，量大，和主日志分开。用 SetFileLogs 设置。
+	FileLogs *logx.Store
+	// transfers 是正在经浏览器上传下载的请求数，lastTransfer 是最近一次结束的时间。
+	transfers    atomic.Int32
+	lastTransfer atomic.Int64
+	internal     internalState
 	// holdCtx 结束时，在本进程里运行的会话进程代码随之停止。
 	holdCtx    context.Context
 	holdCancel context.CancelFunc
@@ -100,6 +110,7 @@ func New(cfg *config.Store, static fs.FS, log *slog.Logger) *Server {
 		cfg: cfg, static: static, log: logx.Component(log, "web"),
 		authLog: logx.Component(log, "auth"), vaultLog: logx.Component(log, "vault"), connLog: logx.Component(log, "connect"),
 		sessLog:     logx.Component(log, "session"),
+		filesLog:    logx.Component(log, "files"),
 		webSessions: map[string]time.Time{}, streams: map[*stream]struct{}{},
 		lastActivity: time.Now(), stop: make(chan struct{}),
 		hostKeys: newPendingHostKeys(cfg.Path("pending-hostkeys.json")),
@@ -109,15 +120,29 @@ func New(cfg *config.Store, static fs.FS, log *slog.Logger) *Server {
 	})
 	s.holdCtx, s.holdCancel = context.WithCancel(context.Background())
 	s.sessions.Log = s.sessLog
+	s.sessions.Busy = func(id string) bool {
+		s.internal.mu.Lock()
+		link := s.internal.links[id]
+		s.internal.mu.Unlock()
+		return link != nil && link.busy.Load()
+	}
+	// 文件会话的打开、中断、关闭、回收也算文件操作，记进文件操作日志。
+	s.sessions.LogFor = func(m session.Meta) *slog.Logger {
+		if m.Kind == kindFiles {
+			return s.filesLog
+		}
+		return nil
+	}
 	s.node = node.Open(cfg.Path("node.json"), logx.Component(log, "node"))
 	s.node.Busy = func() bool { return s.Busy != nil && s.Busy() }
 	s.node.Proxy = s.exitProxy
 	s.node.Shell = func() bool { return s.cfg.Get().RemoteShell }
 	s.setTailnet(tsnode.Open(cfg.Path("tailscale"), logx.Component(log, "tailscale")))
 	s.dialer = &tunnel.Dialer{Transport: s.dialNode, TunnelKey: s.tunnelSigner, NodeKey: s.nodeHostKey, Log: logx.Component(log, "tunnel")}
+	s.dialer.NodeName = s.nodeName
 	s.paths = newPathCache()
 	s.dialDirect = sshx.DialTCP
-	s.fromThisMachine = fromLoopback
+	s.fromThisMachine = func(r *http.Request) bool { return fromAdmin(r) || fromLoopback(r) }
 	s.openVault()
 	go s.background()
 	return s
@@ -169,6 +194,9 @@ func (s *Server) RestartBlocker() string {
 			return "有经出口节点的会话，重启后要重新登录才能接上"
 		}
 	}
+	if s.transferring() {
+		return "有文件正在经浏览器上传或下载，重启会打断它"
+	}
 	if s.node.Forwards() > 0 {
 		return "正在替旧版本的 Agent 转发连接，重启会断开它们"
 	}
@@ -212,8 +240,10 @@ func (s *Server) touch() {
 func (s *Server) background() {
 	lockTick := time.NewTicker(20 * time.Second)
 	syncTick := time.NewTicker(5 * time.Minute)
+	retryTick := time.NewTicker(30 * time.Second)
 	defer lockTick.Stop()
 	defer syncTick.Stop()
+	defer retryTick.Stop()
 	for {
 		select {
 		case <-s.stop:
@@ -235,6 +265,16 @@ func (s *Server) background() {
 				s.syncAndFlush(ctx, v)
 				cancel()
 			}
+		case <-retryTick.C:
+			// 因为连不上而离线时不等 5 分钟：一次超时不该让界面只读那么久。
+			// 服务器明确拒绝（两步验证、限流）的不在这里重试，免得反复撞登录接口。
+			if v := s.v(); v != nil {
+				if st := v.Status(); st.Unlocked && !st.Online && st.OfflineRetry {
+					ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+					s.syncAndFlush(ctx, v)
+					cancel()
+				}
+			}
 		}
 	}
 }
@@ -242,9 +282,14 @@ func (s *Server) background() {
 // syncAndFlush 同步保险库，成功后把离线期间确认的主机公钥写回。
 func (s *Server) syncAndFlush(ctx context.Context, v *vault.Vault) error {
 	started := time.Now()
+	wasOnline := v.Status().Online
 	if err := v.Sync(ctx); err != nil {
-		s.vaultLog.Warn("同步保险库失败", "err", err, "took", time.Since(started))
+		st := v.Status()
+		s.vaultLog.Warn("同步保险库失败", "err", err, "took", time.Since(started), "online", st.Online, "reason", st.OfflineReason)
 		return err
+	}
+	if !wasOnline {
+		s.vaultLog.Info("保险库恢复在线", "took", time.Since(started))
 	}
 	s.vaultLog.Debug("保险库已同步", "took", time.Since(started))
 	s.hostKeys.flush(ctx, v, s.vaultLog)
@@ -256,6 +301,12 @@ func (s *Server) syncAndFlush(ctx context.Context, v *vault.Vault) error {
 
 // Handler 返回完整的 HTTP 处理器。
 func (s *Server) Handler() http.Handler {
+	return s.guard(s.routes())
+}
+
+// routes 返回不带安全检查的路由。浏览器的请求要先过 guard；命令行经内部套接字来的
+// 请求由 adminHandler 校验令牌。
+func (s *Server) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	api := func(pattern string, auth bool, h func(http.ResponseWriter, *http.Request) error) {
 		method, path, _ := strings.Cut(pattern, " ")
@@ -293,6 +344,14 @@ func (s *Server) Handler() http.Handler {
 	api("DELETE /sessions/{id}", true, s.handleCloseSession)
 	api("GET /sessions/{id}/stream", true, s.handleStream)
 	api("GET /terminals", true, s.handleListTerminals)
+	api("POST /files", true, s.handleCreateFiles)
+	api("GET /files/{id}/slots/{slot}/{op}", true, s.handleFileOp)
+	api("POST /files/{id}/slots/{slot}/{op}", true, s.handleFileOp)
+	api("PUT /files/{id}/slots/{slot}/{op}", true, s.handleFileOp)
+	api("GET /files/{id}/jobs", true, s.handleFileJobs)
+	api("POST /files/{id}/jobs", true, s.handleFileJobs)
+	api("PATCH /files/{id}/jobs/{job}", true, s.handleFileJobs)
+	api("DELETE /files/{id}/jobs/{job}", true, s.handleFileJobs)
 	api("GET /nodes", true, s.handleListNodes)
 	api("POST /nodes/enroll", true, s.handleEnrollNode)
 	api("DELETE /nodes/{id}", true, s.handleDeleteNode)
@@ -317,7 +376,7 @@ func (s *Server) Handler() http.Handler {
 		writeError(w, r, &apiError{Status: http.StatusNotFound, Code: "NOT_FOUND", Message: "接口不存在"})
 	})
 	mux.HandleFunc("/", s.handleStatic)
-	return s.guard(mux)
+	return mux
 }
 
 // guard 是所有请求都要过的安全检查：Host 白名单（防 DNS 重绑定）、Origin 一致
@@ -354,19 +413,30 @@ func (s *Server) guard(next http.Handler) http.Handler {
 			writeError(w, r, &apiError{Status: http.StatusForbidden, Code: "FORBIDDEN_ORIGIN", Message: "不允许的请求来源"})
 			return
 		}
+		// 上传的请求体是文件内容。它的类型不是表单能发出的那几种，跨站发不出来；
+		// 上面的 Origin 和 Sec-Fetch-Site 检查对它同样有效。
+		upload := isUpload(r)
 		if isAPI && unsafe && r.ContentLength != 0 {
 			mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-			if mt != "application/json" {
+			if mt != "application/json" && !(upload && mt == "application/octet-stream") {
 				writeError(w, r, &apiError{Status: http.StatusUnsupportedMediaType, Code: "BAD_REQUEST", Message: "请求体必须是 JSON"})
 				return
 			}
 		}
 		if isAPI {
 			h.Set("Cache-Control", "no-store")
-			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+			r.Body = http.MaxBytesReader(w, r.Body, bodyLimit(r))
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// bodyLimit 返回请求体的上限：一般的接口是一小段 JSON，上传的一段可以大得多。
+func bodyLimit(r *http.Request) int64 {
+	if isUpload(r) {
+		return uploadChunkMax
+	}
+	return 1 << 20
 }
 
 // hostAllowed 判断请求的 Host 是否可信。只监听本机时只接受回环地址；
@@ -465,7 +535,13 @@ func (s *Server) toAPIError(err error) *apiError {
 	case errors.Is(err, vault.ErrLocked):
 		return &apiError{Status: http.StatusLocked, Code: "VAULT_LOCKED", Message: "保险库已锁定，请输入主密码"}
 	case errors.Is(err, vault.ErrOfflineReadOnly):
-		return &apiError{Status: http.StatusConflict, Code: "VAULT_OFFLINE_READONLY", Message: "当前离线，不能修改资产"}
+		msg := "本机连不上 Vaultwarden，不能修改"
+		if v := s.v(); v != nil {
+			if reason := v.Status().OfflineReason; reason != "" {
+				msg += "（" + reason + "）"
+			}
+		}
+		return &apiError{Status: http.StatusConflict, Code: "VAULT_OFFLINE_READONLY", Message: msg}
 	case errors.Is(err, vault.ErrConflict):
 		return &apiError{Status: http.StatusConflict, Code: "VAULT_CONFLICT", Message: "这条资产已在别处被修改，已重新同步，请再试一次"}
 	case errors.Is(err, vault.ErrInvalidCredentials):

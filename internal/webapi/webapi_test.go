@@ -18,6 +18,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/xuebkgithub/webssh/internal/config"
+	"github.com/xuebkgithub/webssh/internal/logx"
 	"github.com/xuebkgithub/webssh/internal/sshx"
 	"github.com/xuebkgithub/webssh/internal/sshx/sshtest"
 	"github.com/xuebkgithub/webssh/internal/vault/vaulttest"
@@ -30,14 +31,22 @@ type harness struct {
 	http *http.Client
 }
 
-func newHarness(t *testing.T) *harness {
+func newHarness(t *testing.T) *harness { return newHarnessWithLogs(t, nil) }
+
+// newHarnessWithLogs 和 newHarness 一样，日志写进 logs（为 nil 时丢弃）。
+func newHarnessWithLogs(t *testing.T, logs *logx.Store) *harness {
 	t.Helper()
 	cfg, err := config.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	api := New(cfg, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if logs != nil {
+		log = logs.Logger()
+	}
+	api := New(cfg, nil, log)
 	api.Version = "test"
+	api.Logs = logs
 	ts := httptest.NewServer(api.Handler())
 	t.Cleanup(func() { ts.Close(); api.Close() })
 	jar, _ := cookiejar.New(nil)

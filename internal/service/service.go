@@ -155,6 +155,40 @@ func Stop() {
 	}
 }
 
+// Start 启动已经注册的服务。没有注册过时返回错误。
+func Start() error {
+	switch runtime.GOOS {
+	case "darwin":
+		path, err := launchdPlistPath()
+		if err != nil {
+			return err
+		}
+		if _, err := os.Stat(path); err != nil {
+			return errNotInstalled
+		}
+		domain := "gui/" + strconv.Itoa(os.Getuid())
+		// 没有加载时先加载；已经加载时这一步会失败，接着用 kickstart 拉起来。
+		exec.Command("launchctl", "bootstrap", domain, path).Run()
+		return run("launchctl", "kickstart", domain+"/"+launchdLabel)
+	case "linux":
+		if err := Precheck(); err != nil {
+			return err
+		}
+		if _, err := os.Stat(systemdUnitPath); err != nil {
+			return errNotInstalled
+		}
+		return run("systemctl", "start", systemdUnit)
+	case "windows":
+		if exec.Command("schtasks", "/Query", "/TN", windowsTask).Run() != nil {
+			return errNotInstalled
+		}
+		return run("schtasks", "/Run", "/TN", windowsTask)
+	}
+	return errors.New("这个系统不支持自动注册自启")
+}
+
+var errNotInstalled = errors.New("Agent 还没有注册为服务，请先执行 webssh-agent install")
+
 // Install 把 exe 注册为自启并立即启动。返回一句说明。
 func Install(exe, dataDir string) (string, error) {
 	switch runtime.GOOS {

@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +28,9 @@ const (
 
 	componentKey     = "component"
 	defaultComponent = "agent"
+	// 这两个键说明一条日志讲的是哪台机器（见 Machine）。
+	machineKey     = "machine"
+	machineNameKey = "machineName"
 )
 
 // Entry 是一条日志。Msg 已经带上了附加的键值。
@@ -36,6 +40,19 @@ type Entry struct {
 	Level     string    `json:"level"` // debug / info / warn / error
 	Component string    `json:"component"`
 	Msg       string    `json:"msg"`
+	// Machine 是这条日志说的那台机器：资产 ID、出口节点 ID，或 MachineLocal。
+	// 和哪台机器都无关的日志为空。MachineName 是它当时的名称。
+	Machine     string `json:"machine,omitempty"`
+	MachineName string `json:"machineName,omitempty"`
+}
+
+// MachineLocal 是 Agent 所在的这台机器（本机终端、本机磁盘）的机器 ID。
+const MachineLocal = "local"
+
+// MachineInfo 是日志里出现过的一台机器。
+type MachineInfo struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
 }
 
 // Store 保存日志。零值不可用，用 Open 创建。
@@ -87,6 +104,15 @@ func (s *Store) Logger() *slog.Logger { return slog.New(&handler{store: s}) }
 // Component 返回带模块名的 Logger。
 func Component(l *slog.Logger, name string) *slog.Logger { return l.With(componentKey, name) }
 
+// Machine 返回带机器的 Logger：它写的每条日志都记着是关于哪台机器的，界面和命令行
+// 可以按机器筛选。id 为空时原样返回。
+func Machine(l *slog.Logger, id, name string) *slog.Logger {
+	if id == "" {
+		return l
+	}
+	return l.With(machineKey, id, machineNameKey, name)
+}
+
 // SetVerbose 决定 Debug 级别的日志是否也留在内存里（界面上的“详细日志”）。
 // 文件里始终记录全部级别。
 func (s *Store) SetVerbose(on bool) { s.verbose.Store(on) }
@@ -104,13 +130,29 @@ func (s *Store) Close() {
 	}
 }
 
-// Add 写入一条日志。其他进程交来的日志也走这里。
+// Add 写入一条和哪台机器都无关的日志。
 func (s *Store) Add(t time.Time, level slog.Level, component, msg string) {
+	s.AddFor(t, level, component, msg, "", "")
+}
+
+// AddFor 写入一条日志，machine 和 machineName 说明它是关于哪台机器的（可以为空）。
+// 其他进程交来的日志也走这里。
+func (s *Store) AddFor(t time.Time, level slog.Level, component, msg, machine, machineName string) {
 	if component == "" {
 		component = defaultComponent
 	}
 	name := levelName(level)
-	line := t.Format("2006-01-02T15:04:05.000Z07:00") + " " + strings.ToUpper(name) + " [" + component + "] " + msg + "\n"
+	line := t.Format("2006-01-02T15:04:05.000Z07:00") + " " + strings.ToUpper(name) + " [" + component + "] " + msg
+	if machine != "" {
+		// 文件里把机器接在后面，和别的键值一样能搜。
+		var b strings.Builder
+		appendAttr(&b, "", slog.String(machineKey, machine))
+		if machineName != "" {
+			appendAttr(&b, "", slog.String(machineNameKey, machineName))
+		}
+		line += b.String()
+	}
+	line += "\n"
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -130,7 +172,7 @@ func (s *Store) Add(t time.Time, level slog.Level, component, msg string) {
 		return
 	}
 	s.seq++
-	e := Entry{Seq: s.seq, Time: t, Level: name, Component: component, Msg: msg}
+	e := Entry{Seq: s.seq, Time: t, Level: name, Component: component, Msg: msg, Machine: machine, MachineName: machineName}
 	if s.Tap != nil && level >= slog.LevelInfo {
 		s.Tap(e)
 	}
@@ -166,6 +208,34 @@ func (s *Store) rotateLocked() {
 // Since 返回序号大于 after 的日志，按时间顺序。minLevel 和 component 为空表示不筛选。
 // 条数超过 MaxBatch 时只返回最新的那些。last 是当前最大的序号，下次读取用它作 after。
 func (s *Store) Since(after int64, minLevel, component string) (entries []Entry, last int64) {
+	return s.Query(after, minLevel, component, "")
+}
+
+// Machines 返回内存里的日志提到过的机器，按名称排序。名称取最近一次出现的。
+func (s *Store) Machines() []MachineInfo {
+	s.mu.Lock()
+	names := map[string]string{}
+	for i := 0; i < s.count; i++ {
+		if e := s.ring[(s.start+i)%len(s.ring)]; e.Machine != "" {
+			names[e.Machine] = e.MachineName
+		}
+	}
+	s.mu.Unlock()
+	out := make([]MachineInfo, 0, len(names))
+	for id, name := range names {
+		out = append(out, MachineInfo{ID: id, Name: name})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+// Query 和 Since 一样，另外可以按机器筛选：machine 是机器的 ID 或名称，为空表示不筛选。
+func (s *Store) Query(after int64, minLevel, component, machine string) (entries []Entry, last int64) {
 	min := levelRank(minLevel)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -173,6 +243,9 @@ func (s *Store) Since(after int64, minLevel, component string) (entries []Entry,
 	for i := 0; i < s.count; i++ {
 		e := s.ring[(s.start+i)%len(s.ring)]
 		if e.Seq <= after || levelRank(e.Level) < min || (component != "" && e.Component != component) {
+			continue
+		}
+		if machine != "" && e.Machine != machine && (e.MachineName != machine || e.Machine == "") {
 			continue
 		}
 		entries = append(entries, e)
@@ -225,6 +298,8 @@ func levelRank(name string) int {
 type handler struct {
 	store     *Store
 	component string
+	machine   string
+	mname     string
 	attrs     string // 已格式化的 " k=v k=v"
 	prefix    string // WithGroup 累积的键前缀
 }
@@ -235,11 +310,20 @@ func (h *handler) Handle(_ context.Context, r slog.Record) error {
 	var b strings.Builder
 	b.WriteString(r.Message)
 	b.WriteString(h.attrs)
-	component := h.component
+	component, machine, mname := h.component, h.machine, h.mname
 	r.Attrs(func(a slog.Attr) bool {
-		if a.Key == componentKey && h.prefix == "" {
-			component = a.Value.String()
-			return true
+		if h.prefix == "" {
+			switch a.Key {
+			case componentKey:
+				component = a.Value.String()
+				return true
+			case machineKey:
+				machine = a.Value.String()
+				return true
+			case machineNameKey:
+				mname = a.Value.String()
+				return true
+			}
 		}
 		appendAttr(&b, h.prefix, a)
 		return true
@@ -248,7 +332,7 @@ func (h *handler) Handle(_ context.Context, r slog.Record) error {
 	if t.IsZero() {
 		t = time.Now()
 	}
-	h.store.Add(t, r.Level, component, b.String())
+	h.store.AddFor(t, r.Level, component, b.String(), machine, mname)
 	return nil
 }
 
@@ -257,9 +341,18 @@ func (h *handler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	var b strings.Builder
 	b.WriteString(h.attrs)
 	for _, a := range attrs {
-		if a.Key == componentKey && h.prefix == "" {
-			next.component = a.Value.String()
-			continue
+		if h.prefix == "" {
+			switch a.Key {
+			case componentKey:
+				next.component = a.Value.String()
+				continue
+			case machineKey:
+				next.machine = a.Value.String()
+				continue
+			case machineNameKey:
+				next.mname = a.Value.String()
+				continue
+			}
 		}
 		appendAttr(&b, h.prefix, a)
 	}

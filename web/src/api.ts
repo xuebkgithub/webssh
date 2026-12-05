@@ -61,6 +61,9 @@ export interface LogEntry {
   level: LogLevel
   component: string
   msg: string
+  // 这条日志说的是哪台机器：资产 ID、出口节点 ID，或 local（本机）。和机器无关的日志没有。
+  machine?: string
+  machineName?: string
 }
 export interface LogBatch {
   entries: LogEntry[]
@@ -167,6 +170,8 @@ export interface Status {
   email?: string
   serverUrl?: string
   lastSync?: string
+  // 保险库离线（只读）时的原因。
+  offlineReason?: string
   sessions?: number
   // 这个浏览器能不能用本机终端（开关打开，并且是本机，或允许了局域网设备）。
   localShell?: boolean
@@ -214,8 +219,10 @@ export interface SessionInfo {
   id: string
   assetId: string
   title: string
-  // 空是 SSH 资产，local 是本机终端，remote 是另一台 Agent 的终端（此时 path 是它的节点 ID）。
+  // 空是 SSH 资产，local 是本机终端，remote 是另一台 Agent 的终端（此时 path 是它的节点 ID），
+  // files 是文件会话：资产上的、本机磁盘的（path 是 local），或另一台 Agent 磁盘的（node 是它的节点 ID）。
   kind?: string
+  node?: string
   path: string
   pathName?: string
   // 经出口节点时 Agent 之间的传输方式；via 是经 Tailscale 时此刻的实际路径（"p2p"、"derp:<区域>"、"peer-relay"）。
@@ -230,9 +237,83 @@ export interface SessionInfo {
   exitError?: string
 }
 
+// 目录里的一项。mode 是权限位（例如 0o644），mtime 是毫秒。
+export interface FileEntry {
+  name: string
+  type: 'file' | 'dir' | 'link' | 'other'
+  size: number
+  mode: number
+  mtime: number
+  uid: number
+  gid: number
+  // 链接指向哪里、指向的是不是目录。
+  target?: string
+  targetDir?: boolean
+}
+
+export interface FileList {
+  path: string
+  home: string
+  entries: FileEntry[]
+  // 目录里的项太多，只给出了前一部分。
+  truncated: boolean
+}
+
+// 传输任务。copy 是主机上的复制（数据由 Agent 搬，关掉页面也接着跑）；upload 是浏览器传上去的
+// 一批文件（Agent 只记账，数据在浏览器手里）。
+export type JobState = 'running' | 'paused' | 'conflict' | 'waiting' | 'done' | 'failed' | 'canceled' | 'interrupted'
+export type ConflictChoice = 'overwrite' | 'skip' | 'rename'
+export interface JobConflict {
+  rel: string
+  dst: string
+  srcSize: number
+  srcMtime: number
+  dstSize: number
+  dstMtime: number
+}
+export interface FileJob {
+  id: string
+  kind: 'copy' | 'upload'
+  name: string
+  sources?: string[]
+  dest: string
+  // 来源在别的机器上时：它是谁（'local' 或 'asset:<ID>'）和名称。
+  from?: string
+  fromName?: string
+  policy: 'ask' | ConflictChoice
+  state: JobState
+  message?: string
+  scanning?: boolean
+  filesTotal: number
+  filesDone: number
+  filesSkipped: number
+  filesFailed: number
+  bytesTotal: number
+  bytesDone: number
+  speed: number
+  current?: string
+  conflicts: JobConflict[]
+  conflictCount: number
+  failures: { path: string; message: string }[]
+  createdAt: number
+  finishedAt?: number
+}
+export interface JobAction {
+  action: 'pause' | 'resume' | 'retry' | 'cancel' | 'resolve' | 'finish'
+  choice?: ConflictChoice
+  rel?: string
+  all?: boolean
+  filesTotal?: number
+  bytesTotal?: number
+  filesSkipped?: number
+  failures?: { path: string; message: string }[]
+}
+
 export interface RemoteTerminal {
   node: string
   name: string
+  // 还能打开它的磁盘（它的版本够新）。
+  files?: boolean
 }
 
 export interface Settings {
@@ -321,7 +402,8 @@ export const api = {
   tailnetDiag: () => call<DiagReport>('GET', '/tailnet/diag'),
   tailnetPing: (addr: string) => call<PingResult>('POST', '/tailnet/ping', { addr }),
   // after 是已经拿到的最大序号，只取它之后的。
-  logs: (after = 0) => call<LogBatch>('GET', `/logs?after=${after}`),
+  // source 为 files 时取文件操作日志（另一个文件，序号各算各的）。
+  logs: (after = 0, source = '') => call<LogBatch>('GET', `/logs?after=${after}${source ? `&source=${source}` : ''}`),
   setLogsVerbose: (on: boolean) => call<{ verbose: boolean }>('PUT', '/logs/verbose', { on }),
   setTransport: (transport: Transport) => call<{ relay: RelaySummary }>('PUT', '/transport', { transport }),
   relay: () => call<RelaySettings>('GET', '/relay'),
@@ -335,6 +417,13 @@ export const api = {
   openLocalSession: (cols: number, rows: number) =>
     call<{ session: SessionInfo }>('POST', '/sessions', { kind: 'local', cols, rows }),
   closeSession: (id: string) => call('DELETE', `/sessions/${id}`),
+  // 打开一条资产上的文件。连接过程和打开终端一样（选路、首次确认指纹），得到的是 kind 为 files 的会话。
+  openFiles: (assetId: string, acceptHostKey?: string, path?: string) =>
+    call<{ session: SessionInfo; warning?: string; steps?: ConnectStep[] }>('POST', '/files', { assetId, acceptHostKey, path }),
+  // Agent 所在机器的磁盘。权限跟着"本机终端"的开关。
+  openLocalFiles: () => call<{ session: SessionInfo }>('POST', '/files', { local: true }),
+  // 本账号另一台 Agent 所在机器的磁盘。那台机器要自己打开"允许其他 Agent 打开本机终端"。
+  openNodeFiles: (node: string) => call<{ session: SessionInfo }>('POST', '/files', { node }),
   settings: () => call<Settings>('GET', '/settings'),
   saveSettings: (s: Partial<Settings>) => call<Settings>('PUT', '/settings', s),
   // 更新任务在 Agent 后台执行：下面三个只是开始或取消，进度和日志用 update(after) 取，
@@ -348,4 +437,73 @@ export const api = {
 export function streamURL(sessionId: string): string {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
   return `${proto}//${location.host}/api/v1/sessions/${sessionId}/stream`
+}
+
+// 一个文件会话上的操作。slot 是哪一栏：现在只有 0（那条资产）。接口见 docs/接口与协议.md 第 10 节。
+export function fileApi(sessionId: string, slot = 0) {
+  const base = `/files/${sessionId}/slots/${slot}`
+  const q = (path: string) => `?path=${encodeURIComponent(path)}`
+  return {
+    // path 为空时列主目录。
+    list: (path = '') => call<FileList>('GET', `${base}/list${q(path)}`),
+    stat: (path: string) => call<{ path: string; entry: FileEntry }>('GET', `${base}/stat${q(path)}`),
+    usage: (path: string) => call<{ total: number; free: number }>('GET', `${base}/usage${q(path)}`),
+    mkdir: (path: string) => call<{ path: string }>('POST', `${base}/mkdir`, { path }),
+    rename: (from: string, to: string, overwrite = false) => call<{ path: string }>('POST', `${base}/rename`, { from, to, overwrite }),
+    remove: (path: string, recursive: boolean) => call('POST', `${base}/remove`, { path, recursive }),
+    chmod: (path: string, mode: number) => call('POST', `${base}/chmod`, { path, mode }),
+    chown: (path: string, uid: number, gid: number) => call('POST', `${base}/chown`, { path, uid, gid }),
+    // 这个文件传到哪了：exists 是正式的文件在不在，partSize 是可以从哪接着传，done 是这个任务里它已经传完了。
+    // 续传的位置由任务记着，来源的大小或修改时间变了就是 0。
+    uploadProbe: (path: string, job: string, size: number, mtime: number) =>
+      call<{ path: string; partSize: number; exists: boolean; isDir?: boolean; size?: number; mtime?: number; done?: boolean }>(
+        'GET',
+        `${base}/upload${q(path)}&job=${job}&size=${size}&mtime=${Math.round(mtime)}`,
+      ),
+    downloadURL: (path: string) => `/api/v1${base}/download${q(path)}`,
+    // 把几个文件或目录打成一个 zip 下载。
+    archiveURL: (paths: string[], name: string) =>
+      `/api/v1${base}/archive?${paths.map((p) => 'path=' + encodeURIComponent(p)).join('&')}&name=${encodeURIComponent(name)}`,
+    // 给一个路径找个还没被占用的名字：a.txt → a (1).txt。
+    freeName: (path: string) => call<{ path: string }>('GET', `${base}/freename${q(path)}`),
+    jobs: () => call<{ jobs: FileJob[] }>('GET', `/files/${sessionId}/jobs`),
+    createJob: (job: { kind: 'copy' | 'upload'; name?: string; from?: string; sources?: string[]; dest: string; policy?: string; filesTotal?: number; bytesTotal?: number }) =>
+      call<{ job: FileJob }>('POST', `/files/${sessionId}/jobs`, job),
+    jobAction: (id: string, a: JobAction) => call<{ job: FileJob }>('PATCH', `/files/${sessionId}/jobs/${id}`, a),
+    removeJob: (id: string) => call('DELETE', `/files/${sessionId}/jobs/${id}`),
+    // 上传文件的一段。用 XMLHttpRequest 是为了拿到发送进度；abort 之后以 FILE_CANCELED 结束。
+    uploadChunk(
+      path: string,
+      chunk: Blob,
+      offset: number,
+      total: number,
+      opts: { job: string; mtime?: number; overwrite?: boolean; onProgress?: (sent: number) => void; signal?: AbortSignal },
+    ): Promise<{ path: string; size: number; done: boolean }> {
+      return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest()
+        let url = `/api/v1${base}/upload${q(path)}&offset=${offset}&total=${total}`
+        if (opts.mtime) url += `&mtime=${Math.round(opts.mtime)}`
+        if (opts.overwrite) url += '&overwrite=1'
+        url += `&job=${opts.job}`
+        xhr.open('PUT', url)
+        xhr.setRequestHeader('Content-Type', 'application/octet-stream')
+        xhr.upload.onprogress = (ev) => opts.onProgress?.(ev.loaded)
+        xhr.onerror = () => reject(new ApiError(0, { code: 'AGENT_UNREACHABLE', message: '连不上 Agent，它可能已退出或正在重启' }))
+        xhr.onabort = () => reject(new ApiError(0, { code: 'FILE_CANCELED', message: '已取消' }))
+        xhr.onload = () => {
+          let data: Record<string, unknown> = {}
+          try {
+            data = JSON.parse(xhr.responseText)
+          } catch {
+            /* 没有响应体 */
+          }
+          if (xhr.status >= 200 && xhr.status < 300) resolve(data as { path: string; size: number; done: boolean })
+          else reject(new ApiError(xhr.status, data))
+        }
+        if (opts.signal?.aborted) return void reject(new ApiError(0, { code: 'FILE_CANCELED', message: '已取消' }))
+        opts.signal?.addEventListener('abort', () => xhr.abort(), { once: true })
+        xhr.send(chunk)
+      })
+    },
+  }
 }

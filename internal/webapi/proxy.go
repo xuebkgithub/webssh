@@ -50,16 +50,17 @@ func (s *Server) resumeDial(ctx context.Context, sessionID, nodeID, resumeID str
 	dctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	conn, err := s.dialer.Resume(dctx, nodeID, resumeID)
+	clog := s.sessionLog(s.connLog, sessionID)
 	if err == nil {
-		s.connLog.Info("已重新拨到出口节点，续传会话", "session", sessionID, "node", nodeID)
+		clog.Info("已重新拨到出口节点，续传会话", "session", sessionID, "node", nodeID)
 		return conn, 0, ""
 	}
 	if errors.Is(err, tunnel.ErrResumeGone) {
-		s.connLog.Warn("出口端已经没有要续传的连接", "session", sessionID, "node", nodeID)
+		clog.Warn("出口端已经没有要续传的连接", "session", sessionID, "node", nodeID)
 		return nil, http.StatusGone, "出口端的连接已不存在"
 	}
 	e := s.toAPIError(err)
-	s.connLog.Debug("续传时拨不到出口节点", "session", sessionID, "node", nodeID, "code", e.Code, "err", err)
+	clog.Debug("续传时拨不到出口节点", "session", sessionID, "node", nodeID, "code", e.Code, "err", err)
 	return nil, http.StatusServiceUnavailable, strings.TrimSuffix(e.Message, "。")
 }
 
@@ -73,8 +74,10 @@ type proxyLink struct {
 	bound   chan struct{} // 第一次连上时关闭
 	gone    *time.Timer
 	replies chan ipc.Msg
-	// shell 表示它持有的是本机的终端（别的 Agent 打开的远程终端）。
+	// shell 表示它持有的是本机的终端（别的 Agent 打开的远程终端）或本机的磁盘，
+	// 受"允许其他 Agent 打开本机终端"开关限制。files 表示是后一种。
 	shell bool
+	files bool
 }
 
 func (p *proxyLink) send(m ipc.Msg) error {
@@ -141,7 +144,7 @@ func (s *Server) exitProxy(ctx context.Context, req tunnel.ProxyRequest) (func(n
 func (s *Server) startProxy(ctx context.Context, req tunnel.ProxyRequest) (*proxyLink, error) {
 	in := &s.internal
 	id := session.NewID()
-	p := &proxyLink{id: id, bound: make(chan struct{}), replies: make(chan ipc.Msg, 2), shell: req.Shell}
+	p := &proxyLink{id: id, bound: make(chan struct{}), replies: make(chan ipc.Msg, 2), shell: req.Shell || req.Files, files: req.Files}
 	in.mu.Lock()
 	in.proxies[id] = p
 	in.mu.Unlock()
@@ -182,7 +185,7 @@ func (s *Server) startProxy(ctx context.Context, req tunnel.ProxyRequest) (*prox
 		fail()
 		return nil, errors.New("出口端的会话进程没有启动成功")
 	}
-	if err := p.send(ipc.Msg{T: "connect", Addr: req.Addr, TimeoutMs: 5000, Local: req.Shell, Cols: req.Cols, Rows: req.Rows}); err != nil {
+	if err := p.send(ipc.Msg{T: "connect", Addr: req.Addr, TimeoutMs: 5000, Local: req.Shell, Files: req.Files, Cols: req.Cols, Rows: req.Rows}); err != nil {
 		fail()
 		return nil, err
 	}
@@ -197,6 +200,24 @@ func (s *Server) startProxy(ctx context.Context, req tunnel.ProxyRequest) (*prox
 		return nil, &tunnel.TargetError{Reason: "连接超时"}
 	}
 	log := logx.Component(s.sessLog, "tunnel")
+	if req.Files {
+		if !reply.OK {
+			fail()
+			msg := "文件服务启动失败"
+			if reply.Err != nil && reply.Err.Message != "" {
+				msg = reply.Err.Message
+			}
+			log.Warn("其他 Agent 要访问本机的文件，但文件服务启动失败", "err", msg)
+			return nil, &tunnel.TargetError{Reason: msg}
+		}
+		// 别的机器能读写本机的文件了：登录那一类里记一条，文件日志里也记，之后它做的
+		// 每个操作由会话进程记在文件日志里。
+		s.authLog.Warn("本账号的另一台 Agent 打开了本机的文件", "id", id, "keep", keep.String())
+		if s.filesLog != nil {
+			logx.Machine(s.filesLog, logx.MachineLocal, "本机").Warn("本账号的另一台 Agent 打开了本机的文件", "id", id, "by", "其他 Agent")
+		}
+		return p, nil
+	}
 	if req.Shell {
 		if !reply.OK {
 			fail()
@@ -240,7 +261,7 @@ func (s *Server) serveProxyLink(ctx context.Context, conn *websocket.Conn, id st
 			return
 		}
 		// 上一次运行留下的：接回来，等发起端来续传。
-		p = &proxyLink{id: id, bound: make(chan struct{}), replies: make(chan ipc.Msg, 2), shell: hello.Local}
+		p = &proxyLink{id: id, bound: make(chan struct{}), replies: make(chan ipc.Msg, 2), shell: hello.Local, files: hello.Files}
 		in.proxies[id] = p
 		logx.Component(s.sessLog, "tunnel").Info("已接回上次运行留下的代理连接", "id", id, "pid", hello.PID)
 	}
@@ -283,11 +304,14 @@ func (s *Server) serveProxyLink(ctx context.Context, conn *websocket.Conn, id st
 			default:
 			}
 		case "log":
-			if s.Logs != nil {
-				t := m.Time
-				if t.IsZero() {
-					t = time.Now()
-				}
+			t := m.Time
+			if t.IsZero() {
+				t = time.Now()
+			}
+			if m.Component == "files" && s.FileLogs != nil {
+				// 别的 Agent 在本机磁盘上做的操作：记在本机名下。
+				s.FileLogs.AddFor(t, logx.ParseLevel(m.Level), m.Component, m.Text, logx.MachineLocal, "本机")
+			} else if s.Logs != nil {
 				s.Logs.Add(t, logx.ParseLevel(m.Level), m.Component, m.Text)
 			}
 		}

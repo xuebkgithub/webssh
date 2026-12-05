@@ -59,6 +59,8 @@ type ProxyRequest struct {
 	// Shell 为 true 时不连目标地址，而是打开本机的终端，Cols 和 Rows 是窗口尺寸。
 	Shell      bool
 	Cols, Rows int
+	// Files 为 true 时也不连目标地址，而是在续传流上提供本机磁盘的 SFTP 服务。
+	Files bool
 }
 
 // ExitStatus 是出口节点的在线状态。Relay 模式下 Connected 表示控制连接在线，
@@ -284,7 +286,7 @@ func (e *Exit) serveConn(ctx context.Context, nc net.Conn) {
 				continue
 			}
 			if r.Type == capsRequest && proto >= 3 {
-				b, _ := json.Marshal(Caps{Shell: e.shellAllowed()})
+				b, _ := json.Marshal(Caps{Shell: e.shellAllowed(), Files: proto >= 4 && e.shellAllowed()})
 				r.Reply(true, b)
 				continue
 			}
@@ -299,6 +301,8 @@ func (e *Exit) serveConn(ctx context.Context, nc net.Conn) {
 			go e.proxy(ctx, nc)
 		case nc.ChannelType() == shellChannel && proto >= 3:
 			go e.shell(ctx, nc)
+		case nc.ChannelType() == filesChannel && proto >= 4:
+			go e.files(ctx, nc)
 		default:
 			nc.Reject(ssh.Prohibited, "不支持的通道类型")
 		}
@@ -339,6 +343,21 @@ func (e *Exit) shell(ctx context.Context, nc ssh.NewChannel) {
 		return
 	}
 	e.handOver(ctx, nc, ProxyRequest{Shell: true, Cols: int(open.Cols), Rows: int(open.Rows), Keep: time.Duration(open.KeepSeconds) * time.Second})
+}
+
+// files 处理一个 files@webssh 通道：对方要读写本机的磁盘。和终端是同一个开关。
+func (e *Exit) files(ctx context.Context, nc ssh.NewChannel) {
+	var open filesOpen
+	if err := ssh.Unmarshal(nc.ExtraData(), &open); err != nil {
+		nc.Reject(ssh.ConnectionFailed, "请求格式错误")
+		return
+	}
+	if !e.shellAllowed() {
+		e.Log.Warn("拒绝了其他 Agent 访问本机文件的请求：本机没有允许")
+		nc.Reject(ssh.Prohibited, shellDisabled)
+		return
+	}
+	e.handOver(ctx, nc, ProxyRequest{Files: true, Keep: time.Duration(open.KeepSeconds) * time.Second})
 }
 
 // proxy 处理一个 proxy@webssh 通道：目标连接由会话进程持有，这里只把通道交给它。

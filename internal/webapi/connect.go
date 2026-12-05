@@ -11,6 +11,7 @@ import (
 
 	"github.com/xuebkgithub/webssh/internal/asset"
 	"github.com/xuebkgithub/webssh/internal/ipc"
+	"github.com/xuebkgithub/webssh/internal/logx"
 	"github.com/xuebkgithub/webssh/internal/node"
 	"github.com/xuebkgithub/webssh/internal/sshx"
 	"github.com/xuebkgithub/webssh/internal/tunnel"
@@ -105,10 +106,16 @@ type connectResult struct {
 // wantPath 非空时只走指定的路径（"direct" 或节点 ID）。
 // 主机公钥校验总在发送凭据之前；认证失败立即停止，不换路径重试。
 // 连接由一个会话进程建立并持有，各条路径在同一个会话进程里依次尝试。
-func (s *Server) connectAsset(ctx context.Context, a asset.Asset, known, accept, wantPath string) (_ *connectResult, retErr error) {
-	var link *holderLink
+func (s *Server) connectAsset(ctx context.Context, a asset.Asset, known, accept, wantPath string) (*connectResult, error) {
+	return s.connectAssetOn(ctx, nil, a, known, accept, wantPath)
+}
+
+// connectAssetOn 和 connectAsset 一样，但 on 不为 nil 时不另起会话进程，让这个已经在跑的
+// 文件会话的进程去连（它要从这台主机读文件）。失败时不动 on。
+func (s *Server) connectAssetOn(ctx context.Context, on *holderLink, a asset.Asset, known, accept, wantPath string) (_ *connectResult, retErr error) {
+	link := on
 	defer func() {
-		if retErr != nil && link != nil {
+		if retErr != nil && link != nil && on == nil {
 			link.Close()
 		}
 	}()
@@ -163,7 +170,8 @@ func (s *Server) connectAsset(ctx context.Context, a asset.Asset, known, accept,
 
 	res := &connectResult{}
 	began := time.Now()
-	s.connLog.Info("开始连接", "asset", a.ID, "name", a.Name, "addr", a.Addr(), "route", route, "wantPath", wantPath,
+	clog := logx.Machine(s.connLog, a.ID, a.Name)
+	clog.Info("开始连接", "addr", a.Addr(), "route", route, "wantPath", wantPath,
 		"candidates", strings.Join(candidates, ","), "firstTime", known == "")
 	try := func(nodeID string, timeout time.Duration) error {
 		started := time.Now()
@@ -200,12 +208,12 @@ func (s *Server) connectAsset(ctx context.Context, a asset.Asset, known, accept,
 			e := s.toAPIError(err)
 			step.Code, step.Message = e.Code, e.Message
 			res.steps = append(res.steps, step)
-			s.connLog.Info("这条路径没有连通", "asset", a.ID, "path", step.Path, "code", e.Code, "err", err, "took", time.Since(started))
+			clog.Info("这条路径没有连通", "path", step.Path, "code", e.Code, "err", err, "took", time.Since(started))
 			return err
 		}
 		step.OK, step.Message = true, "已连接"
 		res.steps = append(res.steps, step)
-		s.connLog.Info("连接成功", "asset", a.ID, "name", a.Name, "path", step.Path, "took", time.Since(started), "total", time.Since(began))
+		clog.Info("连接成功", "path", step.Path, "took", time.Since(started), "total", time.Since(began))
 		res.link, res.presented, res.node = link, presented, nodeID
 		if nodeID != "" {
 			res.nodeName, res.transport = nodeName(nodeID), acc.Mode()
@@ -235,9 +243,9 @@ func (s *Server) connectAsset(ctx context.Context, a asset.Asset, known, accept,
 		s.paths.forget(a.ID)
 		e := *s.toAPIError(err)
 		if e.Code == "HOST_KEY_UNKNOWN" {
-			s.connLog.Info("首次连接，等待用户确认主机指纹", "asset", a.ID, "name", a.Name)
+			clog.Info("首次连接，等待用户确认主机指纹")
 		} else {
-			s.connLog.Warn("连接失败", "asset", a.ID, "name", a.Name, "code", e.Code, "err", err, "tried", len(res.steps), "total", time.Since(began))
+			clog.Warn("连接失败", "code", e.Code, "err", err, "tried", len(res.steps), "total", time.Since(began))
 		}
 		extra := map[string]any{}
 		for k, v := range e.Extra {

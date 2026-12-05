@@ -10,6 +10,8 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+
+	"github.com/xuebkgithub/webssh/internal/logx"
 )
 
 // 默认参数，见 docs/接口与协议.md 第 4 节。
@@ -46,6 +48,23 @@ type Meta struct {
 	// Kind 是终端的种类：空是 SSH 资产，"local" 是本机终端，"remote" 是另一台 Agent 的终端
 	// （这时 Path 是那台 Agent 的节点 ID）。
 	Kind string `json:"kind,omitempty"`
+	// Node 只用于文件会话：打开的是另一台 Agent 的磁盘时，是那台 Agent 的节点 ID
+	// （Path 也是它）。
+	Node string `json:"node,omitempty"`
+	// By 是谁打开的：空是浏览器，"cli" 是命令行（ls、cp）。命令行打开的不给浏览器看。
+	By string `json:"by,omitempty"`
+}
+
+// Machine 返回这个会话操作的是哪台机器，日志按它归类：SSH 会话是资产，远程终端是
+// 那台 Agent（节点 ID），本机终端是 logx.MachineLocal。
+func (m Meta) Machine() (id, name string) {
+	switch {
+	case m.Kind == "remote" || m.Node != "":
+		return m.Path, m.PathName
+	case m.Kind == "local" || m.Path == "local":
+		return logx.MachineLocal, "本机"
+	}
+	return m.AssetID, m.Title
 }
 
 // Info 是会话的对外状态。
@@ -111,12 +130,17 @@ func NewID() string {
 	return hex.EncodeToString(b)
 }
 
+func logMachine(log *slog.Logger, meta Meta) *slog.Logger {
+	id, name := meta.Machine()
+	return logx.Machine(log, id, name)
+}
+
 func newSession(id string, created time.Time, term Terminal, meta Meta, ringSize int, window int64, log *slog.Logger) *Session {
 	if log == nil {
 		log = discard
 	}
 	s := &Session{
-		id: id, created: created, term: term, window: window, meta: meta, log: log.With("session", id),
+		id: id, created: created, term: term, window: window, meta: meta, log: logMachine(log, meta).With("session", id),
 		ring: make([]byte, ringSize), subs: map[*Subscriber]struct{}{}, detachedAt: time.Now(),
 	}
 	s.cond = sync.NewCond(&s.mu)
@@ -417,6 +441,10 @@ type Manager struct {
 	Keep func() time.Duration
 	// Log 记录会话的生命周期，可为 nil。不记录终端内容。
 	Log *slog.Logger
+	// Busy 报告一个会话是不是还有事在做（文件会话的传输任务）；为真时不按"无人附着"回收。可为 nil。
+	Busy func(id string) bool
+	// LogFor 可以让某些会话的生命周期记到别处（文件会话记进文件操作日志）；返回 nil 时用 Log。
+	LogFor func(Meta) *slog.Logger
 
 	mu       sync.Mutex
 	sessions map[string]*Session
@@ -439,11 +467,17 @@ func (m *Manager) Add(term Terminal, meta Meta) *Session {
 // AddWithID 用指定的 ID 和创建时间创建会话：主进程重启后把仍在运行的会话接回来时，
 // 沿用原来的 ID，浏览器里的标签才能对上。
 func (m *Manager) AddWithID(id string, created time.Time, term Terminal, meta Meta) *Session {
-	s := newSession(id, created, term, meta, m.RingSize, m.FlowWindow, m.Log)
+	log := m.Log
+	if m.LogFor != nil {
+		if l := m.LogFor(meta); l != nil {
+			log = l
+		}
+	}
+	s := newSession(id, created, term, meta, m.RingSize, m.FlowWindow, log)
 	m.mu.Lock()
 	m.sessions[s.id] = s
 	m.mu.Unlock()
-	s.log.Info("会话已创建", "asset", meta.AssetID, "title", meta.Title, "path", meta.Path, "transport", meta.Transport)
+	s.log.Info("会话已创建", "title", meta.Title, "path", meta.Path, "transport", meta.Transport)
 	return s
 }
 
@@ -539,6 +573,10 @@ func (m *Manager) Reap(now time.Time) {
 		case s.exited && idle > time.Minute:
 			victims[id] = "已结束，清理"
 		case idle > keep:
+			if m.Busy != nil && m.Busy(id) {
+				s.detachedAt = now // 忙完之后重新计时
+				break
+			}
 			victims[id] = "无人附着超过保留时长"
 		}
 		s.mu.Unlock()

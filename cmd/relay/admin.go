@@ -1,0 +1,392 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/xuebkgithub/webssh/internal/clitable"
+	"github.com/xuebkgithub/webssh/internal/relay"
+)
+
+// 管理接口和管理命令。约定见 docs/命令行与文件管理方案.md 第 3 节。
+//
+// 管理接口是数据目录里的本机套接字 relay.sock（0600），不经网络端口，也不要令牌：
+// 能连上它的只有容器里和 Relay 同一个用户的进程（docker compose exec）。
+
+const (
+	exitOK         = 0
+	exitFailed     = 1
+	exitNotRunning = 2
+)
+
+func socketPath(dataDir string) string { return filepath.Join(dataDir, "relay.sock") }
+
+// serveAdmin 开始监听管理接口，返回停止它的函数。
+func serveAdmin(dataDir string, srv *relay.Server, log *slog.Logger) (stop func(), err error) {
+	path := socketPath(dataDir)
+	if len(path) > 100 {
+		return nil, errors.New("数据目录的路径太长，放不下套接字")
+	}
+	// 上次运行留下的套接字文件已经没有人在听，删掉才能重新绑定。
+	os.Remove(path)
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		return nil, err
+	}
+	os.Chmod(path, 0o600)
+	var rotate sync.Mutex
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, srv.Stats())
+	})
+	mux.HandleFunc("GET /token", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"token": srv.Token()})
+	})
+	mux.HandleFunc("POST /token/rotate", func(w http.ResponseWriter, r *http.Request) {
+		rotate.Lock()
+		defer rotate.Unlock()
+		token, err := rotateToken(dataDir)
+		if err != nil {
+			writeJSON(w, http.StatusConflict, map[string]any{"message": err.Error()})
+			return
+		}
+		srv.SetToken(token)
+		writeJSON(w, http.StatusOK, map[string]any{"token": token})
+	})
+	hs := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go hs.Serve(ln)
+	log.Info("管理接口已监听", "socket", path)
+	return func() {
+		hs.Close()
+		os.Remove(path)
+	}, nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v)
+}
+
+// rotateToken 生成新令牌并写回 relay.toml。令牌来自环境变量时拒绝：写了文件也不生效。
+func rotateToken(dataDir string) (string, error) {
+	if os.Getenv("WEBSSH_RELAY_TOKEN") != "" {
+		return "", errors.New("令牌来自环境变量 WEBSSH_RELAY_TOKEN，不能在这里更换。改环境变量后重启，或去掉它改用 relay.toml")
+	}
+	token := newToken()
+	if err := writeToken(filepath.Join(dataDir, "relay.toml"), token); err != nil {
+		return "", fmt.Errorf("写不了 relay.toml，令牌没有更换: %w", err)
+	}
+	return token, nil
+}
+
+// writeToken 把 relay.toml 里的 token 一项换成新值，其余的行原样保留。先写临时文件再改名。
+func writeToken(path, token string) error {
+	line := `token = "` + token + `"`
+	var lines []string
+	if b, err := os.ReadFile(path); err == nil {
+		lines = strings.Split(strings.TrimRight(string(b), "\n"), "\n")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	done := false
+	for i, l := range lines {
+		k, _, ok := strings.Cut(l, "=")
+		if ok && !strings.HasPrefix(strings.TrimSpace(l), "#") && strings.EqualFold(strings.TrimSpace(k), "token") {
+			lines[i], done = line, true
+		}
+	}
+	if !done {
+		lines = append(lines, line)
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// ---- 命令 ----
+
+func printHelp(w io.Writer) {
+	fmt.Fprint(w, `webssh-relay：WebSSH 的中继。
+
+  webssh-relay [-data 目录]    运行
+  webssh-relay healthcheck     探测本机服务，供容器健康检查用
+  webssh-relay status          版本、在线节点、隧道连接数、各来源地址的占用
+  webssh-relay token show      查看令牌
+  webssh-relay token rotate    更换令牌并写回 relay.toml，立即生效；已有的连接保留
+  webssh-relay config check    检查 relay.toml 和环境变量，列出生效的值和来源
+  webssh-relay -version        显示版本
+
+通用参数: -data <数据目录>（或环境变量 WEBSSH_RELAY_DATA，默认 /data）  -json（输出 JSON）
+退出码: 0 成功，1 失败，2 Relay 没有在运行
+
+在容器里执行：docker compose exec webssh /app/webssh-relay status
+`)
+}
+
+var errNotRunning = errors.New("Relay 没有在运行，或者它的管理接口不可用（看启动日志）")
+
+type relayCLI struct {
+	dataDir string
+	asJSON  bool
+	out     io.Writer
+}
+
+func runCLI(name string, args []string) int {
+	if name == "help" {
+		printHelp(os.Stdout)
+		return exitOK
+	}
+	c := &relayCLI{out: os.Stdout}
+	fs := flag.NewFlagSet("webssh-relay "+name, flag.ContinueOnError)
+	fs.Usage = func() { printHelp(os.Stderr) }
+	fs.StringVar(&c.dataDir, "data", cmp(os.Getenv("WEBSSH_RELAY_DATA"), "/data"), "数据目录")
+	fs.BoolVar(&c.asJSON, "json", false, "输出 JSON")
+	// 允许选项写在位置参数后面。
+	var pos []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return exitFailed
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		pos = append(pos, fs.Arg(0))
+		args = fs.Args()[1:]
+	}
+	var err error
+	switch {
+	case name == "status" && len(pos) == 0:
+		err = c.status()
+	case name == "token" && len(pos) == 1 && pos[0] == "show":
+		err = c.tokenShow()
+	case name == "token" && len(pos) == 1 && pos[0] == "rotate":
+		err = c.tokenRotate()
+	case name == "config" && len(pos) == 1 && pos[0] == "check":
+		err = c.configCheck()
+	default:
+		printHelp(os.Stderr)
+		return exitFailed
+	}
+	switch {
+	case err == nil:
+		return exitOK
+	case errors.Is(err, errNotRunning):
+		fmt.Fprintln(os.Stderr, err)
+		return exitNotRunning
+	}
+	fmt.Fprintln(os.Stderr, "失败:", err)
+	return exitFailed
+}
+
+// call 调用运行中的 Relay 的管理接口。
+func (c *relayCLI) call(method, path string, out any) error {
+	socket := socketPath(c.dataDir)
+	hc := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", socket)
+		},
+	}}
+	req, err := http.NewRequest(method, "http://relay"+path, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		var ne *net.OpError
+		if errors.As(err, &ne) && ne.Op == "dial" {
+			if errors.Is(ne.Err, os.ErrPermission) {
+				return errors.New("没有权限连接 Relay 的管理接口，要用运行 Relay 的那个用户执行")
+			}
+			return errNotRunning
+		}
+		return err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode >= 400 {
+		var e struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(raw, &e) == nil && e.Message != "" {
+			return errors.New(e.Message)
+		}
+		return fmt.Errorf("管理接口返回 %d", resp.StatusCode)
+	}
+	return json.Unmarshal(raw, out)
+}
+
+func (c *relayCLI) emit(v any) bool {
+	if !c.asJSON {
+		return false
+	}
+	enc := json.NewEncoder(c.out)
+	enc.SetIndent("", "  ")
+	enc.Encode(v)
+	return true
+}
+
+func (c *relayCLI) status() error {
+	var st relay.Stats
+	if err := c.call("GET", "/status", &st); err != nil {
+		if errors.Is(err, errNotRunning) && c.asJSON {
+			c.emit(map[string]any{"running": false})
+		}
+		return err
+	}
+	if c.asJSON {
+		raw, _ := json.Marshal(st)
+		var m map[string]any
+		json.Unmarshal(raw, &m)
+		m["running"] = true
+		c.emit(m)
+		return nil
+	}
+	tw := clitable.New(c.out)
+	ver := st.Version
+	if st.Latest != "" && st.Latest != st.Version {
+		ver += "（有新版本 " + st.Latest + "）"
+	}
+	fmt.Fprintf(tw, "版本\t%s\n", ver)
+	fmt.Fprintf(tw, "已运行\t%s\n", time.Since(st.Started).Round(time.Second))
+	fmt.Fprintf(tw, "隧道连接\t%d / %d\n", st.Connections, st.MaxConnections)
+	per := "不限"
+	if st.MaxPerSource > 0 {
+		per = fmt.Sprint(st.MaxPerSource)
+	}
+	fmt.Fprintf(tw, "每个来源的上限\t%s\n", per)
+	fmt.Fprintf(tw, "在线节点\t%d\n", len(st.Nodes))
+	tw.Flush()
+	if len(st.Nodes) > 0 {
+		fmt.Fprintln(c.out)
+		tw = clitable.New(c.out)
+		fmt.Fprintln(tw, "节点\t版本\t来源地址\t上线时间")
+		for _, n := range st.Nodes {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", n.ID, n.Version, n.IP, n.Since.Local().Format("2006-01-02 15:04:05"))
+		}
+		tw.Flush()
+	}
+	if len(st.Sources) > 0 {
+		fmt.Fprintln(c.out)
+		tw = clitable.New(c.out)
+		fmt.Fprintln(tw, "来源地址\t占用的连接")
+		srcs := make([]string, 0, len(st.Sources))
+		for s := range st.Sources {
+			srcs = append(srcs, s)
+		}
+		sort.Strings(srcs)
+		for _, s := range srcs {
+			fmt.Fprintf(tw, "%s\t%d\n", s, st.Sources[s])
+		}
+		tw.Flush()
+	}
+	return nil
+}
+
+func (c *relayCLI) tokenShow() error {
+	var out struct {
+		Token string `json:"token"`
+	}
+	err := c.call("GET", "/token", &out)
+	if errors.Is(err, errNotRunning) {
+		// 没在运行时读配置：这是下次启动会用的令牌。
+		s, _, _, lerr := loadFrom(c.dataDir, false)
+		if lerr != nil {
+			return lerr
+		}
+		out.Token = s.Token
+		fmt.Fprintln(os.Stderr, "Relay 没有在运行，下面是配置里的令牌")
+	} else if err != nil {
+		return err
+	}
+	if !c.emit(out) {
+		fmt.Fprintln(c.out, out.Token)
+	}
+	return nil
+}
+
+func (c *relayCLI) tokenRotate() error {
+	var out struct {
+		Token string `json:"token"`
+	}
+	err := c.call("POST", "/token/rotate", &out)
+	running := true
+	if errors.Is(err, errNotRunning) {
+		running = false
+		if out.Token, err = rotateToken(c.dataDir); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	}
+	if c.emit(out) {
+		return nil
+	}
+	fmt.Fprintln(c.out, out.Token)
+	if running {
+		fmt.Fprintln(os.Stderr, "新令牌已生效。已有的连接保留，新的连接要用新令牌：在任意一台 Agent 的“设置 → 节点与中继”里把 Relay 的令牌改成它")
+	} else {
+		fmt.Fprintln(os.Stderr, "新令牌已写入 relay.toml，Relay 下次启动时生效")
+	}
+	return nil
+}
+
+func (c *relayCLI) configCheck() error {
+	s, src, _, err := loadFrom(c.dataDir, false)
+	token := s.Token
+	if len(token) > 4 {
+		token = token[:4] + "…（共 " + fmt.Sprint(len(token)) + " 个字符）"
+	}
+	values := map[string]any{
+		"listen": s.Listen, "token": token, "max_connections": s.MaxConnections,
+		"max_connections_per_source": s.MaxPerSource, "idle_minutes": s.IdleMinutes,
+		"trusted_proxy": s.TrustedProxy, "check_update": s.CheckUpdate,
+	}
+	if src["max_connections_per_source"] == srcDefault {
+		values["max_connections_per_source"] = 16
+	}
+	if c.asJSON {
+		out := map[string]any{"ok": err == nil, "values": values, "sources": src}
+		if err != nil {
+			out["error"] = err.Error()
+		}
+		c.emit(out)
+	} else {
+		tw := clitable.New(c.out)
+		fmt.Fprintln(tw, "配置项\t生效的值\t来源")
+		for _, k := range settingKeys {
+			fmt.Fprintf(tw, "%s\t%v\t%s\n", k, values[k], src[k])
+		}
+		tw.Flush()
+	}
+	if err != nil {
+		return err
+	}
+	if !c.asJSON {
+		fmt.Fprintln(c.out, "\n配置没有问题")
+	}
+	return nil
+}

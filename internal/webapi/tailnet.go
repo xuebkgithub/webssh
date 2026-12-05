@@ -114,6 +114,16 @@ type sessionView struct {
 func (s *Server) sessionViews(r *http.Request) []sessionView {
 	ctx := r.Context()
 	list := s.sessions.List()
+	if !fromAdmin(r) {
+		// 命令行（ls、cp）开的文件会话是它自己的，不在浏览器里冒出一个标签。
+		kept := list[:0]
+		for _, info := range list {
+			if info.By != adminRemote {
+				kept = append(kept, info)
+			}
+		}
+		list = kept
+	}
 	if !s.localShellAllowed(r) {
 		// 这个浏览器不能用本机终端：已经开着的也不给它看。
 		kept := list[:0]

@@ -3,6 +3,10 @@
 //
 //	webssh-relay [-data 目录]    运行
 //	webssh-relay healthcheck     探测本机服务，供容器健康检查用
+//	webssh-relay status          在线节点、连接数、各来源的占用（见 admin.go）
+//	webssh-relay token show      查看令牌
+//	webssh-relay token rotate    更换令牌，立即生效
+//	webssh-relay config check    检查配置，列出生效的值和来源
 //	webssh-relay -version        显示版本
 //
 // 配置在 <数据目录>/relay.toml，环境变量 WEBSSH_RELAY_* 优先。
@@ -85,9 +89,30 @@ func newToken() string {
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
+// settingKeys 是全部配置项，按显示顺序。
+var settingKeys = []string{"listen", "token", "max_connections", "max_connections_per_source", "idle_minutes", "trusted_proxy", "check_update"}
+
+// 配置项的来源。
+const (
+	srcDefault = "默认值"
+	srcFile    = "relay.toml"
+	srcEnv     = "环境变量"
+)
+
 // load 读取配置：默认值 → relay.toml → 环境变量。没有配置文件时生成令牌并写一份。
 func load(dataDir string) (s settings, created bool, err error) {
+	s, _, created, err = loadFrom(dataDir, true)
+	return s, created, err
+}
+
+// loadFrom 是 load 的完整形式：另外返回每一项的来源。create 为假时不生成配置文件
+// （管理命令用，它们不该改动数据目录）。
+func loadFrom(dataDir string, create bool) (s settings, src map[string]string, created bool, err error) {
 	s = defaults()
+	src = map[string]string{}
+	for _, k := range settingKeys {
+		src[k] = srcDefault
+	}
 	path := filepath.Join(dataDir, "relay.toml")
 	f, err := os.Open(path)
 	switch {
@@ -101,20 +126,21 @@ func load(dataDir string) (s settings, created bool, err error) {
 			}
 			k, v, ok := strings.Cut(line, "=")
 			if !ok {
-				return s, false, fmt.Errorf("%s 第 %d 行不是 “键 = 值”", path, n)
+				return s, src, false, fmt.Errorf("%s 第 %d 行不是 “键 = 值”", path, n)
 			}
 			if err := s.apply(k, v); err != nil {
-				return s, false, fmt.Errorf("%s 第 %d 行: %w", path, n, err)
+				return s, src, false, fmt.Errorf("%s 第 %d 行: %w", path, n, err)
 			}
+			src[strings.ToLower(strings.TrimSpace(k))] = srcFile
 		}
 		if err := sc.Err(); err != nil {
-			return s, false, err
+			return s, src, false, err
 		}
 	case errors.Is(err, os.ErrNotExist):
-		if os.Getenv("WEBSSH_RELAY_TOKEN") == "" {
+		if create && os.Getenv("WEBSSH_RELAY_TOKEN") == "" {
 			s.Token = newToken()
 			if err := os.MkdirAll(dataDir, 0o700); err != nil {
-				return s, false, err
+				return s, src, false, err
 			}
 			body := "# WebSSH Relay 配置。改动后重启生效。环境变量 WEBSSH_RELAY_* 优先于这里。\n" +
 				"token = \"" + s.Token + "\"\n" +
@@ -123,24 +149,29 @@ func load(dataDir string) (s settings, created bool, err error) {
 				"# 一条隧道连接多少分钟没有数据就关闭\nidle_minutes = 10\n" +
 				"# 每 6 小时检查一次新版本，只提示不下载；关闭后不访问任何外部地址\ncheck_update = true\n"
 			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
-				return s, false, err
+				return s, src, false, err
 			}
 			created = true
+			src["token"] = srcFile
 		}
 	default:
-		return s, false, err
+		return s, src, false, err
 	}
-	for _, k := range []string{"listen", "token", "max_connections", "max_connections_per_source", "idle_minutes", "trusted_proxy", "check_update"} {
+	for _, k := range settingKeys {
 		if v, ok := os.LookupEnv("WEBSSH_RELAY_" + strings.ToUpper(k)); ok && v != "" {
 			if err := s.apply(k, v); err != nil {
-				return s, false, fmt.Errorf("环境变量 WEBSSH_RELAY_%s: %w", strings.ToUpper(k), err)
+				return s, src, false, fmt.Errorf("环境变量 WEBSSH_RELAY_%s: %w", strings.ToUpper(k), err)
 			}
+			src[k] = srcEnv
 		}
 	}
 	if len(s.Token) < 16 {
-		return s, false, errors.New("令牌太短，至少 16 个字符")
+		if s.Token == "" {
+			return s, src, false, errors.New("没有令牌：" + path + " 不存在，也没有设置 WEBSSH_RELAY_TOKEN")
+		}
+		return s, src, false, errors.New("令牌太短，至少 16 个字符")
 	}
-	return s, created, nil
+	return s, src, created, nil
 }
 
 func healthcheck(listen string) error {
@@ -163,10 +194,16 @@ func healthcheck(listen string) error {
 func main() {
 	args := os.Args[1:]
 	sub := ""
-	if len(args) > 0 && args[0] == "healthcheck" {
-		sub, args = args[0], args[1:]
+	if len(args) > 0 {
+		switch args[0] {
+		case "status", "token", "config", "help":
+			os.Exit(runCLI(args[0], args[1:]))
+		case "healthcheck":
+			sub, args = args[0], args[1:]
+		}
 	}
 	fs := flag.NewFlagSet("webssh-relay", flag.ExitOnError)
+	fs.Usage = func() { printHelp(os.Stderr) }
 	dataDir := fs.String("data", cmp(os.Getenv("WEBSSH_RELAY_DATA"), "/data"), "数据目录，里面放 relay.toml")
 	showVersion := fs.Bool("version", false, "显示版本后退出")
 	fs.Parse(args)
@@ -177,7 +214,8 @@ func main() {
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	if sub == "healthcheck" {
 		listen := cmp(os.Getenv("WEBSSH_RELAY_LISTEN"), defaults().Listen)
-		if s, _, err := load(*dataDir); err == nil {
+		// 不用 load：健康检查不该在数据目录里生成配置文件。
+		if s, _, _, err := loadFrom(*dataDir, false); err == nil {
 			listen = s.Listen
 		}
 		if err := healthcheck(listen); err != nil {
@@ -229,6 +267,13 @@ func main() {
 				}
 			}
 		}()
+	}
+
+	// 管理接口：数据目录里的本机套接字，给 status、token rotate 这些命令用。
+	if stopAdmin, err := serveAdmin(*dataDir, srv, log); err != nil {
+		log.Warn("管理接口不可用，status 和 token rotate 用不了，转发不受影响", "err", err)
+	} else {
+		defer stopAdmin()
 	}
 
 	hs := &http.Server{Addr: s.Listen, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}

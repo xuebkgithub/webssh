@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 
+	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -21,6 +23,20 @@ type Server struct {
 	Addr         string
 	HostKey      ssh.Signer
 	AuthAttempts atomic.Int32
+	// sftpDir 不为空时提供 SFTP，登录后的工作目录是它。见 ServeSFTP。
+	sftpDir atomic.Pointer[string]
+	conns   sync.Map // 现有的连接，DropConns 用
+}
+
+// ServeSFTP 让服务器提供 SFTP，登录账户的主目录是 dir。不调用它时主机"没有开启 SFTP"。
+func (s *Server) ServeSFTP(dir string) { s.sftpDir.Store(&dir) }
+
+// DropConns 断开现有的全部连接，模拟到主机的网络中断。
+func (s *Server) DropConns() {
+	s.conns.Range(func(k, _ any) bool {
+		k.(net.Conn).Close()
+		return true
+	})
 }
 
 // NewKey 生成一把 Ed25519 密钥。
@@ -75,13 +91,15 @@ func Start(t *testing.T, password string, authorized ssh.PublicKey) *Server {
 			if err != nil {
 				return
 			}
-			go serve(c, cfg)
+			go s.serve(c, cfg)
 		}
 	}()
 	return s
 }
 
-func serve(c net.Conn, cfg *ssh.ServerConfig) {
+func (s *Server) serve(c net.Conn, cfg *ssh.ServerConfig) {
+	s.conns.Store(c, true)
+	defer s.conns.Delete(c)
 	conn, chans, reqs, err := ssh.NewServerConn(c, cfg)
 	if err != nil {
 		c.Close()
@@ -117,6 +135,22 @@ func serve(c net.Conn, cfg *ssh.ServerConfig) {
 							}
 							fmt.Fprintf(ch, "echo:%s\n", line)
 						}
+					}()
+				case "subsystem":
+					dir := s.sftpDir.Load()
+					if len(r.Payload) < 4 || string(r.Payload[4:]) != "sftp" || dir == nil {
+						r.Reply(false, nil)
+						continue
+					}
+					srv, err := sftp.NewServer(ch, sftp.WithServerWorkingDirectory(*dir))
+					if err != nil {
+						r.Reply(false, nil)
+						continue
+					}
+					r.Reply(true, nil)
+					go func() {
+						srv.Serve()
+						ch.Close()
 					}()
 				default:
 					if r.WantReply {

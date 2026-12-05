@@ -5,7 +5,7 @@ import { TriangleExclamationPoint, X } from '@lucide/vue'
 import { useConfirm } from '../ui'
 import { api, ApiError, type Asset, type AssetInput, type Folder, type NodeInfo } from '../api'
 
-const props = defineProps<{ asset: Asset | null; folders: Folder[]; online: boolean; nodes: NodeInfo[] }>()
+const props = defineProps<{ asset: Asset | null; folders: Folder[]; online: boolean; offlineReason?: string; nodes: NodeInfo[] }>()
 const emit = defineEmits<{ close: []; saved: [] }>()
 const confirm = useConfirm()
 
@@ -120,7 +120,7 @@ async function remove() {
         <button type="button" class="icon-btn" aria-label="关闭" @click="dismiss('close')"><X :size="16" /></button>
       </header>
       <div class="body">
-        <p v-if="!online" class="callout warn"><TriangleExclamationPoint :size="15" />当前离线，不能保存修改。</p>
+        <p v-if="!online" class="callout warn"><TriangleExclamationPoint :size="15" />本机连不上 Vaultwarden，不能保存修改{{ offlineReason ? `（${offlineReason}）` : '' }}。恢复后这里会自动可用。</p>
 
         <h3>基本</h3>
         <label class="field">

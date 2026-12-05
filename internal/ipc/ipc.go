@@ -31,8 +31,13 @@ import (
 //
 //	1  终端会话
 //	2  增加出口端的会话进程（Kind 为 proxy）、续传用的取流方式和 notice 消息
+//	3  增加文件会话：start 带 Files，之后主进程用 carrier 交来一条条流，在上面调文件接口
+//	4  文件会话可以开在本机磁盘上（start 带 Files 和 Local）；会话开始之后还能再 connect，
+//	   连好的连接用 peer 登记成传输任务的来源；log 可以自带机器；文件会话和任务的来源
+//	   可以是另一台 Agent 的磁盘（start 或 peer 带 Remote、Ticket、Node）；出口端的会话
+//	   进程可以提供本机磁盘（connect 带 Files）
 const (
-	Proto    = 2
+	Proto    = 4
 	MinProto = 1
 )
 
@@ -64,6 +69,8 @@ const (
 	// 取一条流。带 ticket：主进程已经拨好的那条。带 node 和 resume：让主进程重新拨到
 	// 出口节点，接回名为 resume 的连接（出口端已经没有时返回 410）。
 	PathDial = "/internal/v1/dial"
+	// 管理接口：命令行用。后面接本地接口的路径（不带 /api/v1），例如 /internal/v1/admin/status。
+	PathAdmin = "/internal/v1/admin"
 )
 
 // 二进制帧的第一个字节。
@@ -104,6 +111,27 @@ func Token(secret []byte, sessionID string) string {
 	m := hmac.New(sha256.New, secret)
 	m.Write([]byte("session:" + sessionID))
 	return hex.EncodeToString(m.Sum(nil))
+}
+
+// AdminToken 返回管理接口的令牌。命令行读得到数据目录里的密钥，就算得出它。
+func AdminToken(secret []byte) string {
+	m := hmac.New(sha256.New, secret)
+	m.Write([]byte("admin"))
+	return hex.EncodeToString(m.Sum(nil))
+}
+
+// ReadSecret 读取内部接口的密钥，没有时不生成。供命令行使用：密钥不存在说明
+// Agent 还没有在这个数据目录上运行过。
+func ReadSecret(dataDir string) ([]byte, error) {
+	b, err := os.ReadFile(filepath.Join(dataDir, "internal.key"))
+	if err != nil {
+		return nil, err
+	}
+	key, err := hex.DecodeString(strings.TrimSpace(string(b)))
+	if err != nil || len(key) != 32 {
+		return nil, errors.New("ipc: internal.key 的内容无效")
+	}
+	return key, nil
 }
 
 // CheckToken 校验令牌。
@@ -154,6 +182,18 @@ const (
 //	        开的是本机的 shell；Remote 为 true 时也不需要，终端在另一台 Agent 上
 //	resume  从累计输出的第 From 个字节开始发
 //	resize  窗口尺寸：Cols、Rows
+//	carrier 文件会话用：有一条新的流可取（Ticket），会话进程取来后在上面提供文件接口
+//
+// 文件会话的会话进程另外会发 busy（OK 表示有不靠浏览器也在跑的传输任务）：为真时主进程
+// 不按"无人查看"回收这个会话。
+//
+// 文件会话开始之后，主进程还可以发：
+//
+//	connect 再连一台主机（和建立阶段的一样，应答也是 result）。连好的连接等着下一条 peer
+//	peer    把刚连好的连接登记成传输任务的来源：Peer 是它的标识，PeerName 是名称。
+//	        Local 为 true 时来源是本机磁盘，不需要先 connect。应答是 peered：OK，失败带 Err
+//	unpeer  断开一个来源：Peer
+//
 //	close   结束会话，会话进程随后退出
 type Msg struct {
 	T string `json:"t"`
@@ -205,6 +245,20 @@ type Msg struct {
 	// Remote 用在 start 里：终端在另一台 Agent 上，Ticket 是到那边会话进程的载体，
 	// Node 是那台 Agent。不需要先 connect。
 	Remote bool `json:"remote,omitempty"`
+	// Files 用在 start 里：不开终端，在刚连好的连接上打开 SFTP，会话是一个文件会话。
+	Files bool `json:"files,omitempty"`
+	// 文件会话的传输任务：JobsDir 是任务落盘的目录，JobKey 是端点的标识（资产 ID），
+	// Adopt 是上一个文件会话留下、交给这个会话接着管的任务。
+	JobsDir string   `json:"jobsDir,omitempty"`
+	JobKey  string   `json:"jobKey,omitempty"`
+	Adopt   []string `json:"adopt,omitempty"`
+	// Peer 和 PeerName 用在 peer、unpeer 里：传输任务的来源的标识和名称。
+	Peer     string `json:"peer,omitempty"`
+	PeerName string `json:"peerName,omitempty"`
+	// Machine 和 MachineName 用在 log 里：这条日志说的不是会话自己的那台机器时带上
+	// （跨主机复制时，记在来源名下的那几条）。
+	Machine     string `json:"machine,omitempty"`
+	MachineName string `json:"machineName,omitempty"`
 }
 
 // Error 是跨进程传递的连接错误。主进程要按错误的种类决定换不换路径，所以种类要传过去。

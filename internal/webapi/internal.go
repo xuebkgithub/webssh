@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -78,6 +79,7 @@ func (s *Server) ListenInternal() error {
 		mux := http.NewServeMux()
 		mux.HandleFunc("GET "+ipc.PathSession, s.handleInternalSession)
 		mux.HandleFunc("GET "+ipc.PathDial, s.handleInternalDial)
+		mux.Handle(ipc.PathAdmin+"/", s.adminHandler())
 		go (&http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}).Serve(in.ln)
 		s.sessLog.Info("内部接口已监听", "socket", in.socket)
 	})
@@ -170,6 +172,7 @@ func (s *Server) handleInternalSession(w http.ResponseWriter, r *http.Request) {
 	in.mu.Unlock()
 
 	link.bind(conn, hello.PID)
+	link.proto.Store(int32(hello.Proto))
 	if adopt {
 		created := hello.CreatedAt
 		if created.IsZero() {
@@ -309,6 +312,14 @@ type holderLink struct {
 	closed  bool
 	gone    *time.Timer
 	replies chan ipc.Msg
+	// 文件会话用：调文件接口的客户端，和正在上传的文件（路径 -> 开始时间，记日志用）。
+	fileHC  *http.Client
+	uploads map[string]time.Time
+	busy    atomic.Bool // 会话进程说它有传输任务在跑
+	// proto 是这个会话进程的接口版本：旧版本留下的进程不认得后来加的消息。
+	proto atomic.Int32
+	// peerMu 让"再连一台主机、登记成任务的来源"这一串消息一次只走一趟。
+	peerMu sync.Mutex
 }
 
 func newHolderLink(s *Server, id string) *holderLink {
@@ -426,7 +437,7 @@ func (l *holderLink) readLoop(ctx context.Context, conn *websocket.Conn) {
 			continue
 		}
 		switch m.T {
-		case "result", "started":
+		case "result", "started", "peered":
 			select {
 			case l.replies <- m:
 			default:
@@ -447,18 +458,30 @@ func (l *holderLink) readLoop(ctx context.Context, conn *websocket.Conn) {
 			}
 			l.cond.Broadcast()
 			l.mu.Unlock()
+		case "busy":
+			l.busy.Store(m.OK)
 		case "notice":
 			// 会话进程报告的提示（续传中的断线等），转给附着着的浏览器。
 			if sess, err := l.s.sessions.Get(l.id); err == nil {
 				sess.SetNotice(m.Text)
 			}
 		case "log":
-			if l.s.Logs != nil {
+			store := l.s.Logs
+			if m.Component == "files" && l.s.FileLogs != nil {
+				store = l.s.FileLogs // 文件操作的日志单独放
+			}
+			if store != nil {
 				t := m.Time
 				if t.IsZero() {
 					t = time.Now()
 				}
-				l.s.Logs.Add(t, logx.ParseLevel(m.Level), m.Component, m.Text)
+				// 会话进程不知道自己的会话是关于哪台机器的，这里按会话补上。日志自己
+				// 带着机器的（跨主机复制时记在来源名下的）照它说的。
+				id, name := l.s.sessionMachine(l.id)
+				if m.Machine != "" {
+					id, name = m.Machine, m.MachineName
+				}
+				store.AddFor(t, logx.ParseLevel(m.Level), m.Component, m.Text, id, name)
 			}
 		}
 	}

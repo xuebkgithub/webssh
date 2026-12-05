@@ -238,6 +238,9 @@ func TestReap(t *testing.T) {
 	m := NewManager(func() time.Duration { return keep })
 	defer m.Shutdown()
 	idle := m.Add(newFake(), Meta{})
+	busy := m.Add(newFake(), Meta{})
+	working := true
+	m.Busy = func(id string) bool { return working && id == busy.ID() }
 	attached := m.Add(newFake(), Meta{})
 	sub, _, _, _ := attached.Attach()
 	ended := newFake()
@@ -258,6 +261,19 @@ func TestReap(t *testing.T) {
 	}
 	if _, err := m.Get(attached.ID()); err != nil {
 		t.Fatal("有人附着的会话不应回收")
+	}
+	if _, err := m.Get(busy.ID()); err != nil {
+		t.Fatal("还有任务在跑的会话不应回收")
+	}
+	// 忙完以后重新计时：再过一个保留时长才回收。
+	working = false
+	m.Reap(time.Now().Add(16 * time.Minute))
+	if _, err := m.Get(busy.ID()); err != nil {
+		t.Fatal("忙完以后应该重新计时")
+	}
+	m.Reap(time.Now().Add(22 * time.Minute))
+	if _, err := m.Get(busy.ID()); !errors.Is(err, ErrGone) {
+		t.Fatal("忙完又过了保留时长应回收")
 	}
 	sub.Detach()
 	if m.Close(attached.ID()) != nil || m.Close(attached.ID()) == nil {

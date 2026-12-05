@@ -11,14 +11,17 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/xuebkgithub/webssh/internal/files"
 	"github.com/xuebkgithub/webssh/internal/ipc"
 	"github.com/xuebkgithub/webssh/internal/localterm"
 	"github.com/xuebkgithub/webssh/internal/logx"
@@ -55,17 +58,18 @@ func Run(ctx context.Context, opt Options) error {
 	if keep <= 0 {
 		keep = defaultKeep
 	}
-	h := &holder{opt: opt, keep: keep, logq: make(chan ipc.Msg, 256)}
+	h := &holder{opt: opt, keep: keep, logq: make(chan ipc.Msg, 2048), busyCh: make(chan struct{}, 1)}
 	store, _ := logx.Open("", nil)
 	store.Tap = func(e logx.Entry) {
 		select {
-		case h.logq <- ipc.Msg{T: "log", Level: e.Level, Component: e.Component, Text: e.Msg, Time: e.Time}:
+		case h.logq <- ipc.Msg{T: "log", Level: e.Level, Component: e.Component, Text: e.Msg, Time: e.Time, Machine: e.Machine, MachineName: e.MachineName}:
 		default: // 主进程不在时攒不下的日志丢掉
 		}
 	}
 	h.log = logx.Component(store.Logger(), "session")
+	h.flog = logx.Component(store.Logger(), "files")
 	if opt.Launch.Kind == ipc.KindProxy {
-		return runProxy(ctx, opt, keep, logx.Component(store.Logger(), "tunnel"), h.logq)
+		return runProxy(ctx, opt, keep, logx.Component(store.Logger(), "tunnel"), h.flog, h.logq)
 	}
 	defer h.terminate("会话进程退出")
 
@@ -82,6 +86,9 @@ func Run(ctx context.Context, opt Options) error {
 				return errors.New("连不上主进程的内部接口: " + err.Error())
 			case !exitedAt.IsZero() && time.Since(exitedAt) > exitLinger:
 				return nil
+			case h.busy.Load():
+				// 有传输任务在跑：主进程不在也接着传，传完再按保留时长算。
+				lastSeen = time.Now()
 			case time.Since(lastSeen) > keep:
 				h.log.Warn("长时间连不上主进程，结束会话", "waited", time.Since(lastSeen))
 				return nil
@@ -120,9 +127,22 @@ type holder struct {
 	exitedAt time.Time
 	notice   string // 会话还没建立时先记在这里
 
-	// 经出口节点的会话：到出口端会话进程的续传流，和出口节点的 ID。
-	rc     *resume.Conn
-	rcNode string
+	// 文件会话：文件接口的监听，主进程交来的流都送进这里；ep 是它的端点。
+	files *files.Listener
+	ep    *files.Endpoint
+	// 文件会话里有没有不靠浏览器也在跑的传输任务；变化时往 busyCh 里放一个信号。
+	busy   atomic.Bool
+	busyCh chan struct{}
+	flog   *slog.Logger
+
+	// 经出口节点的连接：到出口端会话进程的续传流，和各自的出口节点。文件会话为了
+	// 跨主机复制再连别的主机时会有不止一条。
+	rcs []carried
+}
+
+type carried struct {
+	rc   *resume.Conn
+	node string
 }
 
 // setNotice 设置或消除会话的提示。
@@ -150,19 +170,24 @@ func (h *holder) state() (*session.Session, time.Time) {
 func (h *holder) terminate(reason string) {
 	h.mu.Lock()
 	pending, sess := h.pending, h.sess
-	rc, node := h.rc, h.rcNode
-	h.pending, h.rc = nil, nil
+	rcs := h.rcs
+	h.pending, h.rcs = nil, nil
 	h.mu.Unlock()
 	// 这时到出口端没有载体的话，结束的消息发不出去，要另外告诉它一声。
-	orphan := rc != nil && rc.ID() != "" && rc.Err() == nil && rc.DetachedFor() > 0
+	var orphans []carried
+	for _, c := range rcs {
+		if c.rc.ID() != "" && c.rc.Err() == nil && c.rc.DetachedFor() > 0 {
+			orphans = append(orphans, c)
+		}
+	}
 	if pending != nil {
 		pending.Close()
 	}
 	if sess != nil {
 		sess.Close(reason)
 	}
-	if orphan {
-		h.farewell(rc, node)
+	for _, c := range orphans {
+		h.farewell(c.rc, c.node)
 	}
 }
 
@@ -231,6 +256,13 @@ func (h *holder) serve(ctx context.Context, conn *websocket.Conn) (done bool) {
 	}
 	if err := l.send(hello); err != nil {
 		return false
+	}
+	if h.busy.Load() {
+		// 主进程重启过：把"有任务在跑"再告诉它一遍。
+		select {
+		case h.busyCh <- struct{}{}:
+		default:
+		}
 	}
 
 	// 读：键盘输入和窗口尺寸直接处理；其余命令交给下面的主循环。
@@ -348,12 +380,47 @@ func (h *holder) serve(ctx context.Context, conn *websocket.Conn) (done bool) {
 		select {
 		case <-ctx.Done():
 			return wasClosed()
-		case _, ok := <-cmds:
+		case m, ok := <-cmds:
 			if !ok {
 				return wasClosed()
 			}
+			switch m.T {
+			case "carrier":
+				go h.fetchCarrier(m.Ticket)
+			case "connect":
+				// 文件会话为了跨主机复制再连一台主机。连接要花时间，不占着这个循环；
+				// 主进程一次只发一条，连好的连接等着随后的 peer。
+				go func() {
+					presented, err := h.attempt(ctx, m)
+					reply := ipc.Msg{T: "result", OK: err == nil, Presented: presented}
+					if err != nil {
+						reply.Err = ipc.EncodeError(err)
+					}
+					l.send(reply)
+				}()
+			case "peer":
+				go func() {
+					err := h.addPeer(m)
+					reply := ipc.Msg{T: "peered", OK: err == nil}
+					if err != nil {
+						reply.Err = &ipc.Error{Kind: "other", Message: err.Error()}
+					}
+					l.send(reply)
+				}()
+			case "unpeer":
+				h.mu.Lock()
+				ep := h.ep
+				h.mu.Unlock()
+				if ep != nil {
+					ep.DropPeer(m.Peer)
+				}
+			}
 		case m := <-h.logq:
 			if l.send(m) != nil {
+				return wasClosed()
+			}
+		case <-h.busyCh:
+			if l.send(ipc.Msg{T: "busy", OK: h.busy.Load()}) != nil {
 				return wasClosed()
 			}
 		case ev := <-sub.C:
@@ -380,6 +447,60 @@ func (h *holder) serve(ctx context.Context, conn *websocket.Conn) (done bool) {
 			}
 		}
 	}
+}
+
+// fetchCarrier 凭票向主进程取一条流，交给文件接口。主进程在这条流上发 HTTP 请求。
+func (h *holder) fetchCarrier(ticket string) {
+	h.mu.Lock()
+	ln := h.files
+	h.mu.Unlock()
+	if ln == nil || ticket == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ws, err := ipc.Dial(ctx, h.opt.Launch.Socket, ipc.PathDial, url.Values{"ticket": {ticket}}, h.opt.Launch.ID, h.opt.Launch.Token)
+	if err != nil {
+		h.log.Warn("取不到主进程交来的流", "err", err)
+		return
+	}
+	ws.SetReadLimit(-1)
+	ln.Deliver(websocket.NetConn(context.Background(), ws, websocket.MessageBinary))
+}
+
+// addPeer 把刚连好的连接（或本机磁盘）登记成文件会话里传输任务的来源。
+func (h *holder) addPeer(m ipc.Msg) error {
+	h.mu.Lock()
+	ep, client := h.ep, h.pending
+	h.pending = nil
+	h.mu.Unlock()
+	if ep == nil {
+		if client != nil {
+			client.Close()
+		}
+		return errors.New("这不是文件会话")
+	}
+	if m.Local {
+		if client != nil {
+			client.Close()
+		}
+		return ep.AddLocalPeer(m.PeerName)
+	}
+	if m.Remote {
+		// 来源是另一台 Agent 的磁盘。
+		if client != nil {
+			client.Close()
+		}
+		rc, err := h.remoteStream(m, "到来源（"+m.PeerName+"）的连接")
+		if err != nil {
+			return err
+		}
+		return ep.AddStreamPeer(m.Peer, m.PeerName, rc)
+	}
+	if client == nil {
+		return errors.New("还没有连上来源")
+	}
+	return ep.AddPeer(m.Peer, m.PeerName, client)
 }
 
 func (h *holder) flushLogs(l *link) {
@@ -417,7 +538,7 @@ func (h *holder) attempt(ctx context.Context, m ipc.Msg) (presented string, err 
 			// 票对应的是到出口端会话进程的载体。在它上面跑续传协议，SSH 用的是那条
 			// 断了能接着用的流。
 			rc := resume.NewInitiator()
-			go h.carry(rc, m.Node, conn)
+			go h.carry(rc, m.Node, conn, "")
 			select {
 			case <-rc.Attached():
 			case <-rc.Done():
@@ -452,32 +573,23 @@ func (h *holder) start(m ipc.Msg) (*session.Session, error) {
 	h.pending = nil
 	h.mu.Unlock()
 	var shell session.Terminal
+	var rc *resume.Conn
 	if m.Remote {
 		if client != nil {
 			client.Close()
+			client = nil
 		}
-		// 终端在另一台 Agent 上：票对应的是到那边会话进程的载体。
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		ws, err := ipc.Dial(ctx, h.opt.Launch.Socket, ipc.PathDial, url.Values{"ticket": {m.Ticket}}, h.opt.Launch.ID, h.opt.Launch.Token)
-		if err != nil {
-			return nil, errors.New("取不到主进程拨好的连接: " + err.Error())
+		// 终端或磁盘在另一台 Agent 上：票对应的是到那边会话进程的载体。
+		var err error
+		if rc, err = h.remoteStream(m, ""); err != nil {
+			return nil, err
 		}
-		ws.SetReadLimit(-1)
-		rc := resume.NewInitiator()
-		go h.carry(rc, m.Node, websocket.NetConn(context.Background(), ws, websocket.MessageBinary))
-		select {
-		case <-rc.Attached():
-		case <-rc.Done():
-			return nil, fmt.Errorf("和对端握手失败（%v）", rc.Err())
-		case <-ctx.Done():
-			rc.Close()
-			return nil, errors.New("和对端握手超时")
-		}
+	}
+	if m.Remote && !m.Files {
 		term := newRemoteTerm(rc)
 		term.Resize(m.Cols, m.Rows)
 		shell = term
-	} else if m.Local {
+	} else if m.Local && !m.Files {
 		if client != nil {
 			client.Close()
 		}
@@ -486,6 +598,50 @@ func (h *holder) start(m ipc.Msg) (*session.Session, error) {
 			return nil, err
 		}
 		shell = term
+	} else if m.Files {
+		if client == nil && !m.Local && !m.Remote {
+			return nil, errors.New("还没有连上目标")
+		}
+		fopt := files.Options{Log: h.flog, JobsDir: m.JobsDir, Key: m.JobKey, Owner: h.opt.Launch.ID, Adopt: m.Adopt,
+			OnBusy: func(b bool) {
+				h.busy.Store(b)
+				select {
+				case h.busyCh <- struct{}{}:
+				default:
+				}
+			}}
+		if m.Meta != nil {
+			fopt.Name = m.Meta.Title
+		}
+		var ep *files.Endpoint
+		var err error
+		if m.Remote {
+			// 另一台 Agent 的磁盘：那边在这条续传流上提供 SFTP 服务。
+			fopt.Lost = "那台 Agent 结束了文件访问，或者到它的连接中断太久"
+			ep, err = files.OpenStream(rc, fopt)
+		} else if m.Local {
+			// 本机磁盘：不经 SSH。
+			if client != nil {
+				client.Close()
+			}
+			ep, err = files.OpenLocal(fopt)
+		} else if ep, err = files.Open(client, fopt); err != nil {
+			client.Close()
+		}
+		if err != nil {
+			return nil, err
+		}
+		// 文件接口跟着这个进程，不跟着某一条到主进程的连接：主进程重启后接着用。
+		ln := files.NewListener()
+		go (&http.Server{Handler: ep.Handler()}).Serve(ln)
+		go func() {
+			<-ep.Done()
+			ln.Close()
+		}()
+		h.mu.Lock()
+		h.files, h.ep = ln, ep
+		h.mu.Unlock()
+		shell = files.Term{E: ep}
 	} else {
 		if client == nil {
 			return nil, errors.New("还没有连上目标")
@@ -512,12 +668,49 @@ func (h *holder) start(m ipc.Msg) (*session.Session, error) {
 	return sess, nil
 }
 
+// remoteStream 凭票取来主进程拨好的、到另一台 Agent 会话进程的载体，在上面建一条续传流。
+// what 是这条连接在提示里的说法，空用"到出口节点的连接"。
+func (h *holder) remoteStream(m ipc.Msg, what string) (*resume.Conn, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	ws, err := ipc.Dial(ctx, h.opt.Launch.Socket, ipc.PathDial, url.Values{"ticket": {m.Ticket}}, h.opt.Launch.ID, h.opt.Launch.Token)
+	if err != nil {
+		return nil, errors.New("取不到主进程拨好的连接: " + err.Error())
+	}
+	ws.SetReadLimit(-1)
+	rc := resume.NewInitiator()
+	go h.carry(rc, m.Node, websocket.NetConn(context.Background(), ws, websocket.MessageBinary), what)
+	select {
+	case <-rc.Attached():
+	case <-rc.Done():
+		return nil, fmt.Errorf("和对端握手失败（%v）", rc.Err())
+	case <-ctx.Done():
+		rc.Close()
+		return nil, errors.New("和对端握手超时")
+	}
+	return rc, nil
+}
+
 // carry 给一条续传流供应载体：先用主进程拨好的那条，断了就向主进程要新的，
 // 直到这条流结束，或者断开的时间超过了保留时长。
-func (h *holder) carry(rc *resume.Conn, node string, first net.Conn) {
+func (h *holder) carry(rc *resume.Conn, node string, first net.Conn, what string) {
+	if what == "" {
+		what = "到出口节点的连接"
+	}
 	h.mu.Lock()
-	h.rc, h.rcNode = rc, node
+	h.rcs = append(h.rcs, carried{rc, node})
 	h.mu.Unlock()
+	defer func() {
+		// 这条流结束了，不用再记着。
+		h.mu.Lock()
+		for i, c := range h.rcs {
+			if c.rc == rc {
+				h.rcs = append(h.rcs[:i], h.rcs[i+1:]...)
+				break
+			}
+		}
+		h.mu.Unlock()
+	}()
 	err := rc.Serve(first)
 	if rc.ID() == "" {
 		// 第一次握手都没有完成。
@@ -536,16 +729,16 @@ func (h *holder) carry(rc *resume.Conn, node string, first net.Conn) {
 		}
 		lost := rc.DetachedFor()
 		if lost > h.keep {
-			h.log.Warn("到出口节点的连接中断太久，放弃", "node", node, "lost", lost.Round(time.Second))
-			rc.Abort(errors.New("到出口节点的连接中断太久"))
+			h.log.Warn(what+"中断太久，放弃", "node", node, "lost", lost.Round(time.Second))
+			rc.Abort(errors.New(what + "中断太久"))
 			h.setNotice("")
 			return
 		}
 		if !announced {
 			announced = true
-			h.log.Warn("到出口节点的连接中断，会话保留，正在重新接上", "node", node, "err", err)
+			h.log.Warn(what+"中断，会话保留，正在重新接上", "node", node, "err", err)
 		}
-		h.setNotice("到出口节点的连接中断，" + reason + "…（会话还在，接上后继续）")
+		h.setNotice(what + "中断，" + reason + "…（会话还在，接上后继续）")
 		select {
 		case <-rc.Done():
 			continue

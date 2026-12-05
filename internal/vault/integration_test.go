@@ -244,7 +244,27 @@ func TestIntegrationLifecycle(t *testing.T) {
 			if _, err := off.SaveItem(ctx, offItem); !errors.Is(err, ErrOfflineReadOnly) {
 				t.Fatalf("离线写入应被拒绝，得到 %v", err)
 			}
-			// 网络恢复后自动登录并同步。
+			if st := off.Status(); st.OfflineReason == "" || !st.OfflineRetry {
+				t.Fatalf("离线时应记下原因并标记为可重试，得到 %+v", st)
+			}
+			// 网络恢复后，写入前会自己重连（自动登录并同步），不用等定时同步。
+			off.Client().HTTP = &http.Client{Timeout: 10 * time.Second}
+			offItem.Notes = "离线恢复后写入"
+			resaved, err := off.SaveItem(ctx, offItem)
+			if err != nil || resaved.Notes != offItem.Notes {
+				t.Fatalf("网络恢复后写入失败: %v", err)
+			}
+			if st := off.Status(); !st.Online || st.OfflineReason != "" || st.OfflineRetry {
+				t.Fatalf("恢复后状态不对: %+v", st)
+			}
+			// 写入时断网：转为离线并记下原因，下一次同步恢复。
+			off.Client().HTTP = &http.Client{Transport: failingTransport{}}
+			if _, err := off.SaveItem(ctx, resaved); err == nil {
+				t.Fatal("断网时写入应失败")
+			}
+			if st := off.Status(); st.Online || st.OfflineReason == "" {
+				t.Fatalf("断网后应为离线并带原因，得到 %+v", st)
+			}
 			off.Client().HTTP = &http.Client{Timeout: 10 * time.Second}
 			if err := off.Sync(ctx); err != nil || !off.Status().Online {
 				t.Fatalf("恢复联网失败: %v", err)

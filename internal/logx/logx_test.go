@@ -2,6 +2,7 @@ package logx
 
 import (
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -106,5 +107,41 @@ func TestRotation(t *testing.T) {
 	}
 	if _, err := os.Stat(path + ".3"); err == nil {
 		t.Fatal("kept more old files than Keep")
+	}
+}
+
+// 带机器的日志：机器不混进内容里，可以按 ID 或名称查；文件里接在行尾。
+func TestMachine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "agent.log")
+	s, err := Open(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	base := Component(s.Logger(), "connect")
+	Machine(base, "a1", "web 01").Info("连接成功", "path", "direct")
+	Machine(base, "a2", "db").Warn("连接失败")
+	Machine(base, "", "没有 ID").Info("不带机器")
+	base.Info("临时带上", "machine", "a1", "machineName", "web 01")
+	s.AddFor(time.Now(), slog.LevelInfo, "session", "别的进程交来的", "a2", "db")
+
+	all, _ := s.Query(0, "", "", "")
+	if len(all) != 5 || all[0].Msg != "连接成功 path=direct" || all[0].Machine != "a1" || all[0].MachineName != "web 01" || all[2].Machine != "" {
+		t.Fatalf("unexpected: %+v", all)
+	}
+	for key, want := range map[string]int{"a1": 2, "web 01": 2, "a2": 2, "db": 2, "nobody": 0} {
+		if got, _ := s.Query(0, "", "", key); len(got) != want {
+			t.Fatalf("按 %q 查到 %d 条，应为 %d", key, len(got), want)
+		}
+	}
+	if got, _ := s.Query(0, "warn", "connect", "db"); len(got) != 1 || got[0].Msg != "连接失败" {
+		t.Fatalf("组合筛选不对: %+v", got)
+	}
+	if ms := s.Machines(); len(ms) != 2 || ms[0] != (MachineInfo{ID: "a2", Name: "db"}) || ms[1] != (MachineInfo{ID: "a1", Name: "web 01"}) {
+		t.Fatalf("机器列表不对: %+v", ms)
+	}
+	raw, _ := os.ReadFile(path)
+	if !strings.Contains(string(raw), `[connect] 连接成功 path=direct machine=a1 machineName="web 01"`+"\n") {
+		t.Fatalf("文件内容不对: %s", raw)
 	}
 }

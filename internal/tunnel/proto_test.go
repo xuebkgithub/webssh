@@ -2,11 +2,13 @@ package tunnel
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -198,5 +200,77 @@ func TestShellChannelAndCaps(t *testing.T) {
 	}
 	if _, err := old.dialer.DialShell(ctx, "office", 80, 24, time.Minute); !errors.Is(err, ErrShellUnsupported) {
 		t.Fatalf("应为 ErrShellUnsupported，实际 %v", err)
+	}
+}
+
+// 版本 4：文件通道。和终端是同一个开关；版本 3 的对端（两个方向）都没有这项功能。
+func TestFilesChannel(t *testing.T) {
+	e := setup(t)
+	fp := &fakeProxy{}
+	e.exit.Proxy = func(ctx context.Context, req ProxyRequest) (func(net.Conn), error) {
+		fp.mu.Lock()
+		fp.reqs = append(fp.reqs, req)
+		fp.mu.Unlock()
+		return func(ch net.Conn) {
+			if ch != nil {
+				go io.Copy(ch, ch)
+			}
+		}, nil
+	}
+	var allowed atomic.Bool
+	e.exit.Shell = allowed.Load
+	ctx := context.Background()
+
+	if caps, err := e.dialer.Caps(ctx, "office"); err != nil || caps.Files {
+		t.Fatalf("caps=%+v err=%v", caps, err)
+	}
+	if _, err := e.dialer.DialFiles(ctx, "office", time.Minute); !errors.Is(err, ErrShellDisabled) {
+		t.Fatalf("应为 ErrShellDisabled，实际 %v", err)
+	}
+	allowed.Store(true)
+	if caps, err := e.dialer.Caps(ctx, "office"); err != nil || !caps.Files || !caps.Shell {
+		t.Fatalf("caps=%+v err=%v", caps, err)
+	}
+	conn, err := e.dialer.DialFiles(ctx, "office", 3*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundTrip(t, conn, "files carrier")
+	conn.Close()
+	fp.mu.Lock()
+	if len(fp.reqs) != 1 || !fp.reqs[0].Files || fp.reqs[0].Shell || fp.reqs[0].Keep != 3*time.Minute {
+		t.Fatalf("出口端收到的请求不对: %+v", fp.reqs)
+	}
+	fp.mu.Unlock()
+
+	// 版本 3 的发起端：应答里没有 files，文件通道不接受，终端通道照常。
+	nc, err := RelayTransport(func() RelayConfig { return e.relayCfg })(ctx, "office")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc, chans, reqs, err := ssh.NewClientConn(nc, "office", &ssh.ClientConfig{
+		User: "webssh", Auth: []ssh.AuthMethod{ssh.PublicKeys(e.tunnelKey)},
+		ClientVersion:   versionPrefix + "3",
+		HostKeyCallback: ssh.FixedHostKey(e.node.PublicKey()), Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := ssh.NewClient(sc, chans, reqs)
+	defer client.Close()
+	_, payload, err := client.SendRequest(capsRequest, true, nil)
+	var caps Caps
+	json.Unmarshal(payload, &caps)
+	if err != nil || !caps.Shell || caps.Files {
+		t.Fatalf("版本 3 的隧道上不应报 files: %+v err=%v", caps, err)
+	}
+	if _, _, err := client.OpenChannel(filesChannel, ssh.Marshal(&filesOpen{KeepSeconds: 60})); err == nil {
+		t.Fatal("版本 3 的隧道不应接受文件通道")
+	}
+
+	// 没有会话进程能力的节点（旧版本）：说明版本不支持。
+	old := setup(t)
+	if _, err := old.dialer.DialFiles(ctx, "office", time.Minute); !errors.Is(err, ErrFilesUnsupported) {
+		t.Fatalf("应为 ErrFilesUnsupported，实际 %v", err)
 	}
 }

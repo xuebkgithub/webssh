@@ -1,6 +1,7 @@
 package webapi
 
 import (
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -15,15 +16,46 @@ import (
 
 // handleGetLogs 返回序号大于 after 的日志。界面定时带上次拿到的 last 来取增量。
 func (s *Server) handleGetLogs(w http.ResponseWriter, r *http.Request) error {
-	if s.Logs == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"entries": []logx.Entry{}, "last": 0, "verbose": false, "file": ""})
+	q := r.URL.Query()
+	store := s.Logs
+	if q.Get("source") == "files" {
+		// 文件操作的日志在另一个存储里。
+		store = s.FileLogs
+	}
+	if store == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"entries": []logx.Entry{}, "last": 0, "verbose": false, "file": "", "machines": []logx.MachineInfo{}})
 		return nil
 	}
-	q := r.URL.Query()
 	after, _ := strconv.ParseInt(q.Get("after"), 10, 64)
-	entries, last := s.Logs.Since(after, q.Get("level"), q.Get("component"))
-	writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "last": last, "verbose": s.Logs.Verbose(), "file": s.Logs.Path()})
+	entries, last := store.Query(after, q.Get("level"), q.Get("component"), q.Get("machine"))
+	writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "last": last, "verbose": s.Logs != nil && s.Logs.Verbose(), "file": store.Path(),
+		"machines": store.Machines()})
 	return nil
+}
+
+// sessionMachine 返回一个会话操作的是哪台机器；会话不存在时为空。
+func (s *Server) sessionMachine(sessionID string) (id, name string) {
+	sess, err := s.sessions.Get(sessionID)
+	if err != nil {
+		return "", ""
+	}
+	return sess.Info().Meta.Machine()
+}
+
+// sessionLog 返回记着会话所属机器的日志。
+func (s *Server) sessionLog(l *slog.Logger, sessionID string) *slog.Logger {
+	id, name := s.sessionMachine(sessionID)
+	return logx.Machine(l, id, name)
+}
+
+// nodeName 返回出口节点的名称；保险库锁着或没有这个节点时返回空。
+func (s *Server) nodeName(nodeID string) string {
+	if acc, err := s.account(); err == nil {
+		if n, ok := acc.Node(nodeID); ok {
+			return n.Name
+		}
+	}
+	return ""
 }
 
 // handlePutLogsVerbose 打开或关闭“详细日志”：调试级别的日志（主要是 Tailscale 的
@@ -45,15 +77,19 @@ func (s *Server) handlePutLogsVerbose(w http.ResponseWriter, r *http.Request) er
 
 // handleDownloadLogs 下载当前的日志文件（不含已轮转的旧文件）。
 func (s *Server) handleDownloadLogs(w http.ResponseWriter, r *http.Request) error {
-	if s.Logs == nil || s.Logs.Path() == "" {
+	store, prefix := s.Logs, "webssh-agent-"
+	if r.URL.Query().Get("source") == "files" {
+		store, prefix = s.FileLogs, "webssh-files-"
+	}
+	if store == nil || store.Path() == "" {
 		return &apiError{Status: http.StatusNotFound, Code: "NOT_FOUND", Message: "这次运行没有写日志文件"}
 	}
-	f, err := os.Open(s.Logs.Path())
+	f, err := os.Open(store.Path())
 	if err != nil {
 		return &apiError{Status: http.StatusNotFound, Code: "NOT_FOUND", Message: "日志文件不存在"}
 	}
 	defer f.Close()
-	name := "webssh-agent-" + time.Now().Format("20060102-150405") + filepath.Ext(s.Logs.Path())
+	name := prefix + time.Now().Format("20060102-150405") + filepath.Ext(store.Path())
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
 	http.ServeContent(w, r, "", time.Time{}, f)

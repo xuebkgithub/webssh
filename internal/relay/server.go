@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,6 +52,9 @@ type Server struct {
 
 	cfg Config
 	log *slog.Logger
+	// token 是当前生效的令牌，可以在运行中更换（SetToken）。
+	token   atomic.Pointer[string]
+	started time.Time
 
 	mu      sync.Mutex
 	nodes   map[string]*node
@@ -66,6 +70,7 @@ type node struct {
 	cancel  context.CancelFunc
 	since   time.Time
 	version string
+	ip      string
 }
 
 type pairing struct {
@@ -85,7 +90,55 @@ func New(cfg Config, log *slog.Logger) *Server {
 	if cfg.IdleTimeout <= 0 {
 		cfg.IdleTimeout = 10 * time.Minute
 	}
-	return &Server{cfg: cfg, log: log, nodes: map[string]*node{}, waiting: map[string]*pairing{}}
+	s := &Server{cfg: cfg, log: log, nodes: map[string]*node{}, waiting: map[string]*pairing{}, started: time.Now()}
+	s.token.Store(&cfg.Token)
+	return s
+}
+
+// SetToken 更换令牌，立即生效：已经建立的连接保留，之后的请求要用新令牌。
+func (s *Server) SetToken(token string) {
+	s.token.Store(&token)
+	s.log.Info("令牌已更换，已有的连接保留，新的请求要用新令牌")
+}
+
+// Token 返回当前生效的令牌。
+func (s *Server) Token() string { return *s.token.Load() }
+
+// NodeStat 是一个在线节点。
+type NodeStat struct {
+	ID      string    `json:"id"`
+	Since   time.Time `json:"since"`
+	Version string    `json:"version,omitempty"`
+	IP      string    `json:"ip"`
+}
+
+// Stats 是 Relay 此刻的运行情况，供管理命令查看。
+type Stats struct {
+	Version        string         `json:"version"`
+	Latest         string         `json:"latest,omitempty"`
+	Started        time.Time      `json:"started"`
+	Nodes          []NodeStat     `json:"nodes"`
+	Connections    int            `json:"connections"` // 隧道连接数，含正在配对的
+	MaxConnections int            `json:"maxConnections"`
+	MaxPerSource   int            `json:"maxPerSource"` // 负数表示不限
+	Sources        map[string]int `json:"sources"`      // 各来源地址占用的连接数
+}
+
+// Stats 返回此刻的运行情况。
+func (s *Server) Stats() Stats {
+	st := Stats{Version: s.Version, Latest: s.latest(), Started: s.started, Nodes: []NodeStat{},
+		MaxConnections: s.cfg.MaxConnections, MaxPerSource: s.cfg.MaxPerSource, Sources: map[string]int{}}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, n := range s.nodes {
+		st.Nodes = append(st.Nodes, NodeStat{ID: n.id, Since: n.since, Version: n.version, IP: n.ip})
+	}
+	sort.Slice(st.Nodes, func(i, j int) bool { return st.Nodes[i].ID < st.Nodes[j].ID })
+	for src, c := range s.perSource {
+		st.Sources[src] = c
+	}
+	st.Connections = int(s.active.Load())
+	return st
 }
 
 // Handler 返回 HTTP 处理器。
@@ -127,7 +180,7 @@ func writeErr(w http.ResponseWriter, status int, code, msg string) {
 func (s *Server) guard(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if !ok || subtle.ConstantTimeCompare([]byte(tok), []byte(s.cfg.Token)) != 1 {
+		if !ok || subtle.ConstantTimeCompare([]byte(tok), []byte(s.Token())) != 1 {
 			s.log.Warn("令牌错误", "ip", s.clientIP(r), "path", r.URL.Path)
 			writeErr(w, http.StatusUnauthorized, "UNAUTHORIZED", "令牌不正确")
 			return
@@ -204,7 +257,7 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
-	n := &node{id: id, conn: c, cancel: cancel, since: time.Now()}
+	n := &node{id: id, conn: c, cancel: cancel, since: time.Now(), ip: s.clientIP(r)}
 	s.mu.Lock()
 	if old := s.nodes[id]; old != nil {
 		old.cancel() // 同一节点重复上线，新连接顶替旧连接

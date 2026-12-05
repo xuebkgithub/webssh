@@ -311,7 +311,7 @@ async function remove(n: NodeInfo) {
     </form>
     <p class="hint">
       登记后，同一个账号的其他 Agent 可以经本机访问本机能连到的任何地址。
-      <template v-if="!online">当前离线，不能修改。</template>
+      <template v-if="!online">本机连不上 Vaultwarden，不能修改。</template>
       <template v-else-if="!canEnroll">{{ transport === 'tailscale' ? '先让本机加入 Tailscale 网络。' : '先保存 Relay 设置。' }}</template>
     </p>
 

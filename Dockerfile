@@ -33,7 +33,7 @@ FROM ${BIN} AS bin
 FROM scratch
 COPY --from=bin /out/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=bin /out/webssh-relay /app/webssh-relay
-# 数据目录归运行用户所有，里面只有 relay.toml。
+# 数据目录归运行用户所有，里面是 relay.toml 和运行时的管理套接字 relay.sock。
 COPY --from=bin --chown=65532:65532 /out/data /data
 ENV WEBSSH_RELAY_DATA=/data \
     WEBSSH_RELAY_LISTEN=0.0.0.0:8080

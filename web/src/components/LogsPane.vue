@@ -5,7 +5,8 @@ import { ArrowDownToLine, Download } from '@lucide/vue'
 import { api, ApiError, type LogEntry, type LogLevel } from '../api'
 
 // 日志页：内容全部来自 Agent 内存里最近的一段日志，每隔一会儿取一次增量。
-// 筛选只在浏览器里做，切换筛选条件不用重新请求。
+// 筛选（级别、模块、机器、关键字）只在浏览器里做，切换筛选条件不用重新请求。
+// 有两份日志：运行日志（agent.log）和文件操作日志（files.log，谁在哪台机器上动了哪个文件）。
 
 const MAX = 5000
 const entries = ref<LogEntry[]>([])
@@ -15,12 +16,16 @@ const file = ref('')
 const error = ref('')
 let timer: number | undefined
 let loading = false
+// 看哪一份：空是运行日志，files 是文件操作日志。两份的序号各算各的。
+const source = ref<'' | 'files'>('')
 
 async function poll() {
   if (loading) return
   loading = true
+  const src = source.value
   try {
-    const b = await api.logs(last.value)
+    const b = await api.logs(last.value, src)
+    if (src !== source.value) return
     // Agent 重启后序号从头开始：丢掉旧的，重新取。
     if (b.last < last.value) {
       entries.value = []
@@ -42,6 +47,15 @@ async function poll() {
   }
 }
 
+watch(source, () => {
+  entries.value = []
+  last.value = 0
+  file.value = ''
+  component.value = ''
+  machine.value = ''
+  poll()
+})
+
 onMounted(() => {
   poll()
   timer = window.setInterval(poll, 1500)
@@ -53,6 +67,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
 const RANK: Record<LogLevel, number> = { debug: 0, info: 1, warn: 2, error: 3 }
 const level = ref<LogLevel>('debug')
 const component = ref('')
+const machine = ref('')
 const keyword = ref('')
 
 const levelOptions = [
@@ -72,12 +87,25 @@ const NAMES: Record<string, string> = {
   tailscale: 'Tailscale',
   update: '更新',
   web: '接口',
+  files: '文件操作',
 }
 const componentOptions = computed(() => {
   const seen = new Set(entries.value.map((e) => e.component))
   const list = Object.keys(NAMES).filter((k) => seen.has(k))
   for (const k of seen) if (!NAMES[k]) list.push(k)
   return [{ label: '全部模块', value: '' }, ...list.map((k) => ({ label: `${NAMES[k] ?? k}（${k}）`, value: k }))]
+})
+
+// 机器：日志里出现过的资产、出口节点和本机。同一台机器改过名时用最近的名称。
+const machineOptions = computed(() => {
+  const names = new Map<string, string>()
+  for (const e of entries.value) if (e.machine) names.set(e.machine, e.machineName || e.machine)
+  const list = [...names].sort((a, b) => a[1].localeCompare(b[1], 'zh'))
+  return [{ label: '全部机器', value: '' }, ...list.map(([id, name]) => ({ label: name, value: id }))]
+})
+// 选中的机器已经不在内存里的日志中时，回到"全部机器"。
+watch(machineOptions, (opts) => {
+  if (machine.value && !opts.some((o) => o.value === machine.value)) machine.value = ''
 })
 
 const shown = computed(() => {
@@ -87,7 +115,8 @@ const shown = computed(() => {
     (e) =>
       RANK[e.level] >= min &&
       (!component.value || e.component === component.value) &&
-      (!kw || e.msg.toLowerCase().includes(kw)),
+      (!machine.value || e.machine === machine.value) &&
+      (!kw || e.msg.toLowerCase().includes(kw) || (e.machineName ?? '').toLowerCase().includes(kw)),
   )
 })
 
@@ -131,9 +160,14 @@ function clock(iso: string) {
 
 <template>
   <div class="logs-pane">
+    <div class="source" role="tablist" aria-label="日志来源">
+      <button type="button" role="tab" :aria-selected="source === ''" :class="{ on: source === '' }" @click="source = ''">运行日志</button>
+      <button type="button" role="tab" :aria-selected="source === 'files'" :class="{ on: source === 'files' }" @click="source = 'files'">文件操作</button>
+    </div>
     <div class="filters">
       <NSelect v-model:value="level" :options="levelOptions" size="small" class="sel" aria-label="级别" />
-      <NSelect v-model:value="component" :options="componentOptions" size="small" class="sel wide" aria-label="模块" />
+      <NSelect v-if="!source" v-model:value="component" :options="componentOptions" size="small" class="sel wide" aria-label="模块" />
+      <NSelect v-model:value="machine" :options="machineOptions" size="small" class="sel wide" filterable aria-label="机器" />
       <NInput v-model:value="keyword" size="small" clearable placeholder="按内容筛选" class="kw" aria-label="按内容筛选" />
     </div>
     <p v-if="error" class="callout error" role="alert">{{ error }}</p>
@@ -148,17 +182,17 @@ function clock(iso: string) {
         <button type="button" class="tbtn" :class="{ on: follow }" :aria-pressed="follow" title="有新日志时自动滚到底部" @click="toggleFollow">
           <ArrowDownToLine :size="13" />自动滚动
         </button>
-        <a class="tbtn" href="/api/v1/logs/download" download title="下载当前的日志文件，里面有全部级别"><Download :size="13" />下载文件</a>
+        <a class="tbtn" :href="`/api/v1/logs/download${source ? '?source=' + source : ''}`" download title="下载当前的日志文件，里面有全部级别"><Download :size="13" />下载文件</a>
       </div>
       <div ref="box" class="term-body" role="log" aria-live="off" tabindex="0" @scroll="onScroll">
         <div v-for="l in shown" :key="l.seq" class="ln" :class="l.level">
-          <span class="ts">{{ clock(l.time) }}</span><span class="lv">{{ LEVEL[l.level] }}</span><span class="cp">{{ l.component }}</span><span class="msg">{{ l.msg }}</span>
+          <span class="ts">{{ clock(l.time) }}</span><span class="lv">{{ LEVEL[l.level] }}</span><span class="cp">{{ l.component }}</span><span class="msg"><span v-if="l.machine && !machine" class="mc">{{ l.machineName || l.machine }}</span>{{ l.msg }}</span>
         </div>
-        <div v-if="!shown.length" class="ln empty">{{ entries.length ? '没有符合筛选条件的日志。' : '暂无日志。' }}</div>
+        <div v-if="!shown.length" class="ln empty">{{ entries.length ? '没有符合筛选条件的日志。' : source ? '还没有文件操作。上传、下载、改名、删除、改权限都会记在这里。' : '暂无日志。' }}</div>
       </div>
     </div>
 
-    <div class="setting">
+    <div v-if="!source" class="setting">
       <div>
         <div class="title">显示详细日志</div>
         <p class="hint">
@@ -168,16 +202,24 @@ function clock(iso: string) {
       </div>
       <NSwitch :value="verbose" @update:value="setVerbose" />
     </div>
-    <p v-if="file" class="hint path">日志文件：<span class="mono">{{ file }}</span>，超过 5 MB 自动轮转，保留 3 份旧文件。</p>
+    <p v-if="file" class="hint path">
+      日志文件：<span class="mono">{{ file }}</span>，
+      <template v-if="source">超过 20 MB 自动轮转，保留 10 份旧文件。只记操作和路径，不记文件内容；这里显示的是最近的一段，更早的在文件里。</template>
+      <template v-else>超过 5 MB 自动轮转，保留 3 份旧文件。</template>
+    </p>
   </div>
 </template>
 
 <style scoped>
 .logs-pane { display: flex; flex-direction: column; min-height: 100%; }
-.filters { display: flex; gap: 8px; margin-bottom: 10px; }
+.source { display: inline-flex; align-self: flex-start; gap: 2px; margin-bottom: 10px; padding: 2px; border-radius: 9px; background: var(--hover); }
+.source button { height: 26px; padding: 0 12px; border: 0; border-radius: 7px; background: transparent; color: var(--muted); font: inherit; font-size: 13px; cursor: pointer; }
+.source button.on { background: var(--panel); color: var(--text); box-shadow: 0 0 0 1px var(--line); }
+.source button:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+.filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
 .sel { width: 130px; flex: none; }
-.sel.wide { width: 190px; }
-.kw { flex: 1; min-width: 0; }
+.sel.wide { width: 170px; }
+.kw { flex: 1; min-width: 160px; }
 
 /* 和更新页一致的终端风格面板：深浅主题下都是深色底。 */
 .term { flex: 1; display: flex; flex-direction: column; min-height: 300px; border-radius: 10px; overflow: hidden; background: #101114; color: #d4d7dd; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06); }
@@ -199,6 +241,7 @@ function clock(iso: string) {
 .ln .lv { flex: none; color: #6cb6ff; }
 .ln .cp { flex: none; width: 9ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #9aa0aa; }
 .ln .msg { min-width: 0; }
+.ln .mc { margin-right: 8px; padding: 0 6px; border-radius: 4px; background: rgba(255, 255, 255, 0.08); color: #c9ccd3; }
 .ln.debug .lv, .ln.debug .msg { color: #7d8590; }
 .ln.warn .lv, .ln.warn .msg { color: #f2c14e; }
 .ln.error .lv, .ln.error .msg { color: #ff7b72; }

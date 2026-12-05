@@ -218,9 +218,10 @@ async function setAutoUpdate(v: boolean) {
               </div>
               <div class="setting">
                 <div>
-                  <div class="title">本机终端</div>
+                  <div class="title">本机终端和文件</div>
                   <p class="hint">
-                    打开后，资产列表顶部多出"本机终端"，可以直接打开这台机器的 shell，身份是运行 Agent 的用户。
+                    打开后，资产列表顶部多出"本机终端"，可以直接打开这台机器的 shell，也可以浏览、读写这台机器的文件
+                    （文件面板的双栏里选"本机磁盘"，和主机之间互传），身份是运行 Agent 的用户。
                     默认关闭。
                     <template v-if="!draft.localShellEditable">这一项只能在 Agent 所在机器自己的浏览器里修改。</template>
                   </p>
@@ -233,10 +234,10 @@ async function setAutoUpdate(v: boolean) {
               </div>
               <div class="setting">
                 <div>
-                  <div class="title">允许局域网设备使用本机终端</div>
+                  <div class="title">允许局域网设备使用本机终端和文件</div>
                   <p class="hint">
-                    关闭时只有这台机器自己的浏览器能用本机终端。打开后，能登录这个界面的局域网设备都能拿到这台机器的
-                    shell，而且内容在局域网内是明文。
+                    关闭时只有这台机器自己的浏览器能用本机终端、访问本机的文件。打开后，能登录这个界面的局域网设备都能
+                    拿到这台机器的 shell 和文件，而且内容在局域网内是明文。
                   </p>
                 </div>
                 <NSwitch
@@ -246,10 +247,11 @@ async function setAutoUpdate(v: boolean) {
               </div>
               <div class="setting">
                 <div>
-                  <div class="title">允许其他 Agent 打开本机终端</div>
+                  <div class="title">允许其他 Agent 打开本机终端和文件</div>
                   <p class="hint">
                     打开后，登录了同一个账号的其他 Agent 会在"终端"里看到这台机器，可以经隧道打开它的
-                    shell。这台机器要先登记为出口节点。注意：拿到账号隧道密钥就等于拿到这台机器的 shell。默认关闭。
+                    shell、读写它的文件。这台机器要先登记为出口节点。注意：拿到账号隧道密钥就等于拿到这台机器的 shell
+                    和文件。关掉时已经打开的一并断开。默认关闭。
                     <template v-if="!draft.localShellEditable">这一项只能在 Agent 所在机器自己的浏览器里修改。</template>
                   </p>
                 </div>

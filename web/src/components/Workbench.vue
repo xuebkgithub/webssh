@@ -6,6 +6,8 @@ import {
   CircleArrowUp,
   CircleCheck,
   CircleX,
+  Columns2,
+  FolderOpen,
   FolderPlus,
   LoaderCircle,
   Lock,
@@ -14,6 +16,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Replace,
   Search,
   Server,
   Settings,
@@ -26,6 +29,9 @@ import { useConfirm } from '../ui'
 import { noticeUpdate, resetUpdate, setUpdateAuthLost, updateOffline, updateTask } from '../updateTask'
 import AppLogo from './AppLogo.vue'
 import AssetDialog from './AssetDialog.vue'
+import EndpointPicker from './EndpointPicker.vue'
+import type { FileClip } from '../fileClip'
+import FilePane from './FilePane.vue'
 import IconBtn from './IconBtn.vue'
 import LoginForm from './LoginForm.vue'
 import SettingsDialog, { type SettingsSection } from './SettingsDialog.vue'
@@ -37,6 +43,9 @@ const message = useMessage()
 const confirm = useConfirm()
 
 interface Tab {
+  // uid 是标签在界面上的身份，不随会话变；id 是它现在对应的会话。文件标签重新连接后
+  // 换了会话，但面板要留着（正在上传的文件在面板手里）。
+  uid?: number
   id: string
   assetId: string
   title: string
@@ -46,8 +55,17 @@ interface Tab {
   via: string
   state: PaneState
   detail: string
-  // kind：空是 SSH 资产，local 是本机终端，remote 是另一台 Agent 的终端（path 是它的节点 ID）。
+  // kind：空是 SSH 资产，local 是本机终端，remote 是另一台 Agent 的终端（path 是它的节点 ID），
+  // files 是资产上的文件（没有终端）。
   kind?: string
+  // 文件标签开在另一台 Agent 的磁盘上时，是那台 Agent 的节点 ID。
+  node?: string
+  // 文件标签当前所在的目录：重新连接后回到这里。
+  dir?: string
+  // 双栏：split 表示这个文件标签分成了左右两栏。右边那一栏是另一个文件会话，在这里也是
+  // 一个"标签"，只是不出现在标签栏里：mateOf 是它依附的那个标签的 uid。
+  split?: boolean
+  mateOf?: number
   // 自动重连：已经连续试了几次、正在等的定时器、显示在横幅上的说明、这个会话是何时连上的。
   retries?: number
   retryTimer?: number
@@ -61,8 +79,31 @@ const unreadable = ref(0)
 const search = ref('')
 const collapsed = reactive(new Set<string>())
 const tabs = ref<Tab[]>([])
+let tabSeq = 0
+const tabKey = (t: Tab) => (t.uid ??= ++tabSeq)
 const activeTab = ref('')
 const panes = new Map<string, InstanceType<typeof TerminalPane>>()
+const filePanes = new Map<number, InstanceType<typeof FilePane>>()
+const FILES = 'files'
+// 标签栏上的标签：双栏右边的那一栏不单独出现。
+const shownTabs = computed(() => tabs.value.filter((t) => !t.mateOf))
+const mateFor = (t: Tab) => tabs.value.find((x) => x.mateOf === tabKey(t))
+const panesOf = (t: Tab) => {
+  const mate = t.split ? mateFor(t) : undefined
+  return mate ? [t, mate] : [t]
+}
+// 这个文件标签看的是哪里的文件，复制、拖放时说明来源用。
+const endpointOf = (t: Tab) => (t.node ? 'node:' + t.node : t.path === 'local' ? 'local' : 'asset:' + t.assetId)
+// 双栏时某一栏旁边的那一栏。
+function otherOf(host: Tab, p: Tab) {
+  const mate = mateFor(host)
+  if (!host.split || !mate) return undefined
+  return p === host ? { name: mate.title, side: 'right' as const } : { name: host.title, side: 'left' as const }
+}
+function sendAcross(host: Tab, p: Tab, clip: FileClip) {
+  const target = p === host ? mateFor(host) : host
+  if (target) filePanes.get(tabKey(target))?.receive(clip)
+}
 const connecting = ref('') // 正在连接的资产 ID
 const syncing = ref(false)
 const stage = ref<HTMLElement>()
@@ -77,8 +118,12 @@ const hostKeyPrompt = ref<{
   path: string
   pathName: string
   choices: PathChoice[]
+  // 这次要打开的是文件，不是终端。
+  files: boolean
+  // 打开在哪个文件标签的右边一栏。
+  mateOf?: number
 } | null>(null)
-const failure = ref<{ asset: Asset; code: string; message: string; steps: ConnectStep[] } | null>(null)
+const failure = ref<{ asset: Asset; code: string; message: string; steps: ConnectStep[]; files?: boolean; mateOf?: number } | null>(null)
 
 // 对话框关闭时有一小段退场动效，这期间内容还要画着，所以留住最后一次的值。
 function sticky<T>(src: Ref<T | null>) {
@@ -201,6 +246,7 @@ function onMenuSelect(key: string) {
 function assetMenu(ev: MouseEvent, a: Asset) {
   openMenu(ev, [
     { key: 'connect', label: '连接', icon: Play, action: () => connect(a), disabled: !!connecting.value },
+    { key: 'files', label: '打开文件', icon: FolderOpen, action: () => connect(a, undefined, undefined, true), disabled: !!connecting.value },
     { key: 'edit', label: '编辑', icon: Pencil, action: () => (editing.value = a) },
     { key: 'delete', label: '删除', icon: Trash, action: () => removeAsset(a), disabled: !props.status.online, danger: true },
   ])
@@ -291,6 +337,7 @@ async function loadSessions() {
           id: s.id,
           assetId: s.assetId ?? '',
           kind: s.kind ?? '',
+          node: s.node,
           title: s.title,
           path: s.path,
           pathName: s.pathName ?? '',
@@ -301,11 +348,46 @@ async function loadSessions() {
         })
       }
     }
-    if (!activeTab.value && tabs.value.length) activeTab.value = tabs.value[0].id
+    applyMates()
+    if (!activeTab.value && shownTabs.value.length) activeTab.value = shownTabs.value[0].id
   } catch (e) {
     report(e)
   }
 }
+
+// 哪两个文件会话是并排的一对，记在浏览器里：刷新之后还是双栏。
+const MATES_KEY = 'webssh.fileMates'
+function storedMates(): Record<string, string> {
+  try {
+    return JSON.parse(readStore(MATES_KEY) ?? '{}') ?? {}
+  } catch {
+    return {}
+  }
+}
+// Agent 刚重启时会话要过几秒才陆续回来：这段时间里还没见到的那些对子先留着。
+let keepUnseenMates = true
+function saveMates() {
+  const out: Record<string, string> = {}
+  if (keepUnseenMates) {
+    for (const [host, mate] of Object.entries(storedMates())) if (!tabs.value.some((t) => t.id === host || t.id === mate)) out[host] = mate
+  }
+  for (const t of tabs.value) {
+    const host = t.mateOf ? tabs.value.find((h) => h.uid === t.mateOf) : undefined
+    if (host) out[host.id] = t.id
+  }
+  writeStore(MATES_KEY, JSON.stringify(out))
+}
+function applyMates() {
+  for (const [hostId, mateId] of Object.entries(storedMates())) {
+    const host = tabs.value.find((t) => t.id === hostId && t.kind === FILES && !t.mateOf)
+    const mate = tabs.value.find((t) => t.id === mateId && t.kind === FILES && !t.mateOf)
+    if (!host || !mate || host === mate || mateFor(host) || mateFor(mate)) continue
+    mate.mateOf = tabKey(host)
+    host.split = true
+    if (activeTab.value === mate.id) activeTab.value = host.id
+  }
+}
+watch(() => tabs.value.map((t) => `${t.id}:${t.mateOf ?? ''}`).join(), saveMates)
 
 // 经 Tailscale 的会话，Agent 之间的路径会变（刚连上常是 DERP，随后升级为直连），定时刷新标签上的显示。
 async function refreshVia() {
@@ -328,6 +410,12 @@ onMounted(() => {
   loadSessions()
   // Agent 刚重启时，上次留下的会话进程要几秒才连回来，晚一点再取两次。
   lateLoads = [2500, 6000].map((ms) => window.setTimeout(loadSessions, ms))
+  lateLoads.push(
+    window.setTimeout(() => {
+      keepUnseenMates = false
+      saveMates()
+    }, 10_000),
+  )
   loadTerminals()
   terminalsTimer = window.setInterval(loadTerminals, 60_000)
   viaTimer = window.setInterval(refreshVia, 5000)
@@ -376,29 +464,46 @@ function estimateSize() {
   }
 }
 
-async function connect(asset: Asset, acceptHostKey?: string, path?: string) {
+// 新开的文件会话放在哪：mateOf 指的那个标签还开着双栏并且右边空着，就放它右边；否则是一个新标签。
+function placeFiles(session: { id: string }, tab: Tab, mateOf?: number) {
+  const host = mateOf ? tabs.value.find((t) => t.uid === mateOf && t.split && !mateFor(t)) : undefined
+  if (host) tab.mateOf = mateOf
+  tabs.value.push(tab)
+  if (!host) activeTab.value = session.id
+}
+
+// files 为真时打开的是文件：连接过程一样，连上之后开的是文件面板。dir 是文件面板一开始显示的目录。
+// mateOf 不为空时，文件开在那个标签的右边一栏。
+async function connect(asset: Asset, acceptHostKey?: string, path?: string, files = false, dir?: string, mateOf?: number) {
   if (connecting.value) return
   connecting.value = asset.id
   failure.value = null
   try {
     const { cols, rows } = estimateSize()
-    const { session, warning } = await api.openSession(asset.id, cols, rows, acceptHostKey, path)
-    tabs.value.push({
-      id: session.id,
-      assetId: asset.id,
-      title: session.title,
-      path: session.path,
-      pathName: session.pathName ?? '',
-      transport: session.transport ?? '',
-      via: session.via ?? '',
-      state: 'connecting',
-      detail: '',
-    })
-    activeTab.value = session.id
+    const { session, warning } = files
+      ? await api.openFiles(asset.id, acceptHostKey, path)
+      : await api.openSession(asset.id, cols, rows, acceptHostKey, path)
+    placeFiles(
+      session,
+      {
+        id: session.id,
+        assetId: asset.id,
+        kind: session.kind ?? '',
+        dir,
+        title: session.title,
+        path: session.path,
+        pathName: session.pathName ?? '',
+        transport: session.transport ?? '',
+        via: session.via ?? '',
+        state: 'connecting',
+        detail: '',
+      },
+      mateOf,
+    )
     // 隧道刚建好，稍等一下就能拿到实际路径。
     if (session.transport === 'tailscale') window.setTimeout(refreshVia, 1500)
     if (warning) message.warning(warning, { duration: 8000, closable: true })
-    if (narrow.value) drawerOpen.value = false
+    if (narrow.value && !mateOf) drawerOpen.value = false
     // 主机公钥或自动找到的出口节点可能刚写回条目。
     if (acceptHostKey || (session.path !== 'direct' && !asset.exitNode)) load()
   } catch (e) {
@@ -411,12 +516,14 @@ async function connect(asset: Asset, acceptHostKey?: string, path?: string) {
         pathName: String(err.data.pathName ?? '直连'),
         // 改选路径后重新取指纹时，沿用第一次给出的可选路径。
         choices: (err.data.paths as PathChoice[] | undefined) ?? hostKeyPrompt.value?.choices ?? [],
+        files,
+        mateOf,
       }
     } else if (err.code === 'UNAUTHORIZED' || err.code === 'VAULT_LOCKED') {
       emit('refresh')
     } else {
       hostKeyPrompt.value = null
-      failure.value = { asset, code: err.code, message: err.message, steps: (err.data.steps as ConnectStep[] | undefined) ?? [] }
+      failure.value = { asset, code: err.code, message: err.message, steps: (err.data.steps as ConnectStep[] | undefined) ?? [], files, mateOf }
     }
   } finally {
     connecting.value = ''
@@ -442,6 +549,62 @@ async function connectLocal() {
   } finally {
     connecting.value = ''
   }
+}
+
+// 打开 Agent 所在机器的磁盘。权限跟着本机终端的开关。
+const LOCAL_FILES = 'local-files'
+async function connectLocalFiles(mateOf?: number) {
+  if (connecting.value) return
+  connecting.value = LOCAL_FILES
+  failure.value = null
+  try {
+    const { session } = await api.openLocalFiles()
+    placeFiles(session, { id: session.id, assetId: '', kind: FILES, title: session.title, path: session.path, pathName: '', transport: '', via: '', state: 'connecting', detail: '' }, mateOf)
+    if (narrow.value && !mateOf) drawerOpen.value = false
+  } catch (e) {
+    const err = e as ApiError
+    if (err.code === 'UNAUTHORIZED' || err.code === 'VAULT_LOCKED' || err.code === 'LOCAL_SHELL_DISABLED') emit('refresh')
+    if (err.code !== 'UNAUTHORIZED' && err.code !== 'VAULT_LOCKED') message.error(err.message, { duration: 6000 })
+  } finally {
+    connecting.value = ''
+  }
+}
+
+// 打开另一台 Agent 所在机器的磁盘。那台机器自己的开关管着。
+async function connectNodeFiles(node: string, mateOf?: number) {
+  if (connecting.value) return
+  connecting.value = 'node-files:' + node
+  failure.value = null
+  try {
+    const { session } = await api.openNodeFiles(node)
+    placeFiles(session, { id: session.id, assetId: '', kind: FILES, node, title: session.title, path: session.path, pathName: session.pathName ?? '', transport: session.transport ?? '', via: '', state: 'connecting', detail: '' }, mateOf)
+    if (session.transport === 'tailscale') window.setTimeout(refreshVia, 1500)
+    if (narrow.value && !mateOf) drawerOpen.value = false
+  } catch (e) {
+    const err = e as ApiError
+    if (err.code === 'UNAUTHORIZED' || err.code === 'VAULT_LOCKED') emit('refresh')
+    else message.error(err.message, { duration: 8000, closable: true })
+    if (err.code === 'REMOTE_SHELL_DISABLED' || err.code === 'NODE_OFFLINE') loadTerminals(true)
+  } finally {
+    connecting.value = ''
+  }
+}
+
+// ---- 双栏 ----
+
+function toggleSplit(t: Tab) {
+  if (t.split) closeSplit(t)
+  else t.split = true
+}
+async function closeSplit(t: Tab) {
+  const mate = mateFor(t)
+  if (mate) await closeTab(mate)
+  if (!mateFor(t)) t.split = false
+}
+function openMate(t: Tab, target: Asset | RemoteTerminal | 'local') {
+  if (target === 'local') connectLocalFiles(tabKey(t))
+  else if ('node' in target) connectNodeFiles(target.node, tabKey(t))
+  else connect(target, undefined, undefined, true, undefined, tabKey(t))
 }
 
 // 其他 Agent 的终端：在线并且在自己那边打开了开关的才列出来。
@@ -481,43 +644,61 @@ function acceptHostKey() {
   const p = hostKeyPrompt.value
   if (!p) return
   hostKeyPrompt.value = null
-  connect(p.asset, p.fingerprint, p.path)
+  connect(p.asset, p.fingerprint, p.path, p.files, undefined, p.mateOf)
 }
 
 // 首次连接时改选路径：按新路径重新取一次指纹，不发送凭据。
 function choosePath(path: string) {
   const p = hostKeyPrompt.value
   if (!p || path === p.path) return
-  connect(p.asset, undefined, path)
+  connect(p.asset, undefined, path, p.files, undefined, p.mateOf)
 }
 
 function retry() {
   const f = failure.value
-  if (f) connect(f.asset)
+  if (f) connect(f.asset, undefined, undefined, f.files, undefined, f.mateOf)
 }
 
 async function closeTab(tab: Tab) {
-  if (
+  // 双栏的标签连右边那一栏一起关。
+  const mate = tab.kind === FILES ? mateFor(tab) : undefined
+  if (tab.kind === FILES) {
+    // 文件标签没有会丢的东西，只有正在上传时才问。
+    if (
+      (filePanes.get(tabKey(tab))?.busy() || (mate && filePanes.get(tabKey(mate))?.busy())) &&
+      !(await confirm({ title: `关闭"${tab.title}"的文件？`, content: '还有传输任务没完成，关闭后会中断。下次打开这台主机的文件时可以接着传。', confirmText: '关闭', danger: true }))
+    )
+      return
+  } else if (
     tab.state === 'open' &&
     !(await confirm({ title: `关闭"${tab.title}"？`, content: '这会结束这个 SSH 会话。', confirmText: '关闭会话', danger: true }))
   )
     return
-  cancelAuto(tab)
-  try {
-    await api.closeSession(tab.id)
-  } catch {
-    /* 会话已不存在 */
+  const at = shownTabs.value.indexOf(tab)
+  for (const t of mate ? [mate, tab] : [tab]) {
+    cancelAuto(t)
+    try {
+      await api.closeSession(t.id)
+    } catch {
+      /* 会话已不存在 */
+    }
+    const i = tabs.value.indexOf(t)
+    if (i >= 0) tabs.value.splice(i, 1)
+    panes.delete(t.id)
+    filePanes.delete(tabKey(t))
   }
-  const i = tabs.value.indexOf(tab)
-  tabs.value.splice(i, 1)
-  panes.delete(tab.id)
-  if (activeTab.value === tab.id) activeTab.value = tabs.value[Math.min(i, tabs.value.length - 1)]?.id ?? ''
+  if (activeTab.value === tab.id) activeTab.value = shownTabs.value[Math.min(at, shownTabs.value.length - 1)]?.id ?? ''
 }
 
 function reconnect(tab: Tab) {
   const asset = assets.value.find((a) => a.id === tab.assetId)
-  if (!asset && tab.path !== LOCAL && tab.kind !== 'remote') return void message.error('这条资产已不存在')
+  if (!asset && tab.path !== LOCAL && tab.kind !== 'remote' && !tab.node) return void message.error('这条资产已不存在')
   cancelAuto(tab)
+  if (tab.kind === FILES) {
+    // 文件标签原地换一个会话：面板留着，没传完的任务接着传。
+    tab.retries = 0
+    return void autoReconnect(tab)
+  }
   const i = tabs.value.indexOf(tab)
   tabs.value.splice(i, 1)
   api.closeSession(tab.id).catch(() => {})
@@ -532,7 +713,7 @@ function reconnect(tab: Tab) {
 
 const AUTO_MAX = 5
 // 这些错误重试也没有用，或者需要用户处理。
-const AUTO_STOP = new Set(['UNAUTHORIZED', 'VAULT_LOCKED', 'HOST_KEY_UNKNOWN', 'HOST_KEY_MISMATCH', 'AUTH_FAILED', 'NOT_FOUND', 'LOCAL_SHELL_DISABLED', 'REMOTE_SHELL_DISABLED'])
+const AUTO_STOP = new Set(['UNAUTHORIZED', 'VAULT_LOCKED', 'HOST_KEY_UNKNOWN', 'HOST_KEY_MISMATCH', 'AUTH_FAILED', 'NOT_FOUND', 'LOCAL_SHELL_DISABLED', 'REMOTE_SHELL_DISABLED', 'FILE_NO_SFTP'])
 
 function cancelAuto(tab: Tab) {
   window.clearTimeout(tab.retryTimer)
@@ -572,26 +753,42 @@ async function autoReconnect(tab: Tab) {
   const asset = assets.value.find((a) => a.id === tab.assetId)
   const local = tab.path === LOCAL
   const remote = tab.kind === 'remote'
-  if (i < 0 || (!asset && !local && !remote)) return
-  tab.autoNote = `正在重新连接（第 ${tab.retries}/${AUTO_MAX} 次）…`
+  if (i < 0 || (!asset && !local && !remote && !tab.node)) return
+  tab.autoNote = tab.retries ? `正在重新连接（第 ${tab.retries}/${AUTO_MAX} 次）…` : '正在重新连接…'
   try {
     const { cols, rows } = estimateSize()
+    // 文件会话：先关掉旧的再开新的，旧会话留下的没完成的任务才会交给新的。
+    if (tab.kind === FILES) await api.closeSession(tab.id).catch(() => {})
     // 沿用原来的路径：自动重连不该悄悄换一条路。
     const { session } = asset
-      ? await api.openSession(asset.id, cols, rows, undefined, tab.path)
+      ? tab.kind === FILES
+        ? await api.openFiles(asset.id, undefined, tab.path)
+        : await api.openSession(asset.id, cols, rows, undefined, tab.path)
       : remote
         ? await api.openRemoteSession(tab.path, cols, rows)
-        : await api.openLocalSession(cols, rows)
+        : tab.node
+          ? await api.openNodeFiles(tab.node)
+          : tab.kind === FILES
+          ? await api.openLocalFiles()
+          : await api.openLocalSession(cols, rows)
     const at = tabs.value.indexOf(tab)
     if (at < 0) {
       // 等待期间用户关掉了这个标签。
       api.closeSession(session.id).catch(() => {})
       return
     }
+    if (tab.kind === FILES) {
+      // 原地换成新的会话。上一个会话留下的没完成的任务，Agent 会交给新的会话。
+      const old = tab.id
+      Object.assign(tab, { id: session.id, path: session.path, pathName: session.pathName ?? '', transport: session.transport ?? '', via: session.via ?? '', state: 'connecting', detail: '', autoNote: '', openedAt: undefined })
+      if (activeTab.value === old) activeTab.value = session.id
+      return
+    }
     const fresh: Tab = {
       id: session.id,
       assetId: asset?.id ?? '',
       kind: session.kind ?? '',
+      dir: tab.dir,
       title: session.title,
       path: session.path,
       pathName: session.pathName ?? '',
@@ -609,6 +806,12 @@ async function autoReconnect(tab: Tab) {
   } catch (e) {
     const err = e as ApiError
     if (tabs.value.indexOf(tab) < 0) return
+    if (tab.kind === FILES && !tab.retries) {
+      // 用户手动点的重新连接。
+      tab.autoNote = `重新连接失败：${err.message}`
+      if (err.code === 'UNAUTHORIZED' || err.code === 'VAULT_LOCKED') emit('refresh')
+      return
+    }
     if (AUTO_STOP.has(err.code)) {
       tab.autoNote = `自动重连已停止：${err.message}`
       if (err.code === 'UNAUTHORIZED' || err.code === 'VAULT_LOCKED') emit('refresh')
@@ -620,8 +823,9 @@ async function autoReconnect(tab: Tab) {
 
 function pathLabel(t: Tab) {
   if (t.path === LOCAL) return '本机'
-  if (t.kind === 'remote' && t.transport === 'relay') return '远程 · Relay'
-  if (t.kind === 'remote' && t.transport !== 'tailscale') return '远程'
+  const far = t.kind === 'remote' || !!t.node
+  if (far && t.transport === 'relay') return '远程 · Relay'
+  if (far && t.transport !== 'tailscale') return '远程'
   if (t.path === 'direct') return '直连'
   const name = `经 ${t.pathName || nodes.value.find((n) => n.id === t.path)?.name || t.path}`
   if (t.transport === 'relay') return `${name} · Relay`
@@ -751,9 +955,17 @@ const lastSync = computed(() => {
 })
 
 // 有会话在跑的资产，在列表里点亮。
-const liveAssets = computed(() => new Set(tabs.value.filter((t) => t.state === 'open').map((t) => t.assetId)))
+const liveAssets = computed(() => new Set(tabs.value.filter((t) => t.state === 'open' && t.kind !== FILES).map((t) => t.assetId)))
+
+// 当前终端标签对应的资产：顶栏上的"文件"按钮打开它的文件，走和终端相同的路径。
+const activeAsset = computed(() => {
+  const t = tabs.value.find((t) => t.id === activeTab.value)
+  if (!t || t.kind || !t.assetId) return null
+  const asset = assets.value.find((a) => a.id === t.assetId)
+  return asset ? { asset, path: t.path } : null
+})
 const liveRemotes = computed(() => new Set(tabs.value.filter((t) => t.state === 'open' && t.kind === 'remote').map((t) => t.path)))
-const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.path === LOCAL))
+const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.path === LOCAL && t.kind !== FILES))
 </script>
 
 <template>
@@ -789,9 +1001,10 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
                   </span>
                   <div class="meta">
                     <div class="name">本机终端</div>
-                    <div class="addr">Agent 所在机器的 shell</div>
+                    <div class="addr">Agent 所在机器的 shell 和文件</div>
                   </div>
                   <span class="row-actions" @dblclick.stop>
+                    <IconBtn label="打开本机的文件" small :disabled="!!connecting" @click="connectLocalFiles()"><FolderOpen :size="13" /></IconBtn>
                     <IconBtn label="打开" small :disabled="!!connecting" @click="connectLocal()"><Play :size="13" /></IconBtn>
                   </span>
                 </li>
@@ -809,9 +1022,10 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
                   </span>
                   <div class="meta">
                     <div class="name">{{ r.name }}</div>
-                    <div class="addr">另一台 Agent 所在机器的 shell</div>
+                    <div class="addr">另一台 Agent 所在机器的 shell{{ r.files ? '和文件' : '' }}</div>
                   </div>
                   <span class="row-actions" @dblclick.stop>
+                    <IconBtn v-if="r.files" label="打开这台机器的文件" small :disabled="!!connecting" @click="connectNodeFiles(r.node)"><FolderOpen :size="13" /></IconBtn>
                     <IconBtn label="打开" small :disabled="!!connecting" @click="connectRemote(r.node)"><Play :size="13" /></IconBtn>
                   </span>
                 </li>
@@ -857,6 +1071,7 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
                   </div>
                   <span class="row-actions" @dblclick.stop>
                     <IconBtn label="编辑" small @click="editing = a"><Pencil :size="13" /></IconBtn>
+                    <IconBtn label="打开文件" small :disabled="!!connecting" @click="connect(a, undefined, undefined, true)"><FolderOpen :size="13" /></IconBtn>
                     <IconBtn label="连接" small :disabled="!!connecting" @click="connect(a)"><Play :size="13" /></IconBtn>
                   </span>
                 </li>
@@ -881,8 +1096,8 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
         <IconBtn :label="sideVisible ? '收起侧栏' : '展开侧栏'" @click="toggleSide"><PanelLeft :size="16" /></IconBtn>
         <div class="tabs" role="tablist">
           <div
-            v-for="t in tabs"
-            :key="t.id"
+            v-for="t in shownTabs"
+            :key="tabKey(t)"
             class="tab"
             role="tab"
             tabindex="0"
@@ -894,15 +1109,59 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
             @auxclick.middle="closeTab(t)"
           >
             <span class="dot" :class="{ ok: t.state === 'open', warn: t.state === 'connecting', bad: t.state === 'exited' || t.state === 'lost' }" />
-            <span class="title">{{ t.title }}</span>
+            <FolderOpen v-if="t.kind === FILES" :size="13" class="kind" aria-label="文件" />
+            <span class="title">{{ t.title }}<template v-if="t.split && mateFor(t)"> ⇄ {{ mateFor(t)!.title }}</template></span>
             <span class="path" :class="{ relay: t.path !== 'direct' }" :title="pathTitle(t)">{{ pathLabel(t) }}</span>
             <button class="icon-btn small close" aria-label="关闭会话" title="关闭会话" @click.stop="closeTab(t)"><X :size="13" /></button>
           </div>
         </div>
+        <IconBtn v-if="activeAsset" label="打开这台主机的文件" :disabled="!!connecting" @click="connect(activeAsset.asset, undefined, activeAsset.path, true)">
+          <LoaderCircle v-if="connecting === activeAsset.asset.id" :size="16" class="spin" />
+          <FolderOpen v-else :size="16" />
+        </IconBtn>
       </div>
       <div ref="stage" class="stage">
-        <div v-for="t in tabs" v-show="t.id === activeTab" :key="t.id" class="layer">
+        <div v-for="t in shownTabs" v-show="t.id === activeTab" :key="tabKey(t)" class="layer">
+          <div v-if="t.kind === FILES" class="duo" :class="{ split: t.split }">
+            <div v-for="p in panesOf(t)" :key="tabKey(p)" class="half">
+              <FilePane
+                :ref="(el) => el && filePanes.set(tabKey(p), el as InstanceType<typeof FilePane>)"
+                :session-id="p.id"
+                :active="t.id === activeTab && p === t"
+                :start-dir="p.dir"
+                :endpoint="endpointOf(p)"
+                :endpoint-name="p.title"
+                :other="otherOf(t, p)"
+                @state="(s, d, abnormal) => onPaneState(p, s, d, abnormal)"
+                @dir="(d) => (p.dir = d)"
+                @auth="emit('refresh')"
+                @send="(clip) => sendAcross(t, p, clip)"
+              >
+                <template #bar-extra>
+                  <IconBtn v-if="p === t" :label="t.split ? '收起右边一栏' : '双栏：在右边再打开一个地方，两边互相传文件'" :accent="t.split" @click="toggleSplit(t)">
+                    <Columns2 :size="16" />
+                  </IconBtn>
+                  <template v-else>
+                    <IconBtn label="这一栏换一个地方" @click="closeTab(p)"><Replace :size="16" /></IconBtn>
+                    <IconBtn label="收起这一栏" @click="closeSplit(t)"><X :size="16" /></IconBtn>
+                  </template>
+                </template>
+                <template #banner-actions>
+                  <template v-if="p.state === 'exited' || p.state === 'lost'">
+                    <span v-if="p.autoNote" class="auto-note">{{ p.autoNote }}</span>
+                    <NButton v-if="p.retryTimer" size="small" quaternary @click="cancelAuto(p)">取消自动重连</NButton>
+                    <NButton size="small" type="primary" @click="reconnect(p)">{{ p.retryTimer ? '立即重连' : '重新连接' }}</NButton>
+                    <NButton size="small" quaternary @click="closeTab(p)">{{ p === t ? '关闭标签' : '关闭这一栏' }}</NButton>
+                  </template>
+                </template>
+              </FilePane>
+            </div>
+            <div v-if="t.split && !mateFor(t)" class="half">
+              <EndpointPicker :assets="assets" :local="!!status.localShell" :remotes="remotes.filter((r) => r.files)" :busy="connecting" @pick="(x) => openMate(t, x)" @close="t.split = false" />
+            </div>
+          </div>
           <TerminalPane
+            v-else
             :ref="(el) => el && panes.set(t.id, el as InstanceType<typeof TerminalPane>)"
             :session-id="t.id"
             :active="t.id === activeTab"
@@ -930,7 +1189,7 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
           </template>
           <template v-else>
             <h2>打开一个终端</h2>
-            <p>双击左侧的资产，或选中后按回车。</p>
+            <p>双击左侧的资产，或选中后按回车。右键可以打开它的文件。</p>
           </template>
           <p class="keys">
             复制 <kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>C</kbd> · 粘贴 <kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>V</kbd>
@@ -939,7 +1198,10 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
         </div>
       </div>
       <footer class="statusbar">
-        <span class="item"><span class="dot" :class="status.online ? 'ok' : 'warn'" />{{ status.online ? '在线' : '离线（只读）' }}</span>
+        <span v-if="status.online" class="item" title="本机连得上 Vaultwarden，可以修改资产"><span class="dot ok" />保险库在线</span>
+        <a v-else href="#" class="item" :title="`${status.offlineReason || '本机连不上 Vaultwarden'}。只能用本地缓存，不能修改；点这里重试`" @click.prevent="sync">
+          <span class="dot warn" />{{ syncing ? '正在重连…' : '保险库离线（只读）· 点此重试' }}
+        </a>
         <span class="item">上次同步 {{ lastSync }}</span>
         <a v-if="relayHint" href="#" class="item" :title="relayHint.title" @click.prevent="settingsSection = 'nodes'">
           <span class="dot" :class="relayHint.cls" />{{ relayHint.text }}
@@ -979,6 +1241,7 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
       :asset="editing"
       :folders="folders"
       :online="status.online"
+      :offline-reason="status.offlineReason"
       :nodes="nodes"
       @close="editing = undefined"
       @saved="onSaved"
@@ -1050,7 +1313,7 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
 
     <NModal :show="!!failure" :auto-focus="false" @after-enter="failureOk?.$el.focus()" @update:show="(v: boolean) => v || (failure = null)">
       <div v-if="failureView" class="dialog" role="alertdialog" aria-modal="true">
-        <header><h2>连接 {{ failureView.asset.name }} 失败</h2></header>
+        <header><h2>{{ failureView.files ? '打开' : '连接' }} {{ failureView.asset.name }} {{ failureView.files ? '的文件失败' : '失败' }}</h2></header>
         <div class="body">
           <p :class="failureView.code === 'HOST_KEY_MISMATCH' ? 'callout error' : ''">{{ failureView.message }}</p>
           <p v-if="failureView.code === 'HOST_KEY_MISMATCH'" class="hint">
@@ -1190,13 +1453,20 @@ li.empty:hover { background: none; }
 .tab .title { overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
 .tab .path { flex: none; font-size: 11px; line-height: 17px; padding: 0 7px; border-radius: 999px; background: var(--hover); color: var(--muted); }
 .tab .path.relay { background: var(--accent-soft); color: var(--accent); }
+.tab .kind { flex: none; margin: 0 -3px; color: var(--accent); }
 .tab .close { opacity: 0; }
 .tab:hover .close, .tab.active .close, .tab .close:focus-visible { opacity: 1; }
 @keyframes tab-in { from { opacity: 0; transform: translateY(3px); } }
 
 .stage { flex: 1; min-height: 0; position: relative; }
 .layer { position: absolute; inset: 0; }
-.auto-note { font-size: 12px; opacity: 0.85; margin-right: 4px; }
+/* 文件标签：一栏或左右两栏。窄屏时两栏上下排。 */
+.duo { position: absolute; inset: 0; display: flex; }
+.duo .half { position: relative; flex: 1 1 0; min-width: 0; min-height: 0; }
+.duo .half + .half { border-left: 1px solid var(--line); }
+.narrow .duo { flex-direction: column; }
+.narrow .duo .half + .half { border-left: 0; border-top: 1px solid var(--line); }
+.auto-note { flex: 1 1 16em; font-size: 12px; opacity: 0.85; margin-right: 4px; }
 .welcome { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 24px; text-align: center; color: var(--muted); }
 .welcome .art {
   display: flex; align-items: center; justify-content: center; width: 72px; height: 72px; margin-bottom: 10px;

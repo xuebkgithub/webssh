@@ -30,15 +30,17 @@ import (
 //	1  目标连接是 direct-tcpip 通道，由出口节点的主进程直接转发
 //	2  增加 proxy@webssh 通道：目标连接由出口端的会话进程持有，隧道断开后可以续传
 //	3  增加 shell@webssh 通道（打开对端机器自己的终端）和 caps@webssh 请求（问对端允许什么）
+//	4  增加 files@webssh 通道（读写对端机器自己的磁盘），caps@webssh 的应答里多一项 files
 const (
-	ProtoVersion = 3
+	ProtoVersion = 4
 	MinProto     = 1
 )
 
-// 版本 2、3 的通道类型、请求和拒绝原因。
+// 版本 2 到 4 的通道类型、请求和拒绝原因。
 const (
 	proxyChannel = "proxy@webssh"
 	shellChannel = "shell@webssh"
+	filesChannel = "files@webssh"
 	capsRequest  = "caps@webssh"
 	// retireRequest 告诉出口节点它已经被从账号的节点名单里移除，不用再当出口了。
 	// 不随协议版本走：不认识它的旧版本会拒绝这个请求，发起端当作没通知到。
@@ -51,6 +53,14 @@ const (
 type Caps struct {
 	// Shell 表示它允许本账号的其他 Agent 打开它自己的终端。
 	Shell bool `json:"shell"`
+	// Files 表示它允许本账号的其他 Agent 读写它的磁盘。和 Shell 是同一个开关，
+	// 旧版本的节点没有这一项。
+	Files bool `json:"files"`
+}
+
+// filesOpen 是 files@webssh 通道的开通请求。接回用 proxy@webssh 的 Resume。
+type filesOpen struct {
+	KeepSeconds uint32
 }
 
 // shellOpen 是 shell@webssh 通道的开通请求。接回已有的终端用 proxy@webssh 的 Resume。
@@ -79,6 +89,8 @@ var (
 	ErrShellDisabled = errors.New("tunnel: 对端没有允许其他 Agent 打开终端")
 	// ErrShellUnsupported 表示对端的版本还不支持远程终端。
 	ErrShellUnsupported = errors.New("tunnel: 对端的 Agent 版本不支持远程终端")
+	// ErrFilesUnsupported 表示对端的版本还不支持访问它的磁盘。
+	ErrFilesUnsupported = errors.New("tunnel: 对端的 Agent 版本不支持访问它的文件")
 	// ErrNotConfigured 表示还没有配置 Relay。
 	ErrNotConfigured = errors.New("tunnel: 尚未配置 Relay")
 )

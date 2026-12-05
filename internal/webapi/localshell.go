@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/xuebkgithub/webssh/internal/ipc"
+	"github.com/xuebkgithub/webssh/internal/logx"
 	"github.com/xuebkgithub/webssh/internal/session"
 )
 
@@ -28,8 +29,12 @@ func fromLoopback(r *http.Request) bool {
 }
 
 // localShellAllowed 判断发来这个请求的浏览器能不能用本机终端：开关要打开；
-// 不是本机的浏览器还要另一个开关。
+// 不是本机的浏览器还要另一个开关。命令行不看开关：能用命令行的就是运行 Agent 的那个
+// 用户，这台机器的 shell 和文件它本来就有，开关管的是浏览器。
 func (s *Server) localShellAllowed(r *http.Request) bool {
+	if fromAdmin(r) {
+		return true
+	}
 	c := s.cfg.Get()
 	return c.LocalShell && (c.LocalShellLAN || s.fromThisMachine(r))
 }
@@ -78,7 +83,7 @@ func (s *Server) createLocalSession(w http.ResponseWriter, r *http.Request, cols
 		if err == nil && reply.Err != nil {
 			err = errors.New(reply.Err.Message)
 		}
-		s.connLog.Warn("打不开本机终端", "err", err)
+		logx.Machine(s.connLog, logx.MachineLocal, "本机").Warn("打不开本机终端", "err", err)
 		msg := "打不开本机终端"
 		if err != nil {
 			msg += "：" + err.Error()

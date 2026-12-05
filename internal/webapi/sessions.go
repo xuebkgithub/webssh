@@ -11,6 +11,7 @@ import (
 
 	"github.com/xuebkgithub/webssh/internal/asset"
 	"github.com/xuebkgithub/webssh/internal/ipc"
+	"github.com/xuebkgithub/webssh/internal/logx"
 	"github.com/xuebkgithub/webssh/internal/session"
 	"github.com/xuebkgithub/webssh/internal/vault"
 )
@@ -21,14 +22,82 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) erro
 }
 
 func (s *Server) handleCloseSession(w http.ResponseWriter, r *http.Request) error {
-	if _, err := s.sessionFor(r); err != nil {
+	sess, err := s.sessionFor(r)
+	if err != nil {
 		return err
 	}
+	info := sess.Info()
 	if err := s.sessions.Close(r.PathValue("id")); err != nil {
 		return err
 	}
+	if info.Kind == kindFiles {
+		mid, mname := info.Meta.Machine()
+		logx.Machine(s.filesLog, mid, mname).Info("已关闭文件会话", "session", info.ID, "from", r.RemoteAddr)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	return nil
+}
+
+// opened 是一条已经登录到资产的连接，还没有决定在上面开终端还是开文件。
+type opened struct {
+	a     asset.Asset
+	it    vault.Item
+	res   *connectResult
+	known string // 连接之前已经信任的主机公钥；空表示这次是首次连接
+}
+
+// openAsset 取出资产并完成 SSH 登录。终端会话和文件会话共用。
+func (s *Server) openAsset(ctx context.Context, v *vault.Vault, assetID, acceptHostKey, wantPath string) (*opened, error) {
+	it, err := v.Item(assetID)
+	if err != nil {
+		return nil, err
+	}
+	a, ok := asset.FromItem(it)
+	if !ok {
+		return nil, vault.ErrNotFound
+	}
+	known := a.HostKey
+	if known == "" {
+		known = s.hostKeys.get(a.ID)
+	}
+	accept := ""
+	if known == "" {
+		accept = acceptHostKey
+	}
+	res, err := s.connectAsset(ctx, a, known, accept, wantPath)
+	if err != nil {
+		return nil, err
+	}
+	return &opened{a: a, it: it, res: res, known: known}, nil
+}
+
+// rememberHost 把刚确认的主机公钥和自动找到的出口节点写回条目。写不回去时返回一句提示。
+func (s *Server) rememberHost(v *vault.Vault, o *opened, wantPath string) (warning string) {
+	a, it, res, known := o.a, o.it, o.res, o.known
+	// 自动找到的出口节点记回条目，下次不用再逐个探测。用户手动指定路径的那次不算。
+	learnedNode := res.node != "" && a.ExitNode == "" && wantPath == ""
+	if known != "" && !learnedNode {
+		return ""
+	}
+	if known == "" {
+		// 刚确认的公钥：先记在本机，再写回保险库；写不回去（离线等）就留到下次同步。
+		s.hostKeys.set(a.ID, res.presented)
+		it.SetField(asset.FieldHostKey, res.presented, vault.FieldText)
+	}
+	if learnedNode {
+		it.SetField(asset.FieldExitNode, res.node, vault.FieldText)
+	}
+	sctx, scancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer scancel()
+	if _, err := v.SaveItem(sctx, it); err != nil {
+		if known == "" {
+			warning = "主机公钥已记在本机，联网同步后会写回保险库"
+		}
+		s.vaultLog.Warn("主机公钥或出口节点暂时无法写回保险库", "asset", a.ID, "err", err)
+	} else if known == "" {
+		s.hostKeys.set(a.ID, "")
+	}
+	return warning
 }
 
 // handleCreateSession 发起到某条资产的 SSH 连接。首次连接返回 HOST_KEY_UNKNOWN
@@ -62,29 +131,14 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) err
 	if in.Kind == "remote" {
 		return s.createRemoteSession(w, r, in.Node, in.Cols, in.Rows)
 	}
-	it, err := v.Item(in.AssetID)
-	if err != nil {
-		return err
-	}
-	a, ok := asset.FromItem(it)
-	if !ok {
-		return vault.ErrNotFound
-	}
-	known := a.HostKey
-	if known == "" {
-		known = s.hostKeys.get(a.ID)
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
-	accept := ""
-	if known == "" {
-		accept = in.AcceptHostKey
-	}
-	res, err := s.connectAsset(ctx, a, known, accept, in.Path)
+	o, err := s.openAsset(ctx, v, in.AssetID, in.AcceptHostKey, in.Path)
 	if err != nil {
 		return err
 	}
-	link, presented := res.link, res.presented
+	a, res := o.a, o.res
+	link := res.link
 	path := "direct"
 	if res.node != "" {
 		path = res.node
@@ -97,34 +151,12 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) err
 		if err == nil && reply.Err != nil {
 			err = errors.New(reply.Err.Message)
 		}
-		s.connLog.Warn("已登录，但主机拒绝打开终端", "asset", a.ID, "name", a.Name, "err", err)
+		logx.Machine(s.connLog, a.ID, a.Name).Warn("已登录，但主机拒绝打开终端", "err", err)
 		return &apiError{Status: http.StatusBadGateway, Code: "SHELL_FAILED", Message: "已登录，但主机拒绝打开终端"}
 	}
 	link.markStarted()
 
-	var warning string
-	// 自动找到的出口节点记回条目，下次不用再逐个探测。用户手动指定路径的那次不算。
-	learnedNode := res.node != "" && a.ExitNode == "" && in.Path == ""
-	if known == "" || learnedNode {
-		if known == "" {
-			// 刚确认的公钥：先记在本机，再写回保险库；写不回去（离线等）就留到下次同步。
-			s.hostKeys.set(a.ID, presented)
-			it.SetField(asset.FieldHostKey, presented, vault.FieldText)
-		}
-		if learnedNode {
-			it.SetField(asset.FieldExitNode, res.node, vault.FieldText)
-		}
-		sctx, scancel := context.WithTimeout(context.Background(), 20*time.Second)
-		if _, err := v.SaveItem(sctx, it); err != nil {
-			if known == "" {
-				warning = "主机公钥已记在本机，联网同步后会写回保险库"
-			}
-			s.vaultLog.Warn("主机公钥或出口节点暂时无法写回保险库", "asset", a.ID, "err", err)
-		} else if known == "" {
-			s.hostKeys.set(a.ID, "")
-		}
-		scancel()
-	}
+	warning := s.rememberHost(v, o, in.Path)
 
 	sess := s.sessions.AddWithID(link.id, time.Now(), link, meta)
 	// 让会话进程从头开始发输出。

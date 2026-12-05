@@ -17,6 +17,9 @@ import (
 const webSessionTTL = 7 * 24 * time.Hour
 
 func (s *Server) authenticated(r *http.Request) bool {
+	if fromAdmin(r) {
+		return true
+	}
 	c, err := r.Cookie(cookieName)
 	if err != nil || c.Value == "" {
 		return false
@@ -45,6 +48,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) error {
 		out["unlocked"], out["online"] = st.Unlocked, st.Online
 		if out["authenticated"] == true {
 			out["email"], out["serverUrl"] = c.Email, c.ServerURL
+			if !st.Online && st.OfflineReason != "" {
+				out["offlineReason"] = st.OfflineReason
+			}
 			out["sessions"] = s.sessions.Active()
 			out["localShell"] = s.localShellAllowed(r)
 			out["relay"] = s.relaySummary()
@@ -187,8 +193,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) error {
 		s.reconcileNode(v)
 		s.refreshRelay(ctx)
 	}()
-	s.authLog.Info("登录成功", "from", r.RemoteAddr, "online", v.Status().Online)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "online": v.Status().Online})
+	st := v.Status()
+	if st.Online {
+		s.authLog.Info("登录成功", "from", r.RemoteAddr, "online", true)
+	} else {
+		s.authLog.Warn("登录成功，但保险库是离线只读", "from", r.RemoteAddr, "online", false, "reason", st.OfflineReason)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "online": st.Online})
 	return nil
 }
 
@@ -331,7 +342,7 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) error
 		s.authLog.Info("本机终端的开关已修改", "localShell", after.LocalShell, "lan", after.LocalShellLAN)
 	}
 	if before.RemoteShell != after.RemoteShell {
-		s.authLog.Warn("“允许其他 Agent 打开本机终端”已修改", "remoteShell", after.RemoteShell)
+		s.authLog.Warn("“允许其他 Agent 打开本机终端和文件”已修改", "remoteShell", after.RemoteShell)
 		if !after.RemoteShell {
 			s.closeRemoteShells()
 		}
@@ -343,6 +354,8 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) error
 				s.sessions.Close(info.ID)
 			}
 		}
+		// 别的文件会话里正从本机磁盘读的任务也停下。
+		s.dropLocalPeers()
 	}
 	if err := s.handleGetSettings(w, r); err != nil {
 		return err
