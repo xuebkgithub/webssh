@@ -110,14 +110,28 @@ func printHelp(w io.Writer) {
   webssh-relay token show      查看令牌
   webssh-relay token rotate    更换令牌并写回 relay.toml，立即生效；已有的连接保留
   webssh-relay config check    检查 relay.toml 和环境变量，列出生效的值和来源
-  webssh-relay install         装成 systemd 系统服务并启动（Linux，要 root）。
-                               可带 -listen <地址>、-trusted-proxy、-data <目录>
-  webssh-relay uninstall       停止并移除系统服务，数据目录留着
+  webssh-relay install         装成 systemd 系统服务并启动（Linux，要 root）。可以重复运行，
+                               升级、改配置都是它：没写的参数不动已有的配置
+  webssh-relay install-info    安装记录：版本、数据目录、install 建了什么、每次改了什么
+  webssh-relay update          更新到最新版本并重启服务，起不来就换回去（要 root）。
+                               -check 只看有没有新版本；-mirrors、-proxy 这一次用的下载方式
+  webssh-relay uninstall       停止并移除系统服务，数据目录留着；-purge 连数据一起删
   webssh-relay -version        显示版本
 
+install 的参数:
+  -port <端口>                 只换监听端口，地址部分不变
+  -listen <地址:端口>          每个配置项都有同名的参数（下划线写成短横线）：
+  -token  -max-connections  -max-connections-per-source  -idle-minutes
+  -trusted-proxy  -check-update  -update-mirrors  -update-proxy
+  -vault-upstream  -vault-max-connections
+  -config <文件>               把文件里的项合并进 relay.toml（格式相同）；参数优先于它
+  -data <目录>                 数据目录。不写沿用上一次安装的
+  -reset-unit                  服务配置被手工改过时也重写（先备份）；默认留着不动
+  配置项的说明见数据目录里的 relay.toml.example。
+
 通用参数: -data <数据目录>  -json（输出 JSON）
-数据目录: 环境变量 WEBSSH_RELAY_DATA；没有时是 /data（镜像里），装成系统服务的机器上是
-          /var/lib/webssh-relay
+数据目录: 环境变量 WEBSSH_RELAY_DATA；装成系统服务的机器上是安装时用的那个（默认
+          /var/lib/webssh-relay）；镜像里是 /data
 退出码: 0 成功，1 失败，2 Relay 没有在运行
 
 在容器里执行：docker compose exec webssh /app/webssh-relay status

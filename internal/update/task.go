@@ -148,15 +148,19 @@ func (u *Updater) finishLocked(state, errMsg string) {
 	u.saveTaskLocked()
 }
 
-// logf 给正在执行的任务记一条日志。没有任务在执行时什么也不做，
+// logf 给正在执行的任务记一条日志。没有任务在执行时不记（Log 不为空时仍交给它），
 // 所以 Check、Download、Apply 单独调用时不受影响。
 func (u *Updater) logf(level, format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	if u.Log != nil {
+		u.Log(level, msg)
+	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if !u.runningLocked() {
 		return
 	}
-	u.appendLogLocked(level, fmt.Sprintf(format, args...))
+	u.appendLogLocked(level, msg)
 	u.saveTaskLocked()
 }
 

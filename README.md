@@ -27,7 +27,7 @@
 | Agent | 一个可执行文件，装在自己的电脑上。提供浏览器界面，执行 SSH，同时可以充当出口节点。SSH 永远由 Agent 执行，凭据不会到浏览器 |
 | Vaultwarden | 用户自建，为 WebSSH 单独开一个账号。Agent 自己实现了 Bitwarden 客户端协议的一个子集 |
 | Agent 之间的连接 | 默认走内嵌的 Tailscale，两台 Agent 优先直连，不用另装 Tailscale 客户端。上面再跑一层 Agent 之间的 SSH，对端身份只由这一层校验 |
-| Relay Server（可选） | 自建的备用传输，Docker 部署，经 Cloudflare Tunnel 对外；Linux 上也可以用 `webssh-relay install` 装成系统服务。默认不用，延迟比 Tailscale 高 |
+| Relay Server（可选） | 自建的备用传输，Docker 部署，经 Cloudflare Tunnel 对外；Linux 上也可以用 `webssh-relay install` 装成系统服务，`webssh-relay update` 更新。默认不用，延迟比 Tailscale 高 |
 
 ## 安装和使用
 
@@ -110,7 +110,7 @@ docker run -d --name webssh-dev-vaultwarden -p 127.0.0.1:18480:80 \
 | 目录 | 内容 |
 |---|---|
 | `cmd/agent` | Agent 入口：主进程、`session` 子命令（会话进程）、`install` / `uninstall`、管理用的子命令（`cli.go`） |
-| `cmd/relay` | Relay 入口：读 `relay.toml`、健康检查、新版本提示、管理接口和管理命令（`admin.go`）、装成系统服务（`service.go`） |
+| `cmd/relay` | Relay 入口：读 `relay.toml`、健康检查、新版本提示、管理接口和管理命令（`admin.go`）、装成系统服务（`service.go`）、配置模板（`config.go`、`relay.toml.example`）、安装记录（`record.go`）、更新命令（`update.go`） |
 | `cmd/release` | 发布工具：生成密钥、生成并签名版本清单 |
 | `cmd/vaultcheck` | 阶段 0 的验证工具，对 `dev.env` 里的账号做登录、读写和离线检查 |
 | `internal/vault` | Bitwarden 客户端、加解密、本地密文缓存、到服务器的线路（直连或经 Relay） |

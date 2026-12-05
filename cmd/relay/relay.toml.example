@@ -1,0 +1,41 @@
+# WebSSH Relay 配置。每行一项 “键 = 值”，# 开头是注释。
+# 改动后重启生效（装成系统服务的是 sudo systemctl restart webssh-relay）；令牌可以用
+# webssh-relay token rotate 不重启更换。环境变量 WEBSSH_RELAY_<大写的键> 优先于这里。
+# 改完可以用 webssh-relay config check 检查。
+
+# 监听地址。127.0.0.1 只有本机能连，适合前面有 cloudflared 或反向代理；
+# 要让别的机器直接连用 0.0.0.0:8080。不写是 127.0.0.1:8080（镜像里是 0.0.0.0:8080）。
+# listen = "127.0.0.1:8080"
+
+# 令牌，至少 16 个字符。Agent 的“设置 → 节点与中继”里填的就是它。
+token = "@TOKEN@"
+
+# 同时存在的隧道连接上限
+max_connections = 64
+
+# 同一个来源地址同时存在的隧道连接上限，-1 表示不限
+max_connections_per_source = 16
+
+# 一条隧道连接多少分钟没有数据就关闭
+idle_minutes = 10
+
+# 前面有 cloudflared 这类反向代理时打开：来源地址取 CF-Connecting-IP。
+# 有反向代理却不打开的话，所有 Agent 会被算成同一个来源。
+# trusted_proxy = true
+
+# 每 6 小时检查一次新版本，只提示不下载；关闭后不访问任何外部地址
+check_update = true
+
+# 连不上 GitHub 时：加速前缀（多个用逗号分隔，按顺序尝试，都不行再直连），或 HTTP、SOCKS5 代理。
+# 检查新版本和 webssh-relay update 都用它们。
+# update_mirrors = "https://gh-proxy.com/"
+# update_proxy = "socks5://127.0.0.1:1080"
+
+# 替 Agent 中转到 Vaultwarden 的流量（直连不通时的备用线路）。不写就不提供。
+# 盲管道，Relay 只见密文（换成 Vaultwarden 的域名）：
+# vault_upstream = "tcp://vault.example.com:443"
+# 反向代理，Relay 能看到 HTTP 内容：
+# vault_upstream = "http://vaultwarden:80"
+
+# 中转的并发上限，和隧道的上限分开算
+# vault_max_connections = 16

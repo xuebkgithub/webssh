@@ -453,3 +453,49 @@ func TestTaskInterruptedByExit(t *testing.T) {
 	old.Cancel()
 	old.Wait()
 }
+
+// Relay 的 update 命令用同一个更新器取自己的程序：清单里另一个文件名，日志直接交给调用方。
+func TestOtherAsset(t *testing.T) {
+	f := newFixture(t, "1.0.0")
+	f.publish("1.1.0")
+	bin := []byte("relay 1.1.0")
+	sum := sha256.Sum256(bin)
+	var m Manifest
+	json.Unmarshal(f.files["manifest.json"], &m)
+	m.Files["webssh-relay-linux-amd64"] = File{SHA256: hex.EncodeToString(sum[:]), Size: int64(len(bin))}
+	data, _ := json.Marshal(m)
+	f.files["manifest.json"] = data
+	f.files["manifest.json.sig"] = Sign(f.priv, data)
+	f.files["webssh-relay-linux-amd64"] = bin
+
+	var logs []string
+	f.u.Asset, f.u.Product = "webssh-relay-linux-amd64", "webssh-relay"
+	f.u.Log = func(_, msg string) { logs = append(logs, msg) }
+	if f.u.userAgent() != "webssh-relay/1.0.0" {
+		t.Fatal(f.u.userAgent())
+	}
+	ctx := context.Background()
+	if info, err := f.u.Check(ctx); err != nil || !info.Available {
+		t.Fatalf("%+v %v", info, err)
+	}
+	if f.u.Staged() != "" {
+		t.Fatal("还没下载")
+	}
+	if err := f.u.Download(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(f.u.Staged())
+	if string(got) != "relay 1.1.0" || filepath.Base(f.u.Staged()) != "webssh-relay-linux-amd64" {
+		t.Fatalf("下载到的不是 Relay 的程序: %q %s", got, f.u.Staged())
+	}
+	if len(logs) == 0 {
+		t.Fatal("没有任务在执行时，日志也应交给 Log")
+	}
+
+	// 清单里没有这个文件时报错，不去下别的。
+	f.u.Asset = "webssh-relay-linux-riscv64"
+	f.u.staged = ""
+	if err := f.u.Download(ctx); err == nil {
+		t.Fatal("清单里没有的文件应报错")
+	}
+}

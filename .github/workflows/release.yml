@@ -66,8 +66,8 @@ jobs:
             org.opencontainers.image.source=https://github.com/xuebkgithub/webssh
             org.opencontainers.image.version=${{ env.VERSION }}
       # 最后才发布：Agent 的自动更新认的是这一步，前面任何一步失败都不会有新版本出去。
-      # Relay 的两个 Linux 程序也一并上传，给不用 Docker 的机器直接下载；它们不进清单，
-      # 清单只管 Agent 的自动更新。
+      # Relay 的两个 Linux 程序也一并上传，给不用 Docker 的机器直接下载；它们也在清单里，
+      # webssh-relay update 靠清单核对下载到的程序。
       - name: 发布
         env:
           GH_TOKEN: ${{ github.token }}

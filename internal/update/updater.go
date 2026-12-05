@@ -63,6 +63,12 @@ type Updater struct {
 	Net func() Net
 	// Source 返回更新源，覆盖 BaseURL；可为 nil，返回空串时用 BaseURL。
 	Source func() string
+	// Asset 是清单里要下载的文件名，空表示当前平台的 Agent。Product 是请求头 User-Agent
+	// 里的程序名，空表示 webssh-agent。Relay 的 update 命令用这两项取自己的程序。
+	Asset   string
+	Product string
+	// Log 不为空时，每条日志都交给它一份（不管有没有任务在执行）。命令行里用来直接打印。
+	Log func(level, msg string)
 	// 以下三项在测试里替换。
 	ExePath  string
 	Restart  func(exe string) error
@@ -166,7 +172,26 @@ func (u *Updater) client() (*http.Client, error) {
 	return newClient(u.netSettings().Proxy)
 }
 
-func (u *Updater) userAgent() string { return "webssh-agent/" + u.Current }
+func (u *Updater) userAgent() string {
+	if u.Product != "" {
+		return u.Product + "/" + u.Current
+	}
+	return "webssh-agent/" + u.Current
+}
+
+func (u *Updater) asset() string {
+	if u.Asset != "" {
+		return u.Asset
+	}
+	return LocalAssetName()
+}
+
+// Staged 返回已下载并校验过的新程序的路径，没有时是空串。
+func (u *Updater) Staged() string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.staged
+}
 
 // sources 排出这一次要试的来源，上一次成功的那个排在最前面。
 func (u *Updater) sources() []source {
@@ -286,7 +311,7 @@ func (u *Updater) Download(ctx context.Context) error {
 		u.logf(LevelInfo, "版本 %s 之前已经下载并校验过，不重复下载", m.Version)
 		return nil
 	}
-	name := LocalAssetName()
+	name := u.asset()
 	f, ok := m.Files[name]
 	if !ok || f.Size <= 0 || f.Size > 200<<20 {
 		return u.fail(fmt.Errorf("update: 版本 %s 没有提供 %s", m.Version, name))

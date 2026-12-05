@@ -1,7 +1,7 @@
 // release 是发布用的小工具，由 CI 调用。
 //
 //	release keygen <私钥文件>              生成发布密钥：私钥写入文件，公钥打印出来
-//	release manifest -version X -dir DIR   为 DIR 里的 webssh-agent-* 生成 manifest.json 和签名
+//	release manifest -version X -dir DIR   为 DIR 里的 webssh-agent-* 和 relay/webssh-relay-* 生成 manifest.json 和签名
 //
 // manifest 子命令从环境变量 WEBSSH_RELEASE_KEY 读取私钥（keygen 写出的那一行）。
 package main
@@ -73,6 +73,10 @@ func manifest(version, dir string, protocol int) {
 	if len(paths) == 0 {
 		fatal(dir + " 里没有 webssh-agent-* 文件")
 	}
+	// Relay 的程序在 relay/ 子目录里（make relay-cross），发布时和 Agent 的放在同一层，
+	// 清单里按文件名记。webssh-relay update 靠它核对下载到的程序。
+	relays, _ := filepath.Glob(filepath.Join(dir, "relay", "webssh-relay-*"))
+	paths = append(paths, relays...)
 	m := update.Manifest{Version: version, Protocol: protocol, ReleasedAt: time.Now().UTC().Format(time.RFC3339), Files: map[string]update.File{}}
 	for _, p := range paths {
 		b, err := os.ReadFile(p)

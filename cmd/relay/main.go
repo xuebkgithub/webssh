@@ -7,7 +7,9 @@
 //	webssh-relay token show      查看令牌
 //	webssh-relay token rotate    更换令牌，立即生效
 //	webssh-relay config check    检查配置，列出生效的值和来源
-//	webssh-relay install         装成 systemd 系统服务（见 service.go）
+//	webssh-relay install         装成 systemd 系统服务，可以带配置项（见 service.go）
+//	webssh-relay install-info    这台机器上的安装记录（见 record.go）
+//	webssh-relay update          更新到最新版本（见 update.go）
 //	webssh-relay uninstall       移除系统服务
 //	webssh-relay -version        显示版本
 //
@@ -15,7 +17,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -62,13 +63,13 @@ func defaults() settings {
 
 // apply 设置一项配置。relay.toml 只用到 "键 = 值" 这一种写法。
 func (s *settings) apply(key, val string) error {
-	val = strings.TrimSpace(val)
-	if len(val) >= 2 && (val[0] == '"' || val[0] == '\'') && val[len(val)-1] == val[0] {
-		val = val[1 : len(val)-1]
-	}
+	val = unquote(val)
 	var err error
 	switch strings.ToLower(strings.TrimSpace(key)) {
 	case "listen":
+		if err := checkListen(val); err != nil {
+			return fmt.Errorf("配置项 %s 的值 %q 无效，应是 地址:端口，例如 0.0.0.0:8080: %w", key, val, err)
+		}
 		s.Listen = val
 	case "token":
 		s.Token = val
@@ -145,51 +146,26 @@ func loadFrom(dataDir string, create bool) (s settings, src map[string]string, c
 		src[k] = srcDefault
 	}
 	path := filepath.Join(dataDir, "relay.toml")
-	f, err := os.Open(path)
+	b, err := os.ReadFile(path)
 	switch {
 	case err == nil:
-		defer f.Close()
-		sc := bufio.NewScanner(f)
-		for n := 1; sc.Scan(); n++ {
-			line := strings.TrimSpace(sc.Text())
-			if line == "" || strings.HasPrefix(line, "#") {
-				continue
-			}
-			k, v, ok := strings.Cut(line, "=")
-			if !ok {
-				return s, src, false, fmt.Errorf("%s 第 %d 行不是 “键 = 值”", path, n)
-			}
-			if err := s.apply(k, v); err != nil {
-				return s, src, false, fmt.Errorf("%s 第 %d 行: %w", path, n, err)
-			}
-			src[strings.ToLower(strings.TrimSpace(k))] = srcFile
-		}
-		if err := sc.Err(); err != nil {
+		if err := parseConfig(string(b), path, &s, src); err != nil {
 			return s, src, false, err
 		}
 	case errors.Is(err, os.ErrNotExist):
 		if create && os.Getenv("WEBSSH_RELAY_TOKEN") == "" {
-			s.Token = newToken()
+			token := newToken()
 			if err := os.MkdirAll(dataDir, 0o700); err != nil {
 				return s, src, false, err
 			}
-			body := "# WebSSH Relay 配置。改动后重启生效。环境变量 WEBSSH_RELAY_* 优先于这里。\n" +
-				"token = \"" + s.Token + "\"\n" +
-				"# 同时存在的隧道连接上限\nmax_connections = 64\n" +
-				"# 同一个来源地址同时存在的隧道连接上限，-1 表示不限\nmax_connections_per_source = 16\n" +
-				"# 一条隧道连接多少分钟没有数据就关闭\nidle_minutes = 10\n" +
-				"# 每 6 小时检查一次新版本，只提示不下载；关闭后不访问任何外部地址\ncheck_update = true\n" +
-				"# 连不上 GitHub 时：加速前缀（多个用逗号分隔，按顺序尝试，都不行再直连），或 HTTP、SOCKS5 代理\n" +
-				"# update_mirrors = \"https://gh-proxy.com/\"\n# update_proxy = \"socks5://127.0.0.1:1080\"\n" +
-				"# 替 Agent 中转到 Vaultwarden 的流量（直连不通时的备用线路）。不写就不提供。\n" +
-				"# 盲管道，Relay 只见密文：vault_upstream = \"tcp://<Vaultwarden 域名>:443\"\n" +
-				"# 反向代理，Relay 能看到 HTTP 内容：vault_upstream = \"http://vaultwarden:80\"\n" +
-				"# 中转的并发上限\n# vault_max_connections = 16\n"
+			body := initialConfig(token)
 			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 				return s, src, false, err
 			}
+			if err := parseConfig(body, path, &s, src); err != nil {
+				return s, src, false, err
+			}
 			created = true
-			src["token"] = srcFile
 		}
 	default:
 		return s, src, false, err
@@ -211,13 +187,30 @@ func loadFrom(dataDir string, create bool) (s settings, src map[string]string, c
 	return s, src, created, nil
 }
 
+// splitListen 拆开监听地址。
+func splitListen(listen string) (host, port string, err error) {
+	return net.SplitHostPort(listen)
+}
+
+// probeAddr 是探测本机服务时该连的地址：监听所有网卡时连 127.0.0.1，否则连它监听的那个。
+func probeAddr(listen string) (string, error) {
+	host, port, err := splitListen(listen)
+	if err != nil {
+		return "", err
+	}
+	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port), nil
+}
+
 func healthcheck(listen string) error {
-	_, port, err := net.SplitHostPort(listen)
+	addr, err := probeAddr(listen)
 	if err != nil {
 		return err
 	}
 	c := http.Client{Timeout: 3 * time.Second}
-	resp, err := c.Get("http://" + net.JoinHostPort("127.0.0.1", port) + "/healthz")
+	resp, err := c.Get("http://" + addr + "/healthz")
 	if err != nil {
 		return err
 	}
@@ -235,8 +228,10 @@ func main() {
 		switch args[0] {
 		case "status", "token", "config", "help":
 			os.Exit(runCLI(args[0], args[1:]))
-		case "install", "uninstall":
+		case "install", "uninstall", "install-info":
 			os.Exit(runService(args[0], args[1:]))
+		case "update":
+			os.Exit(runUpdate(args[1:]))
 		case "healthcheck":
 			sub, args = args[0], args[1:]
 		}
@@ -297,7 +292,7 @@ func main() {
 					log.Warn("检查新版本失败", "err", err)
 				} else if update.Newer(v, version) {
 					if srv.Latest() != v {
-						log.Info("Relay 有新版本。用 Docker 的执行 docker compose pull webssh && docker compose up -d webssh；装成系统服务的下载新程序后再运行一次 install", "current", version, "latest", v)
+						log.Info("Relay 有新版本。用 Docker 的执行 docker compose pull webssh && docker compose up -d webssh；装成系统服务的执行 sudo webssh-relay update", "current", version, "latest", v)
 					}
 					latest.Store(v)
 				}
