@@ -17,7 +17,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     # 要连 Vaultwarden 的集成测试（internal/vault 的 TestIntegrationLifecycle、internal/webapi
-    # 和 cmd/agent 的全部）在这里不跑：没有 WEBSSH_LOCAL_VW_URL 时它们自动跳过。发布前在本机跑。
+    # 和 cmd/agent 的全部）在这里不跑：它们默认跳过，要设 WEBSSH_INTEGRATION=1。发布前在本机用 make test-all 跑。
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

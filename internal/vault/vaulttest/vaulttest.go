@@ -44,9 +44,22 @@ func DevEnv(key string) string {
 	return ""
 }
 
-// LocalServer 返回本机测试 Vaultwarden 的地址；不可用时跳过当前测试。
+// IntegrationEnv 是打开集成测试的环境变量。要连 Vaultwarden 的测试默认不跑：它们占了
+// 全部测试时间的九成以上（几分钟），并且依赖本机的容器。设成 1 才跑，make test-all 会设。
+const IntegrationEnv = "WEBSSH_INTEGRATION"
+
+// RequireIntegration 在没有打开集成测试时跳过当前测试。
+func RequireIntegration(t *testing.T) {
+	t.Helper()
+	if v := os.Getenv(IntegrationEnv); v == "" || v == "0" {
+		t.Skip("集成测试默认不跑；要跑设 " + IntegrationEnv + "=1，或用 make test-all")
+	}
+}
+
+// LocalServer 返回本机测试 Vaultwarden 的地址；集成测试没有打开或它不可用时跳过当前测试。
 func LocalServer(t *testing.T) string {
 	t.Helper()
+	RequireIntegration(t)
 	base := strings.TrimRight(DevEnv("WEBSSH_LOCAL_VW_URL"), "/")
 	if base == "" {
 		t.Skip("未设置 WEBSSH_LOCAL_VW_URL")

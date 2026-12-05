@@ -21,7 +21,7 @@ import (
 )
 
 // 集成测试对着本机的临时 Vaultwarden 容器运行，地址取自仓库根目录 dev.env 的
-// WEBSSH_LOCAL_VW_URL（或同名环境变量）。连不上时跳过。
+// WEBSSH_LOCAL_VW_URL（或同名环境变量）。默认不跑，设 WEBSSH_INTEGRATION=1 才跑；连不上时跳过。
 
 func devEnv(key string) string {
 	if v := os.Getenv(key); v != "" {
@@ -44,6 +44,10 @@ func devEnv(key string) string {
 
 func localServer(t *testing.T) string {
 	t.Helper()
+	// 和 vaulttest.RequireIntegration 是同一个开关；这个包不能引用 vaulttest（循环依赖）。
+	if v := os.Getenv("WEBSSH_INTEGRATION"); v == "" || v == "0" {
+		t.Skip("集成测试默认不跑；要跑设 WEBSSH_INTEGRATION=1，或用 make test-all")
+	}
 	base := strings.TrimRight(devEnv("WEBSSH_LOCAL_VW_URL"), "/")
 	if base == "" {
 		t.Skip("未设置 WEBSSH_LOCAL_VW_URL")

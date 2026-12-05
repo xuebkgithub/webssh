@@ -94,7 +94,7 @@ make relay-image    # 本机架构的 Relay 镜像 webssh-relay:dev
 
 前端开发：先启动 Agent，再在 `web/` 下执行 `pnpm dev`。
 
-集成测试需要一个本机的临时 Vaultwarden，地址写在 `dev.env` 的 `WEBSSH_LOCAL_VW_URL`，没有启动时这部分测试自动跳过：
+`make test` 只跑不依赖外部服务的测试，十几秒跑完。要连 Vaultwarden 的集成测试（`internal/vault` 的 `TestIntegrationLifecycle`、`internal/webapi` 和 `cmd/agent` 的几乎全部，共 22 个，要几分钟）默认不跑，用 `make test-all`，或者设 `WEBSSH_INTEGRATION=1` 后 `go test`，发布前跑一遍。它们需要一个本机的临时 Vaultwarden，地址写在 `dev.env` 的 `WEBSSH_LOCAL_VW_URL`，没有启动时仍然跳过：
 
 ```sh
 docker run -d --name webssh-dev-vaultwarden -p 127.0.0.1:18480:80 \

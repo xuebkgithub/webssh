@@ -3,7 +3,7 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null | sed "s/^v/
 LDFLAGS := -s -w -X main.version=$(VERSION)
 PLATFORMS := darwin/amd64 darwin/arm64 linux/amd64 linux/arm64 windows/amd64 windows/arm64
 
-.PHONY: all web agent relay relay-image relay-cross test cross clean
+.PHONY: all web agent relay relay-image relay-cross test test-all cross clean
 
 all: web agent relay
 
@@ -21,10 +21,19 @@ relay:
 relay-image:
 	docker build --build-arg VERSION=$(VERSION) -t webssh-relay:dev .
 
-# 集成测试需要本机的临时 Vaultwarden 容器，没有启动时自动跳过。
+# 默认只跑不依赖外部服务的测试，十几秒跑完。
 test:
 	go vet ./...
 	go test -race ./...
+	cd web && pnpm typecheck
+
+# 加上要连 Vaultwarden 的集成测试（internal/vault 的 TestIntegrationLifecycle、internal/webapi
+# 和 cmd/agent 的全部），要几分钟。需要本机的临时 Vaultwarden 容器，地址在 dev.env 的
+# WEBSSH_LOCAL_VW_URL；没有启动时这部分仍然跳过。发布前跑一遍。
+# 不带 -race：大文件传输的几个测试在竞争检测下会超时。
+test-all:
+	go vet ./...
+	WEBSSH_INTEGRATION=1 go test ./...
 	cd web && pnpm typecheck
 
 # 六个平台的 Agent，纯 Go，不用 cgo。
