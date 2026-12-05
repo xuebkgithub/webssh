@@ -10,7 +10,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"log/slog"
-	"net"
 	"net/http"
 	"sort"
 	"strconv"
@@ -29,6 +28,9 @@ const (
 
 	HeaderProto = "X-WebSSH-Proto"
 	HeaderNode  = "X-WebSSH-Node"
+	// HeaderError 出现在 Relay 自己答的错误上，值是错误码。经它中转保险库时，Agent 靠这个头
+	// 分清"Relay 答的 401"和"Vaultwarden 答的 401"。
+	HeaderError = "X-WebSSH-Relay-Error"
 
 	pingInterval = 25 * time.Second
 	pingTimeout  = 50 * time.Second // 加上间隔共 75 秒无响应视为断开
@@ -42,6 +44,10 @@ type Config struct {
 	MaxPerSource   int           // 同一个来源地址同时存在的配对连接上限；0 表示用默认值，负数表示不限
 	IdleTimeout    time.Duration // 单条配对连接无数据多久后关闭
 	TrustedProxy   bool          // 是否信任 CF-Connecting-IP 请求头
+	// VaultUpstream 不为空时替 Agent 中转到 Vaultwarden 的流量，写法见 vault.go。
+	VaultUpstream string
+	// VaultMaxConnections 是中转的并发上限，和隧道的上限分开算。
+	VaultMaxConnections int
 }
 
 // Server 的状态全部在内存里。
@@ -62,6 +68,9 @@ type Server struct {
 	active  atomic.Int32
 	// perSource 是每个来源地址正在占用的配对连接数，由 mu 保护。
 	perSource map[string]int
+	// vault 是保险库中转的上游，nil 表示不提供。
+	vault       *vaultUpstream
+	vaultActive atomic.Int32
 }
 
 type node struct {
@@ -90,8 +99,17 @@ func New(cfg Config, log *slog.Logger) *Server {
 	if cfg.IdleTimeout <= 0 {
 		cfg.IdleTimeout = 10 * time.Minute
 	}
+	if cfg.VaultMaxConnections <= 0 {
+		cfg.VaultMaxConnections = 16
+	}
 	s := &Server{cfg: cfg, log: log, nodes: map[string]*node{}, waiting: map[string]*pairing{}, started: time.Now()}
 	s.token.Store(&cfg.Token)
+	// 写法不对的上游在启动前就该被入口程序拦下；到了这里还不对，就当没有配置。
+	if up, err := parseVaultUpstream(cfg.VaultUpstream); err != nil {
+		log.Error("保险库中转没有启用：" + err.Error())
+	} else {
+		s.vault = up
+	}
 	return s
 }
 
@@ -122,6 +140,10 @@ type Stats struct {
 	MaxConnections int            `json:"maxConnections"`
 	MaxPerSource   int            `json:"maxPerSource"` // 负数表示不限
 	Sources        map[string]int `json:"sources"`      // 各来源地址占用的连接数
+	// Vault 是保险库中转的方式（空表示没有开），后两项是它此刻的连接数和上限。
+	Vault               string `json:"vault"`
+	VaultConnections    int    `json:"vaultConnections"`
+	VaultMaxConnections int    `json:"vaultMaxConnections"`
 }
 
 // Stats 返回此刻的运行情况。
@@ -138,6 +160,7 @@ func (s *Server) Stats() Stats {
 		st.Sources[src] = c
 	}
 	st.Connections = int(s.active.Load())
+	st.Vault, st.VaultConnections, st.VaultMaxConnections = s.VaultMode(), int(s.vaultActive.Load()), s.cfg.VaultMaxConnections
 	return st
 }
 
@@ -151,6 +174,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/control", s.guard(s.handleControl))
 	mux.HandleFunc("GET /v1/connect", s.guard(s.handleConnect))
 	mux.HandleFunc("GET /v1/accept", s.guard(s.handleAccept))
+	switch s.VaultMode() {
+	case VaultPipe:
+		mux.HandleFunc("GET "+pathVaultPipe, s.guard(s.handleVaultPipe))
+	case VaultHTTP:
+		mux.Handle(pathVaultHTTP+"/", s.vaultGuard(s.vaultHTTPHandler()))
+	}
 	return mux
 }
 
@@ -172,6 +201,7 @@ func (s *Server) latest() string {
 
 func writeErr(w http.ResponseWriter, status int, code, msg string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set(HeaderError, code)
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(map[string]any{"code": code, "message": msg, "proto": Proto, "minProto": MinProto})
 }
@@ -206,7 +236,7 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	json.NewEncoder(w).Encode(map[string]any{"version": s.Version, "latest": s.latest(), "proto": Proto, "nodes": online})
+	json.NewEncoder(w).Encode(map[string]any{"version": s.Version, "latest": s.latest(), "proto": Proto, "nodes": online, "vault": s.VaultMode()})
 }
 
 func validID(id string) bool {
@@ -308,6 +338,36 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// acquireSource 给请求的来源地址占一个名额：一个来源不能把全部名额占满。到了上限时
+// 已经回了 429，返回 false。
+func (s *Server) acquireSource(w http.ResponseWriter, r *http.Request) (release func(), ok bool) {
+	if s.cfg.MaxPerSource <= 0 {
+		return func() {}, true
+	}
+	src := s.sourceOf(r) // 不经代理时取到的是"地址:端口"，按地址算
+	s.mu.Lock()
+	if s.perSource == nil {
+		s.perSource = map[string]int{}
+	}
+	over := s.perSource[src] >= s.cfg.MaxPerSource
+	if !over {
+		s.perSource[src]++
+	}
+	s.mu.Unlock()
+	if over {
+		s.log.Warn("来源的连接数已达上限", "ip", src, "limit", s.cfg.MaxPerSource)
+		writeErr(w, http.StatusTooManyRequests, "RELAY_BUSY", "这个来源的中继连接数已达上限")
+		return nil, false
+	}
+	return func() {
+		s.mu.Lock()
+		if s.perSource[src]--; s.perSource[src] <= 0 {
+			delete(s.perSource, src)
+		}
+		s.mu.Unlock()
+	}, true
+}
+
 // handleConnect 由发起端调用：通知目标节点拨入，然后把两条连接对接。
 func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	nodeID := r.URL.Query().Get("node")
@@ -324,34 +384,11 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.active.Add(-1)
-	// 一个来源不能把全部名额占满。
-	src := s.clientIP(r)
-	if host, _, err := net.SplitHostPort(src); err == nil {
-		src = host // 不经代理时取到的是"地址:端口"，按地址算
+	release, ok := s.acquireSource(w, r)
+	if !ok {
+		return
 	}
-	if s.cfg.MaxPerSource > 0 {
-		s.mu.Lock()
-		if s.perSource == nil {
-			s.perSource = map[string]int{}
-		}
-		over := s.perSource[src] >= s.cfg.MaxPerSource
-		if !over {
-			s.perSource[src]++
-		}
-		s.mu.Unlock()
-		if over {
-			s.log.Warn("来源的连接数已达上限", "ip", src, "limit", s.cfg.MaxPerSource)
-			writeErr(w, http.StatusTooManyRequests, "RELAY_BUSY", "这个来源的中继连接数已达上限")
-			return
-		}
-		defer func() {
-			s.mu.Lock()
-			if s.perSource[src]--; s.perSource[src] <= 0 {
-				delete(s.perSource, src)
-			}
-			s.mu.Unlock()
-		}()
-	}
+	defer release()
 
 	a, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true, CompressionMode: websocket.CompressionDisabled})
 	if err != nil {

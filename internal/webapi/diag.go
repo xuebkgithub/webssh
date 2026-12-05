@@ -16,6 +16,7 @@ import (
 	"github.com/xuebkgithub/webssh/internal/node"
 	"github.com/xuebkgithub/webssh/internal/tsnode"
 	"github.com/xuebkgithub/webssh/internal/tunnel"
+	"github.com/xuebkgithub/webssh/internal/vault"
 )
 
 // 网络诊断。内容随传输方式不同：Tailscale 时是内嵌节点自己的探测结果，Relay 时是到
@@ -40,6 +41,51 @@ type vaultProbe struct {
 	netprobe.Result
 	Verdict string `json:"verdict"`
 	Kind    string `json:"kind"`
+	// Via 是保险库此刻实际走的线路；Relay 是经 Relay 那条备用线路单独探的结果，
+	// 本机不知道 Relay 的地址时没有这一项。
+	Via   string           `json:"via,omitempty"`
+	Relay *vaultRelayProbe `json:"relay,omitempty"`
+}
+
+// vaultRelayProbe 是经 Relay 到 Vaultwarden 的一次探测。
+type vaultRelayProbe struct {
+	OK      bool    `json:"ok"`
+	Mode    string  `json:"mode,omitempty"` // pipe 或 http
+	TotalMs float64 `json:"totalMs"`
+	Error   string  `json:"error,omitempty"`
+	Verdict string  `json:"verdict"`
+	Kind    string  `json:"kind"`
+}
+
+// probeVaultRelay 只走 Relay 那条线路访问一次 Vaultwarden。
+func (s *Server) probeVaultRelay(ctx context.Context) *vaultRelayProbe {
+	v := s.v()
+	if _, has := s.vaultRelay(); !has || v == nil {
+		return nil
+	}
+	p := &vaultRelayProbe{}
+	fail := func(err error) *vaultRelayProbe {
+		var re *vault.RelayError
+		p.Error = strings.TrimPrefix(err.Error(), "vault: ")
+		if errors.As(err, &re) {
+			p.Error = re.Message
+		}
+		p.Verdict, p.Kind = "经 Relay 不通："+p.Error, "error"
+		return p
+	}
+	mode, err := v.Client().RelayKind(ctx)
+	if err != nil {
+		return fail(err)
+	}
+	p.Mode = mode
+	took, err := v.Client().Alive(ctx, vault.ViaRelay)
+	p.TotalMs = float64(took.Microseconds()) / 1000
+	if err != nil {
+		return fail(err)
+	}
+	how := map[string]string{"pipe": "盲管道", "http": "反向代理"}[mode]
+	p.OK, p.Verdict, p.Kind = true, "经 Relay（"+how+"）连得上，共 "+fmtMs(p.TotalMs), "ok"
+	return p
 }
 
 // diagState 缓存最近一次探测的结果。GET /diag 只读缓存，不发起网络请求。
@@ -85,8 +131,8 @@ func stageName(stage string) string {
 		netprobe.StageResponse: "等待响应", netprobe.StageBody: "读取响应"}[stage]
 }
 
-func (s *Server) probeVault(ctx context.Context) *vaultProbe {
-	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
+func (s *Server) probeVault(parent context.Context) *vaultProbe {
+	ctx, cancel := context.WithTimeout(parent, probeTimeout)
 	defer cancel()
 	base := strings.TrimRight(s.cfg.Get().ServerURL, "/")
 	p := &vaultProbe{}
@@ -108,6 +154,16 @@ func (s *Server) probeVault(ctx context.Context) *vaultProbe {
 		p.Verdict, p.Kind = "连得上，但"+slow, "warn"
 	default:
 		p.Verdict, p.Kind = "连得上，共 "+fmtMs(p.TotalMs), "ok"
+	}
+	if v := s.v(); v != nil {
+		p.Via = v.Status().Via
+	}
+	// 直连那一次可能把时限用完了，备用线路另外计时。
+	rctx, rcancel := context.WithTimeout(parent, probeTimeout)
+	p.Relay = s.probeVaultRelay(rctx)
+	rcancel()
+	if p.Relay != nil {
+		s.log.Info("探测 Vaultwarden（经 Relay）", "ok", p.Relay.OK, "mode", p.Relay.Mode, "totalMs", int(p.Relay.TotalMs), "err", p.Relay.Error)
 	}
 	s.diag.mu.Lock()
 	s.diag.vault = p

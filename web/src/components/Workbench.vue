@@ -2,11 +2,14 @@
 import { computed, h, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch, type Component, type Ref } from 'vue'
 import { NButton, NDropdown, NInput, NModal, NPopover, NScrollbar, useMessage, type DropdownOption, type InputInst } from 'naive-ui'
 import {
+  ArrowLeftRight,
   ChevronRight,
   CircleArrowUp,
   CircleCheck,
   CircleX,
   Columns2,
+  Copy,
+  ExternalLink,
   FolderOpen,
   FolderPlus,
   LoaderCircle,
@@ -20,11 +23,12 @@ import {
   Search,
   Server,
   Settings,
+  Square,
   SquareTerminal,
   Trash,
   X,
 } from '@lucide/vue'
-import { api, type ConnStats, ApiError, type Asset, type ConnectStep, type Folder, type NodeInfo, type PathChoice, type RemoteTerminal, type Status } from '../api'
+import { api, type ConnStats, ApiError, type Asset, type ConnectStep, type Folder, type ForwardInfo, type NodeInfo, type PathChoice, type RemoteTerminal, type Status } from '../api'
 import { useConfirm } from '../ui'
 import { noticeUpdate, resetUpdate, setUpdateAuthLost, updateOffline, updateTask } from '../updateTask'
 import AppLogo from './AppLogo.vue'
@@ -74,6 +78,11 @@ interface Tab {
 }
 
 const assets = ref<Asset[]>([])
+// 能开终端和文件的只有 SSH 主机；端口转发也是资产，但走另一套操作。
+const sshAssets = computed(() => assets.value.filter((a) => !a.kind))
+// 各条端口转发在这台 Agent 上的情况，按资产 ID。
+const forwards = ref<Record<string, ForwardInfo>>({})
+const forwardBusy = ref('')
 const folders = ref<Folder[]>([])
 const unreadable = ref(0)
 const search = ref('')
@@ -244,6 +253,18 @@ function onMenuSelect(key: string) {
 }
 
 function assetMenu(ev: MouseEvent, a: Asset) {
+  if (a.kind) {
+    const f = forwards.value[a.id]
+    const on = f?.state === 'listening'
+    openMenu(ev, [
+      { key: 'toggle', label: on ? '停止转发' : '启动转发', icon: on ? Square : Play, action: () => toggleForward(a), disabled: !!forwardBusy.value },
+      { key: 'open', label: '在浏览器打开', icon: ExternalLink, action: () => openForward(a), disabled: !forwardURL(a) },
+      { key: 'copy', label: '复制本机地址', icon: Copy, action: () => copyForward(a) },
+      { key: 'edit', label: '编辑', icon: Pencil, action: () => (editing.value = a) },
+      { key: 'delete', label: '删除', icon: Trash, action: () => removeAsset(a), disabled: !props.status.online, danger: true },
+    ])
+    return
+  }
   openMenu(ev, [
     { key: 'connect', label: '连接', icon: Play, action: () => connect(a), disabled: !!connecting.value },
     { key: 'files', label: '打开文件', icon: FolderOpen, action: () => connect(a, undefined, undefined, true), disabled: !!connecting.value },
@@ -316,6 +337,101 @@ async function load() {
     report(e)
   }
   loadNodes()
+  loadForwards()
+}
+
+// ---- 端口转发 ----
+
+async function loadForwards() {
+  try {
+    const { forwards: list } = await api.forwards()
+    forwards.value = Object.fromEntries(list.map((f) => [f.id, f]))
+  } catch {
+    /* 取不到就留着上一次的 */
+  }
+}
+// 有转发资产或有转发在运行时才定时取状态。
+const hasForwards = computed(() => assets.value.some((a) => a.kind) || !!props.status.forwards)
+// 浏览器和 Agent 是不是在同一台机器上：不在的话，只绑了 127.0.0.1 的转发这个浏览器连不到。
+const onAgentMachine = ['127.0.0.1', 'localhost', '[::1]', '::1'].includes(location.hostname)
+function forwardPort(a: Asset) {
+  const f = forwards.value[a.id]
+  if (f?.port) return f.port
+  if (a.listenPort) return a.listenPort
+  if (a.kind === 'socks5') return 1080
+  return a.port >= 1024 ? a.port : a.port + 10000
+}
+// 这个浏览器该用哪个地址连这条转发。
+function forwardAddr(a: Asset) {
+  const host = onAgentMachine ? '127.0.0.1' : location.hostname
+  return `${host}:${forwardPort(a)}`
+}
+function forwardURL(a: Asset) {
+  const f = forwards.value[a.id]
+  if (!a.web || f?.state !== 'listening') return ''
+  if (!onAgentMachine && !f.lan) return ''
+  return `${a.web}://${forwardAddr(a)}/`
+}
+function forwardLine(a: Asset) {
+  const target = a.kind === 'socks5' ? 'SOCKS5' : `${a.kind} ${a.host}:${a.port}`
+  return `:${forwardPort(a)} → ${target}`
+}
+// 列表里第二行的小字：没在运行时是出口节点，运行时是连接数和流量，出问题时是原因。
+function forwardNote(a: Asset) {
+  const f = forwards.value[a.id]
+  const exit = f?.exitName || nodes.value.find((n) => n.id === a.exitNode)?.name || a.exitNode
+  if (!f || f.state === 'stopped') return `经 ${exit}${f?.auto ? ' · 解锁后自动启动' : ''}`
+  if (f.state === 'error') return f.error ?? '没能启动'
+  if (f.lastError) return f.lastError
+  const via = f.via === 'local' ? '本机直连' : f.via === 'relay' ? `经 ${exit} · Relay` : f.via ? `经 ${exit} · ${viaText(f.via)}` : `经 ${exit}`
+  return `${f.conns} 个连接 · ↑ ${fmtBytes(f.bytesUp)} ↓ ${fmtBytes(f.bytesDown)} · ${via}`
+}
+function forwardTitle(a: Asset) {
+  const f = forwards.value[a.id]
+  const lines = [`${a.name}：本机 ${f?.listen ?? forwardAddr(a)} → ${a.kind === 'socks5' ? '由客户端指定的目标' : `${a.host}:${a.port}`}`]
+  if (f?.state === 'listening') {
+    lines.push(`累计 ${f.total} 个连接，发送 ${fmtBytes(f.bytesUp)}，接收 ${fmtBytes(f.bytesDown)}`)
+    if (f.lan) lines.push('已开给局域网：这台机器所在网络里的设备都能连')
+    if (!f.listener) lines.push('本机不是它的监听节点，这是手动启动的')
+    if (!onAgentMachine && !f.lan) lines.push('只开给 Agent 那台机器自己，这个浏览器所在的设备连不到')
+  }
+  if (f?.lastError) lines.push(`最近一次失败：${f.lastError}`)
+  return lines.join('\n')
+}
+async function toggleForward(a: Asset) {
+  if (forwardBusy.value) return
+  forwardBusy.value = a.id
+  try {
+    if (forwards.value[a.id]?.state === 'listening') await api.stopForward(a.id)
+    else {
+      const { listen } = await api.startForward(a.id)
+      message.success(`${a.name} 已启动，本机地址 ${listen}`)
+    }
+  } catch (e) {
+    report(e)
+  } finally {
+    forwardBusy.value = ''
+    await loadForwards()
+    emit('refresh')
+  }
+}
+function openForward(a: Asset) {
+  const url = forwardURL(a)
+  if (url) window.open(url, '_blank', 'noopener')
+}
+function copyForward(a: Asset) {
+  const text = forwardAddr(a)
+  // HTTP 页面下没有新的剪贴板接口，用旧式的办法。
+  const ta = document.createElement('textarea')
+  ta.value = text
+  ta.style.position = 'fixed'
+  ta.style.opacity = '0'
+  document.body.appendChild(ta)
+  ta.select()
+  const ok = document.execCommand('copy')
+  ta.remove()
+  if (ok) message.success(`已复制 ${text}`)
+  else message.info(text)
 }
 
 // 节点名单只用来显示名称和在线状态，取不到不影响别的功能。
@@ -494,6 +610,7 @@ const activeNet = computed(() => {
 })
 
 let lateLoads: number[] = []
+let forwardTimer = 0
 onMounted(() => {
   load()
   loadSessions()
@@ -508,8 +625,10 @@ onMounted(() => {
   loadTerminals()
   terminalsTimer = window.setInterval(loadTerminals, 60_000)
   viaTimer = window.setInterval(refreshVia, 5000)
+  forwardTimer = window.setInterval(() => hasForwards.value && loadForwards(), 3000)
 })
 onBeforeUnmount(() => {
+  window.clearInterval(forwardTimer)
   window.clearInterval(viaTimer)
   window.clearInterval(terminalsTimer)
   lateLoads.forEach((t) => window.clearTimeout(t))
@@ -1141,9 +1260,37 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
                 </span>
               </div>
               <ul v-if="!collapsed.has(g.id)">
+                <template v-for="a in g.assets" :key="a.id">
                 <li
-                  v-for="a in g.assets"
-                  :key="a.id"
+                  v-if="a.kind"
+                  :class="{ busy: forwardBusy === a.id }"
+                  tabindex="0"
+                  :title="forwardTitle(a)"
+                  @dblclick="toggleForward(a)"
+                  @keydown.enter.self="toggleForward(a)"
+                  @contextmenu="assetMenu($event, a)"
+                >
+                  <span class="avatar" :class="{ live: forwards[a.id]?.state === 'listening', bad: forwards[a.id]?.state === 'error' }">
+                    <LoaderCircle v-if="forwardBusy === a.id" :size="15" class="spin" />
+                    <ArrowLeftRight v-else :size="15" />
+                  </span>
+                  <div class="meta">
+                    <div class="name">{{ a.name }}<span v-if="forwards[a.id]?.lan" class="tag lan" title="已开给局域网">局域网</span></div>
+                    <div class="addr">{{ forwardLine(a) }}</div>
+                    <div class="addr note" :class="{ bad: forwards[a.id]?.state === 'error' || !!forwards[a.id]?.lastError }">{{ forwardNote(a) }}</div>
+                  </div>
+                  <span class="row-actions" @dblclick.stop>
+                    <IconBtn label="编辑" small @click="editing = a"><Pencil :size="13" /></IconBtn>
+                    <IconBtn v-if="forwardURL(a)" label="在浏览器打开" small @click="openForward(a)"><ExternalLink :size="13" /></IconBtn>
+                    <IconBtn label="复制本机地址" small @click="copyForward(a)"><Copy :size="13" /></IconBtn>
+                    <IconBtn :label="forwards[a.id]?.state === 'listening' ? '停止转发' : '启动转发'" small :disabled="!!forwardBusy" @click="toggleForward(a)">
+                      <Square v-if="forwards[a.id]?.state === 'listening'" :size="13" />
+                      <Play v-else :size="13" />
+                    </IconBtn>
+                  </span>
+                </li>
+                <li
+                  v-else
                   :class="{ busy: connecting === a.id }"
                   tabindex="0"
                   @dblclick="connect(a)"
@@ -1164,6 +1311,7 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
                     <IconBtn label="连接" small :disabled="!!connecting" @click="connect(a)"><Play :size="13" /></IconBtn>
                   </span>
                 </li>
+                </template>
                 <li v-if="!g.assets.length" class="empty">{{ search ? '没有匹配的资产' : '还没有资产' }}</li>
               </ul>
             </section>
@@ -1246,7 +1394,7 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
               </FilePane>
             </div>
             <div v-if="t.split && !mateFor(t)" class="half">
-              <EndpointPicker :assets="assets" :local="!!status.localShell" :remotes="remotes.filter((r) => r.files)" :busy="connecting" @pick="(x) => openMate(t, x)" @close="t.split = false" />
+              <EndpointPicker :assets="sshAssets" :local="!!status.localShell" :remotes="remotes.filter((r) => r.files)" :busy="connecting" @pick="(x) => openMate(t, x)" @close="t.split = false" />
             </div>
           </div>
           <TerminalPane
@@ -1288,11 +1436,13 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
         </div>
       </div>
       <footer class="statusbar">
-        <span v-if="status.online" class="item" title="本机连得上 Vaultwarden，可以修改资产"><span class="dot ok" />保险库在线</span>
+        <span v-if="status.online && status.vaultVia === 'relay'" class="item" title="直连 Vaultwarden 不通，现在经 Relay 中转；直连恢复后自动换回"><span class="dot ok" />保险库在线（经 Relay）</span>
+        <span v-else-if="status.online" class="item" title="本机连得上 Vaultwarden，可以修改资产"><span class="dot ok" />保险库在线</span>
         <a v-else href="#" class="item" :title="`${status.offlineReason || '本机连不上 Vaultwarden'}。只能用本地缓存，不能修改；点这里重试`" @click.prevent="sync">
           <span class="dot warn" />{{ syncing ? '正在重连…' : '保险库离线（只读）· 点此重试' }}
         </a>
         <span class="item">上次同步 {{ lastSync }}</span>
+        <span v-if="status.forwards" class="item" title="这台 Agent 上正在运行的端口转发。有转发在运行时不会自动更新重启"><ArrowLeftRight :size="12" />{{ status.forwards }} 条转发</span>
         <NPopover v-if="activeNet" trigger="click" placement="top-start" :show-arrow="false" style="padding: 0">
           <template #trigger>
             <a href="#" class="item net" :class="{ stale: activeNet.stale }" title="这个终端的连接情况，点开看详情" @click.prevent>
@@ -1571,6 +1721,11 @@ li.busy { opacity: 0.7; }
 .meta { flex: 1; min-width: 0; }
 .name { font-size: 13px; font-weight: 500; line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .addr { color: var(--muted); font: 11.5px/1.4 var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.addr.note { font-family: inherit; }
+.addr.note.bad { color: var(--warn); }
+.avatar.bad { color: var(--danger); }
+.tag { margin-left: 6px; padding: 0 5px; border-radius: 4px; font-size: 10.5px; font-weight: 500; vertical-align: 1px; }
+.tag.lan { color: var(--warn); box-shadow: inset 0 0 0 1px currentColor; }
 li.empty { padding: 6px 8px 6px 24px; color: var(--faint); font-size: 12px; }
 li.empty:hover { background: none; }
 .pad { margin: 12px 0 0; }

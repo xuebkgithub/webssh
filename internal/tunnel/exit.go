@@ -38,6 +38,9 @@ type Exit struct {
 	Shell func() bool
 	// Retire 在通过认证的对端告知"本节点已被移除"时调用。可为 nil。
 	Retire func()
+	// AgentPort 返回本机 Agent 界面监听的端口。出口节点不替别人拨这个端口：经转发进来的
+	// 连接在 Agent 看来来自本机，能改只允许本机改的开关。为 nil 时不检查。
+	AgentPort func() int
 
 	mu           sync.Mutex
 	connected    bool
@@ -286,7 +289,7 @@ func (e *Exit) serveConn(ctx context.Context, nc net.Conn) {
 				continue
 			}
 			if r.Type == capsRequest && proto >= 3 {
-				b, _ := json.Marshal(Caps{Shell: e.shellAllowed(), Files: proto >= 4 && e.shellAllowed()})
+				b, _ := json.Marshal(Caps{Shell: e.shellAllowed(), Files: proto >= 4 && e.shellAllowed(), UDP: proto >= 5})
 				r.Reply(true, b)
 				continue
 			}
@@ -303,6 +306,8 @@ func (e *Exit) serveConn(ctx context.Context, nc net.Conn) {
 			go e.shell(ctx, nc)
 		case nc.ChannelType() == filesChannel && proto >= 4:
 			go e.files(ctx, nc)
+		case nc.ChannelType() == udpChannel && proto >= 5:
+			go e.udp(nc)
 		default:
 			nc.Reject(ssh.Prohibited, "不支持的通道类型")
 		}
@@ -310,19 +315,56 @@ func (e *Exit) serveConn(ctx context.Context, nc net.Conn) {
 	e.Log.Info("隧道已关闭")
 }
 
-func (e *Exit) denied(host string) bool {
-	if len(e.Deny) == 0 {
-		return false
-	}
-	ips := []net.IP{net.ParseIP(host)}
-	if ips[0] == nil {
-		ips, _ = net.LookupIP(host)
+// 拒绝替对方拨号的原因，经通道拒绝消息返回给发起端。
+const (
+	reasonDenied    = "这个出口节点禁止访问该地址"
+	reasonSelf      = "出口节点不允许经它访问它自己的 Agent 界面"
+	reasonNoResolve = "出口节点解析不了这个域名"
+)
+
+// targets 把目标解析成地址，并检查允不允许替对方访问。域名只解析这一次：检查的和
+// 随后拨的是同一组地址，不给"检查时是一个地址、拨号时换成另一个"留机会。
+// reason 不为空表示拒绝。
+func (e *Exit) targets(host string, port int) (ips []net.IP, reason string) {
+	if ip := net.ParseIP(host); ip != nil {
+		ips = []net.IP{ip}
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		cancel()
+		if err != nil || len(addrs) == 0 {
+			return nil, reasonNoResolve
+		}
+		for _, a := range addrs {
+			ips = append(ips, a.IP)
+		}
 	}
 	for _, ip := range ips {
 		for _, n := range e.Deny {
 			if n.Contains(ip) {
-				return true
+				return nil, reasonDenied
 			}
+		}
+	}
+	if e.AgentPort != nil && port == e.AgentPort() {
+		for _, ip := range ips {
+			if isLocalIP(ip) {
+				return nil, reasonSelf
+			}
+		}
+	}
+	return ips, ""
+}
+
+// isLocalIP 报告 ip 是不是本机的地址。
+func isLocalIP(ip net.IP) bool {
+	if ip.IsLoopback() || ip.IsUnspecified() {
+		return true
+	}
+	addrs, _ := net.InterfaceAddrs()
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok && n.IP.Equal(ip) {
+			return true
 		}
 	}
 	return false
@@ -373,12 +415,14 @@ func (e *Exit) proxy(ctx context.Context, nc ssh.NewChannel) {
 			nc.Reject(ssh.ConnectionFailed, "请求格式错误")
 			return
 		}
-		req.Addr = net.JoinHostPort(open.Host, strconv.Itoa(int(open.Port)))
-		if e.denied(open.Host) {
-			e.Log.Warn("拒绝替对方拨号：地址在禁止访问的网段里", "target", req.Addr)
-			nc.Reject(ssh.Prohibited, "这个出口节点禁止访问该地址")
+		ips, reason := e.targets(open.Host, int(open.Port))
+		if reason != "" {
+			e.Log.Warn("拒绝替对方拨号", "target", net.JoinHostPort(open.Host, strconv.Itoa(int(open.Port))), "reason", reason)
+			nc.Reject(ssh.Prohibited, reason)
 			return
 		}
+		// 交给会话进程的是解析好的地址，它不再解析一遍。
+		req.Addr = net.JoinHostPort(ips[0].String(), strconv.Itoa(int(open.Port)))
 	}
 	e.handOver(ctx, nc, req)
 }
@@ -422,15 +466,31 @@ func (e *Exit) forward(nc ssh.NewChannel) {
 		return
 	}
 	addr := net.JoinHostPort(req.Host, strconv.Itoa(int(req.Port)))
-	if e.denied(req.Host) {
-		e.Log.Warn("拒绝替对方拨号：地址在禁止访问的网段里", "target", addr)
-		nc.Reject(ssh.Prohibited, "这个出口节点禁止访问该地址")
+	ips, reason := e.targets(req.Host, int(req.Port))
+	if reason != "" {
+		e.Log.Warn("拒绝替对方拨号", "target", addr, "reason", reason)
+		nc.Reject(ssh.Prohibited, reason)
 		return
 	}
 	e.forwards.Add(1)
 	defer e.forwards.Add(-1)
 	started := time.Now()
-	target, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	// 逐个试解析出来的地址，一共 5 秒。
+	var target net.Conn
+	var err error
+	deadline := time.Now().Add(5 * time.Second)
+	for _, ip := range ips {
+		left := time.Until(deadline)
+		if left <= 0 {
+			break
+		}
+		if target, err = net.DialTimeout("tcp", net.JoinHostPort(ip.String(), strconv.Itoa(int(req.Port))), left); err == nil {
+			break
+		}
+	}
+	if target == nil && err == nil {
+		err = context.DeadlineExceeded
+	}
 	if err != nil {
 		reason := "连接被拒绝或不可达"
 		var ne net.Error
@@ -441,8 +501,9 @@ func (e *Exit) forward(nc ssh.NewChannel) {
 		nc.Reject(ssh.ConnectionFailed, reason)
 		return
 	}
-	e.Log.Info("替对方拨号成功", "target", addr, "took", time.Since(started))
-	defer func() { e.Log.Info("代理的连接已结束", "target", addr, "lasted", time.Since(started)) }()
+	// 端口转发时每条连接走一次这里，网页一开就是几十条，所以记在调试级别。
+	e.Log.Debug("替对方拨号成功", "target", addr, "took", time.Since(started))
+	defer func() { e.Log.Debug("代理的连接已结束", "target", addr, "lasted", time.Since(started)) }()
 	ch, reqs, err := nc.Accept()
 	if err != nil {
 		target.Close()

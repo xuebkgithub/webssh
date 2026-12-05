@@ -49,6 +49,9 @@ type Dialer struct {
 	Log *slog.Logger
 	// NodeName 返回出口节点的名称，日志里用；可为 nil，查不到时返回空。
 	NodeName func(nodeID string) string
+	// Locked 报告保险库现在是不是锁着。锁着的时候查不到节点名单，已经建好的隧道照常使用
+	// （建的时候核对过对端的身份），只是不能新建。可为 nil。
+	Locked func() bool
 
 	mu      sync.Mutex
 	tunnels map[string]*clientTunnel
@@ -130,6 +133,27 @@ func (d *Dialer) DialProxy(ctx context.Context, nodeID, addr string, keep time.D
 		conn, err := openProxy(ctx, t.client, proxyOpen{Host: host, Port: uint32(port), KeepSeconds: uint32(keep / time.Second)})
 		return conn, true, err
 	})
+}
+
+// DialUDP 让指定的出口节点替本机往 addr 收发 UDP 数据报。出口节点是旧版本时返回
+// ErrUDPUnsupported。
+func (d *Dialer) DialUDP(ctx context.Context, nodeID, addr string) (*DatagramConn, error) {
+	host, portStr, err := net.SplitHostPort(addr)
+	port, perr := strconv.Atoi(portStr)
+	if err != nil || perr != nil || port < 1 || port > 65535 {
+		return nil, &TargetError{Reason: "目标地址无效"}
+	}
+	conn, _, err := d.open(ctx, nodeID, func(t *clientTunnel) (net.Conn, bool, error) {
+		if t.proto < 5 {
+			return nil, false, ErrUDPUnsupported
+		}
+		conn, err := openChannel(ctx, t.client, udpChannel, ssh.Marshal(&udpOpen{Host: host, Port: uint32(port)}))
+		return conn, false, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return NewDatagramConn(conn), nil
 }
 
 // DialShell 让指定的节点打开它自己机器上的终端。返回的是到那边会话进程的载体，
@@ -320,13 +344,17 @@ func (d *Dialer) Resume(ctx context.Context, nodeID, id string) (net.Conn, error
 }
 
 func openProxy(ctx context.Context, client *ssh.Client, req proxyOpen) (net.Conn, error) {
+	return openChannel(ctx, client, proxyChannel, ssh.Marshal(&req))
+}
+
+func openChannel(ctx context.Context, client *ssh.Client, typ string, payload []byte) (net.Conn, error) {
 	type result struct {
 		ch  ssh.Channel
 		err error
 	}
 	done := make(chan result, 1)
 	go func() {
-		ch, reqs, err := client.OpenChannel(proxyChannel, ssh.Marshal(&req))
+		ch, reqs, err := client.OpenChannel(typ, payload)
 		if err == nil {
 			go ssh.DiscardRequests(reqs)
 		}
@@ -367,7 +395,7 @@ func (d *Dialer) open(ctx context.Context, nodeID string, dial func(*clientTunne
 		if errors.As(err, &oce) {
 			return nil, false, &TargetError{Reason: oce.Message}
 		}
-		if errors.Is(err, ErrResumeGone) || errors.Is(err, ErrShellUnsupported) || errors.Is(err, ErrFilesUnsupported) || ctx.Err() != nil {
+		if errors.Is(err, ErrResumeGone) || errors.Is(err, ErrShellUnsupported) || errors.Is(err, ErrFilesUnsupported) || errors.Is(err, ErrUDPUnsupported) || ctx.Err() != nil {
 			return nil, false, err
 		}
 		// 隧道本身断了（Relay 重启、网络切换等）：丢掉重建一次。
@@ -385,6 +413,12 @@ func (d *Dialer) tunnel(ctx context.Context, nodeID string) (*clientTunnel, erro
 	hostKey, ok := d.NodeKey(nodeID)
 	d.mu.Lock()
 	if t := d.tunnels[nodeID]; t != nil {
+		if !ok && d.Locked != nil && d.Locked() {
+			t.open++
+			t.lastUsed = time.Now()
+			d.mu.Unlock()
+			return t, nil
+		}
 		if !ok {
 			delete(d.tunnels, nodeID)
 			d.mu.Unlock()
@@ -560,6 +594,14 @@ type trackedConn struct {
 	net.Conn
 	once    sync.Once
 	release func()
+}
+
+// CloseWrite 只关写方向，底下的连接不支持时返回错误。
+func (c *trackedConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return errors.New("tunnel: 这条连接不支持只关写方向")
 }
 
 func (c *trackedConn) Close() error {

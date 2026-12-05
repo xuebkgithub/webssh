@@ -3,7 +3,7 @@ import { computed, onMounted, ref, type Component } from 'vue'
 import { NButton, NInputNumber, NModal, NSwitch } from 'naive-ui'
 import { Activity, CircleArrowUp, Globe, Info, KeyRound, LoaderCircle, Monitor, Moon, Network, Palette, ScrollText, Sun, Timer, X } from '@lucide/vue'
 import { setThemeMode, themeMode, type ThemeMode } from '../theme'
-import { api, ApiError, type Settings, type Status } from '../api'
+import { api, ApiError, type Settings, type Status, type VaultRoute } from '../api'
 import { updateInfo, updateRunning } from '../updateTask'
 import DiagPane from './DiagPane.vue'
 import LogsPane from './LogsPane.vue'
@@ -58,7 +58,7 @@ const note = ref('')
 const busy = ref(false)
 
 type VaultKey = 'vaultConnectSeconds' | 'vaultTimeoutSeconds' | 'vaultRetries' | 'vaultSyncMinutes' | 'vaultRetrySeconds'
-type Key = 'lan' | 'port' | 'autoLockMinutes' | 'sessionKeepMinutes' | 'autoUpdate' | 'localShell' | 'localShellLan' | 'remoteShell' | VaultKey
+type Key = 'lan' | 'port' | 'autoLockMinutes' | 'sessionKeepMinutes' | 'autoUpdate' | 'localShell' | 'localShellLan' | 'remoteShell' | 'vaultRoute' | VaultKey
 
 // 保险库的几个参数。范围和 Agent 的校验一致（internal/config 的 VaultLimits）。
 const VAULT_FIELDS: { key: VaultKey; title: string; hint: string; min: number; max: number }[] = [
@@ -68,10 +68,17 @@ const VAULT_FIELDS: { key: VaultKey; title: string; hint: string; min: number; m
   { key: 'vaultSyncMinutes', title: '定时同步间隔', hint: '分钟，1 到 1440。', min: 1, max: 1440 },
   { key: 'vaultRetrySeconds', title: '离线后重试间隔', hint: '秒，10 到 600。因为连不上而离线时，隔这么久再试一次。', min: 10, max: 600 },
 ]
+// 到 Vaultwarden 的线路。
+const ROUTES: { value: VaultRoute; label: string }[] = [
+  { value: 'auto', label: '自动' },
+  { value: 'direct', label: '只直连' },
+  { value: 'relay', label: '只经 Relay' },
+]
+const routeInfo = computed(() => saved.value?.vaultRouteInfo)
 const KEYS: Partial<Record<SettingsSection, Key[]>> = {
   access: ['lan', 'port', 'localShell', 'localShellLan', 'remoteShell'],
   session: ['autoLockMinutes', 'sessionKeepMinutes'],
-  vault: VAULT_FIELDS.map((f) => f.key),
+  vault: ['vaultRoute', ...VAULT_FIELDS.map((f) => f.key)],
 }
 const dirty = computed(() => (KEYS[current.value] ?? []).some((k) => draft.value?.[k] !== saved.value?.[k]))
 
@@ -332,7 +339,9 @@ async function setAutoUpdate(v: boolean) {
                 <dt>状态</dt>
                 <dd>
                   <template v-if="!status.unlocked">已锁定</template>
-                  <template v-else-if="status.online"><span class="dot ok" /> 在线</template>
+                  <template v-else-if="status.online">
+                    <span class="dot ok" /> 在线<template v-if="status.vaultVia === 'relay'">，经 Relay 中转</template>
+                  </template>
                   <template v-else><span class="dot warn" /> 离线（只读）。{{ status.offlineReason }}</template>
                 </dd>
                 <dt>上次同步</dt>
@@ -341,6 +350,30 @@ async function setAutoUpdate(v: boolean) {
                   <NButton size="tiny" class="sync-now" :loading="syncing" :disabled="syncing || !status.unlocked" @click="syncNow">立即同步</NButton>
                 </dd>
               </dl>
+              <div class="setting">
+                <div>
+                  <div class="title">线路</div>
+                  <p class="hint">
+                    自动：先直连 Vaultwarden，连不上时改经 Relay 中转，直连恢复后换回来。
+                    <template v-if="routeInfo?.relayKnown">备用的 Relay 是 {{ routeInfo.relayHost }}。</template>
+                    <template v-else>这台机器还不知道 Relay 的地址，现在只能直连；在"节点与中继"里配置 Relay 并同步一次之后才有备用线路。</template>
+                    Relay 那边还要配置了保险库上游才行，可以到网络诊断里看备用线路通不通。
+                  </p>
+                </div>
+                <div class="segmented route" role="radiogroup" aria-label="线路">
+                  <button
+                    v-for="r in ROUTES"
+                    :key="r.value"
+                    type="button"
+                    role="radio"
+                    :aria-checked="draft.vaultRoute === r.value"
+                    :class="{ on: draft.vaultRoute === r.value }"
+                    @click="draft.vaultRoute = r.value"
+                  >
+                    {{ r.label }}
+                  </button>
+                </div>
+              </div>
               <div v-for="f in VAULT_FIELDS" :key="f.key" class="setting">
                 <div>
                   <div class="title">{{ f.title }}</div>
@@ -422,6 +455,8 @@ async function setAutoUpdate(v: boolean) {
   border: 0; border-radius: 7px; background: transparent; color: var(--muted);
   font: inherit; font-size: 13px; cursor: pointer; transition: background 0.15s var(--ease), color 0.15s var(--ease);
 }
+.segmented.route { flex: none; }
+.segmented.route button { white-space: nowrap; }
 .segmented button:hover { color: var(--text); }
 .segmented button.on { background: var(--panel); color: var(--text); box-shadow: 0 0 0 1px var(--line), 0 1px 3px rgba(0, 0, 0, 0.18); }
 :root[data-theme='dark'] .segmented button.on { background: var(--active); }

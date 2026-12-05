@@ -53,7 +53,7 @@ func (s *Server) openAsset(ctx context.Context, v *vault.Vault, assetID, acceptH
 		return nil, err
 	}
 	a, ok := asset.FromItem(it)
-	if !ok {
+	if !ok || a.IsForward() {
 		return nil, vault.ErrNotFound
 	}
 	known := a.HostKey

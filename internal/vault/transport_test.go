@@ -75,7 +75,8 @@ func tlsOn(t *testing.T, addr string, h http.Handler) *httptest.Server {
 
 // direct 让测试不受本机代理环境变量的影响。
 func direct(c *Client) *Client {
-	c.HTTP.Transport.(*http.Transport).Proxy = nil
+	c.route.direct.Proxy = nil
+	c.route.hop.Proxy = nil
 	return c
 }
 

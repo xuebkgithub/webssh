@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -55,6 +56,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) error {
 				out["offlineReason"] = st.OfflineReason
 			}
 			out["sessions"] = s.sessions.Active()
+			out["forwards"] = s.forwards.mgr.Count()
+			out["vaultVia"] = st.Via
 			out["localShell"] = s.localShellAllowed(r)
 			out["relay"] = s.relaySummary()
 			if s.Updater != nil {
@@ -86,6 +89,10 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) error {
 	var in struct {
 		ServerURL string `json:"serverUrl"`
 		Email     string `json:"email"`
+		// 直连不上 Vaultwarden 的机器，首次配置时可以给出 Relay 的地址和令牌，经它中转。
+		RelayURL     string            `json:"relayUrl"`
+		RelayToken   string            `json:"relayToken"`
+		RelayHeaders map[string]string `json:"relayHeaders"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		return err
@@ -102,7 +109,29 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) error {
 	// 先确认这个地址确实是 Vaultwarden，并且账号的 KDF 设置受支持。
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	if _, err := vault.NewClient(in.ServerURL, "", "").Prelogin(ctx, in.Email); err != nil {
+	probe := vault.NewClient(in.ServerURL, "", "")
+	manual := vault.RelayRoute{URL: strings.TrimRight(strings.TrimSpace(in.RelayURL), "/"), Token: strings.TrimSpace(in.RelayToken), Headers: in.RelayHeaders}
+	if manual.URL != "" || manual.Token != "" {
+		if ru, err := url.Parse(manual.URL); err != nil || (ru.Scheme != "https" && ru.Scheme != "http") || ru.Host == "" || manual.Token == "" {
+			return badRequest("经 Relay 连接要同时填 Relay 的地址（https:// 开头）和令牌")
+		}
+		probe.SetRoute(s.vaultRouteMode, func() (vault.RelayRoute, bool) { return manual, true }, nil)
+		// 先单独问一下 Relay，地址或令牌不对、它没开中转，都能给出明确的说法。
+		if _, err := probe.RelayKind(ctx); err != nil {
+			var re *vault.RelayError
+			msg := "连不上 Relay，请检查地址"
+			if errors.As(err, &re) {
+				msg = re.Message
+				if re.Code == "UNAUTHORIZED" {
+					msg = "Relay 令牌不正确"
+				}
+			}
+			return &apiError{Status: http.StatusBadGateway, Code: "VAULT_RELAY_FAILED", Message: msg}
+		}
+	} else {
+		s.applyVaultRoute(probe.SetRoute)
+	}
+	if _, err := probe.Prelogin(ctx, in.Email); err != nil {
 		e := s.toAPIError(err)
 		if e.Code == "INTERNAL" || e.Code == "VAULT_ERROR" {
 			e = &apiError{Status: http.StatusBadGateway, Code: "VAULT_UNREACHABLE", Message: "这个地址没有按 Vaultwarden 的方式响应"}
@@ -115,9 +144,14 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) error {
 	}); err != nil {
 		return err
 	}
+	if manual.Configured() {
+		if err := s.setVaultRelay(manual, relayFromManual); err != nil {
+			return err
+		}
+	}
 	s.dropAllWebSessions()
 	s.openVault()
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "via": probe.Via()})
 	return nil
 }
 
@@ -150,7 +184,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) error {
 	s.mu.Unlock()
 
 	var err error
-	if v.Status().Unlocked {
+	wasUnlocked := v.Status().Unlocked
+	if wasUnlocked {
 		err = v.VerifyPassword(in.Password)
 	} else {
 		ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
@@ -198,6 +233,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) error {
 		}
 		s.reconcileNode(v)
 		s.refreshRelay(ctx)
+		if !wasUnlocked {
+			// 新的一次解锁：之前手动停掉的自动转发重新算数。
+			s.forwards.mu.Lock()
+			s.forwards.stopped = map[string]bool{}
+			s.forwards.mu.Unlock()
+		}
+		s.reconcileForwards()
 	}()
 	st := v.Status()
 	if st.Online {
@@ -277,6 +319,8 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) error
 		"localShell": c.LocalShell, "localShellLan": c.LocalShellLAN, "remoteShell": c.RemoteShell,
 		"vaultConnectSeconds": vs.ConnectSeconds, "vaultTimeoutSeconds": vs.TimeoutSeconds, "vaultRetries": vs.Retries,
 		"vaultSyncMinutes": vs.SyncMinutes, "vaultRetrySeconds": vs.RetrySeconds,
+		// 线路的设置，以及此刻实际走的线路、本机知不知道 Relay 的地址。
+		"vaultRoute": s.vaultRouteMode(), "vaultRouteInfo": s.vaultRouteView(),
 		// 更新的下载方式。代理地址里的密码不外传。
 		"updateUrl": c.UpdateURL, "updateMirrors": append([]string{}, c.UpdateMirrors...), "updateProxy": update.RedactProxy(c.UpdateProxy),
 		// 本机终端的开关只能在这台机器自己的浏览器里改。
@@ -303,6 +347,8 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) error
 		VaultRetries        *int `json:"vaultRetries"`
 		VaultSyncMinutes    *int `json:"vaultSyncMinutes"`
 		VaultRetrySeconds   *int `json:"vaultRetrySeconds"`
+		// VaultRoute 是线路的设置：auto、direct 或 relay。
+		VaultRoute *string `json:"vaultRoute"`
 
 		UpdateURL     *string   `json:"updateUrl"`
 		UpdateMirrors *[]string `json:"updateMirrors"`
@@ -352,6 +398,12 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) error
 		}
 		if in.RemoteShell != nil {
 			c.RemoteShell = *in.RemoteShell
+		}
+		if in.VaultRoute != nil {
+			if !vault.ValidRoute(*in.VaultRoute) {
+				return badRequest("线路应为 auto、direct 或 relay")
+			}
+			c.VaultRoute = *in.VaultRoute
 		}
 		lim := config.VaultLimits
 		for _, f := range []struct {

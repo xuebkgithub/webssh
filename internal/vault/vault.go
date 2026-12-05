@@ -106,6 +106,11 @@ func (v *Vault) SyncBudget() time.Duration {
 	return d
 }
 
+// SetRoute 设置到服务器走哪条线路，见 Client.SetRoute。
+func (v *Vault) SetRoute(mode func() string, relay func() (RelayRoute, bool), onSwitch func(via string, cause error)) {
+	v.client.SetRoute(mode, relay, onSwitch)
+}
+
 // Open 创建一个未解锁的保险库。
 func Open(cfg Config) *Vault {
 	cfg.ServerURL = strings.TrimRight(cfg.ServerURL, "/")
@@ -128,6 +133,8 @@ type Status struct {
 	// OfflineRetry 表示离线是因为连不上服务器，过一会儿重试可能就好了；
 	// 服务器明确拒绝（要两步验证、限流等）时为 false。
 	OfflineRetry bool
+	// Via 是最近一次走通的线路：ViaDirect 或 ViaRelay。
+	Via string
 }
 
 // Status 返回当前状态。
@@ -135,7 +142,7 @@ func (v *Vault) Status() Status {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
 	return Status{Unlocked: v.unlocked, Online: v.online, LastSync: v.lastSync, LastSyncTook: v.lastSyncTook,
-		OfflineReason: v.offlineReason, OfflineRetry: v.offlineRetry}
+		OfflineReason: v.offlineReason, OfflineRetry: v.offlineRetry, Via: v.client.Via()}
 }
 
 // KDF 返回账号的密钥派生参数（解锁后有效）。
@@ -159,6 +166,14 @@ func isUnavailable(err error) bool {
 
 // describeOffline 把错误写成给人看的离线原因。
 func describeOffline(err error) string {
+	var both *RouteError
+	if errors.As(err, &both) {
+		return describeOffline(both.Direct) + "；经 Relay 的备用线路也不通"
+	}
+	var re *RelayError
+	if errors.As(err, &re) {
+		return "经 Relay 连不上 Vaultwarden：" + re.Message
+	}
 	var ue *url.Error
 	var ae *APIError
 	var de *DialError

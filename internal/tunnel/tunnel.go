@@ -31,13 +31,15 @@ import (
 //	2  增加 proxy@webssh 通道：目标连接由出口端的会话进程持有，隧道断开后可以续传
 //	3  增加 shell@webssh 通道（打开对端机器自己的终端）和 caps@webssh 请求（问对端允许什么）
 //	4  增加 files@webssh 通道（读写对端机器自己的磁盘），caps@webssh 的应答里多一项 files
+//	5  增加 udp@webssh 通道（替对方转发 UDP 数据报），caps@webssh 的应答里多一项 udp
 const (
-	ProtoVersion = 4
+	ProtoVersion = 5
 	MinProto     = 1
 )
 
-// 版本 2 到 4 的通道类型、请求和拒绝原因。
+// 版本 2 到 5 的通道类型、请求和拒绝原因。
 const (
+	udpChannel   = "udp@webssh"
 	proxyChannel = "proxy@webssh"
 	shellChannel = "shell@webssh"
 	filesChannel = "files@webssh"
@@ -56,6 +58,8 @@ type Caps struct {
 	// Files 表示它允许本账号的其他 Agent 读写它的磁盘。和 Shell 是同一个开关，
 	// 旧版本的节点没有这一项。
 	Files bool `json:"files"`
+	// UDP 表示它能替对方转发 UDP 数据报（版本 5 起）。
+	UDP bool `json:"udp"`
 }
 
 // filesOpen 是 files@webssh 通道的开通请求。接回用 proxy@webssh 的 Resume。
@@ -91,6 +95,8 @@ var (
 	ErrShellUnsupported = errors.New("tunnel: 对端的 Agent 版本不支持远程终端")
 	// ErrFilesUnsupported 表示对端的版本还不支持访问它的磁盘。
 	ErrFilesUnsupported = errors.New("tunnel: 对端的 Agent 版本不支持访问它的文件")
+	// ErrUDPUnsupported 表示对端的版本还不支持 UDP 转发。
+	ErrUDPUnsupported = errors.New("tunnel: 出口节点的 Agent 版本不支持 UDP 转发，请先更新它")
 	// ErrNotConfigured 表示还没有配置 Relay。
 	ErrNotConfigured = errors.New("tunnel: 尚未配置 Relay")
 )
@@ -252,11 +258,31 @@ func peerProto(version []byte) (int, bool) {
 	return n, err == nil
 }
 
+// halfCloseGrace 是一个方向结束后，另一个方向最多再留多久。
+const halfCloseGrace = 30 * time.Second
+
+// pipeConns 在两条连接之间对拷。一个方向读到头时只关掉对面的写方向，让另一个方向把
+// 剩下的数据送完（"发完请求就关写、再等应答"的用法靠这个）；过了 halfCloseGrace 还没完，
+// 或者对面不支持只关写，就一起关掉。
 func pipeConns(a, b io.ReadWriteCloser) {
 	done := make(chan struct{}, 2)
-	go func() { io.Copy(a, b); done <- struct{}{} }()
-	go func() { io.Copy(b, a); done <- struct{}{} }()
+	half := func(dst, src io.ReadWriteCloser) {
+		io.Copy(dst, src)
+		if cw, ok := dst.(interface{ CloseWrite() error }); !ok || cw.CloseWrite() != nil {
+			dst.Close()
+		}
+		done <- struct{}{}
+	}
+	go half(a, b)
+	go half(b, a)
 	<-done
+	select {
+	case <-done:
+		a.Close()
+		b.Close()
+		return
+	case <-time.After(halfCloseGrace):
+	}
 	a.Close()
 	b.Close()
 	<-done

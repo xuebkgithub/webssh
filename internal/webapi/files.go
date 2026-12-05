@@ -337,7 +337,7 @@ func (s *Server) peerOf(r *http.Request, info session.Info, key string) (string,
 		return "", "", err
 	}
 	a, ok := asset.FromItem(it)
-	if !ok {
+	if !ok || a.IsForward() {
 		return "", "", vault.ErrNotFound
 	}
 	return key, a.Name, nil
@@ -382,7 +382,7 @@ func (s *Server) ensurePeer(r *http.Request, link *holderLink, info session.Info
 			return err
 		}
 		a, ok := asset.FromItem(it)
-		if !ok {
+		if !ok || a.IsForward() {
 			return vault.ErrNotFound
 		}
 		known := a.HostKey

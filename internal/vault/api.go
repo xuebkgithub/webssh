@@ -54,6 +54,7 @@ type Client struct {
 	Tuning func() Tuning
 
 	dialer *dialer
+	route  *router
 	// refreshing 保证同一时刻只有一个续期请求。用通道而不是互斥量，等的人可以按自己的期限放弃。
 	refreshing chan struct{}
 
@@ -82,7 +83,9 @@ func NewClient(baseURL, deviceID, deviceName string) *Client {
 	}
 	// 没有总超时：每次请求按 Tuning().Request 单独计时，见 do。
 	tr, d := newTransport(func() time.Duration { return c.tuning().Connect })
-	c.HTTP, c.dialer = &http.Client{Transport: tr}, d
+	c.dialer = d
+	c.route = newRouter(c, tr)
+	c.HTTP = &http.Client{Transport: c.route}
 	return c
 }
 

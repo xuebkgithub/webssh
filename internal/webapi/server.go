@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -60,13 +61,17 @@ type Server struct {
 	SpawnSession func(ipc.Launch) error
 
 	cfg      *config.Store
+	rootLog  *slog.Logger
+	forwards *forwardState // 本机运行的端口转发
 	sessions *session.Manager
 	static   fs.FS
 	log      *slog.Logger // 模块 web
 	authLog  *slog.Logger
 	vaultLog *slog.Logger
-	connLog  *slog.Logger
-	sessLog  *slog.Logger
+	// vroute 是本机记着的 Relay 副本，经它访问保险库时用。
+	vroute  vaultRouteState
+	connLog *slog.Logger
+	sessLog *slog.Logger
 	// filesLog 记文件操作。有 FileLogs 时写进它（files.log），否则和别的日志在一起。
 	filesLog *slog.Logger
 	// adoptMu 让"挑出没人管的任务交给新的文件会话"一次只做一个。
@@ -112,7 +117,7 @@ type Server struct {
 // New 创建接口服务。static 是编译进程序的前端文件，可为 nil。
 func New(cfg *config.Store, static fs.FS, log *slog.Logger) *Server {
 	s := &Server{
-		cfg: cfg, static: static, log: logx.Component(log, "web"),
+		cfg: cfg, static: static, rootLog: log, log: logx.Component(log, "web"),
 		authLog: logx.Component(log, "auth"), vaultLog: logx.Component(log, "vault"), connLog: logx.Component(log, "connect"),
 		sessLog:     logx.Component(log, "session"),
 		filesLog:    logx.Component(log, "files"),
@@ -142,12 +147,19 @@ func New(cfg *config.Store, static fs.FS, log *slog.Logger) *Server {
 	s.node.Busy = func() bool { return s.Busy != nil && s.Busy() }
 	s.node.Proxy = s.exitProxy
 	s.node.Shell = func() bool { return s.cfg.Get().RemoteShell }
+	s.node.AgentPort = func() int { return s.cfg.Get().Port }
 	s.setTailnet(tsnode.Open(cfg.Path("tailscale"), logx.Component(log, "tailscale")))
 	s.dialer = &tunnel.Dialer{Transport: s.dialNode, TunnelKey: s.tunnelSigner, NodeKey: s.nodeHostKey, Log: logx.Component(log, "tunnel")}
 	s.dialer.NodeName = s.nodeName
+	s.dialer.Locked = func() bool {
+		v := s.v()
+		return v == nil || !v.Status().Unlocked
+	}
 	s.paths = newPathCache()
 	s.dialDirect = sshx.DialTCP
 	s.fromThisMachine = func(r *http.Request) bool { return fromAdmin(r) || fromLoopback(r) }
+	s.initForwards()
+	s.loadVaultRelay()
 	s.openVault()
 	go s.background()
 	return s
@@ -177,6 +189,7 @@ func (s *Server) Close() {
 	s.sessions.Shutdown()
 	s.closeInternal()
 	s.holdCancel()
+	s.forwards.mgr.Close()
 	s.dialer.Close()
 	s.node.Close()
 	s.tailnet.Close()
@@ -203,7 +216,10 @@ func (s *Server) RestartBlocker() string {
 		return "有文件正在经浏览器上传或下载，重启会打断它"
 	}
 	if s.node.Forwards() > 0 {
-		return "正在替旧版本的 Agent 转发连接，重启会断开它们"
+		return "正在替别的 Agent 转发连接，重启会断开它们"
+	}
+	if n := s.forwards.mgr.Count(); n > 0 {
+		return "有 " + strconv.Itoa(n) + " 条端口转发在运行，重启后要重新登录它们才会恢复"
 	}
 	return ""
 }
@@ -227,6 +243,7 @@ func (s *Server) openVault() {
 		ServerURL: c.ServerURL, Email: c.Email, CachePath: s.cfg.Path("vault-cache.json"),
 		DeviceID: c.DeviceID, DeviceName: "WebSSH Agent (" + host + ")",
 	})
+	s.applyVaultRoute(s.vault.SetRoute)
 	// 每次请求时现读，设置里改了不用重启。
 	s.vault.SetTuning(func() vault.Tuning {
 		vs := s.cfg.Get().Vault()
@@ -323,6 +340,7 @@ func (s *Server) syncAndFlush(ctx context.Context, v *vault.Vault) error {
 	s.vaultLog.Debug("保险库已同步", "took", time.Since(started))
 	s.hostKeys.flush(ctx, v, s.vaultLog)
 	s.reconcileNode(v)
+	s.reconcileForwards()
 	return nil
 }
 
@@ -381,6 +399,9 @@ func (s *Server) routes() *http.ServeMux {
 	api("POST /files/{id}/jobs", true, s.handleFileJobs)
 	api("PATCH /files/{id}/jobs/{job}", true, s.handleFileJobs)
 	api("DELETE /files/{id}/jobs/{job}", true, s.handleFileJobs)
+	api("GET /forwards", true, s.handleListForwards)
+	api("POST /forwards/{id}/start", true, s.handleStartForward)
+	api("POST /forwards/{id}/stop", true, s.handleStopForward)
 	api("GET /nodes", true, s.handleListNodes)
 	api("POST /nodes/enroll", true, s.handleEnrollNode)
 	api("DELETE /nodes/{id}", true, s.handleDeleteNode)

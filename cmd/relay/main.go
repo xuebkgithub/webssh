@@ -51,10 +51,13 @@ type settings struct {
 	// 检查新版本时用的加速前缀（逗号分隔，按顺序尝试，都不行再直连）和代理。
 	UpdateMirrors []string
 	UpdateProxy   string
+	// 替 Agent 中转到 Vaultwarden 的流量：上游地址（空表示不提供）和并发上限。
+	VaultUpstream       string
+	VaultMaxConnections int
 }
 
 func defaults() settings {
-	return settings{Listen: "127.0.0.1:8080", MaxConnections: 64, IdleMinutes: 10, CheckUpdate: true}
+	return settings{Listen: "127.0.0.1:8080", MaxConnections: 64, IdleMinutes: 10, CheckUpdate: true, VaultMaxConnections: 16}
 }
 
 // apply 设置一项配置。relay.toml 只用到 "键 = 值" 这一种写法。
@@ -95,6 +98,13 @@ func (s *settings) apply(key, val string) error {
 		if s.UpdateProxy, err = update.NormalizeProxy(val); err != nil {
 			return fmt.Errorf("配置项 %s: %w", key, err)
 		}
+	case "vault_upstream":
+		if _, err := relay.ParseVaultUpstream(val); err != nil {
+			return fmt.Errorf("配置项 %s: %w", key, err)
+		}
+		s.VaultUpstream = val
+	case "vault_max_connections":
+		s.VaultMaxConnections, err = strconv.Atoi(val)
 	default:
 		return fmt.Errorf("不认识的配置项 %q", key)
 	}
@@ -111,7 +121,7 @@ func newToken() string {
 }
 
 // settingKeys 是全部配置项，按显示顺序。
-var settingKeys = []string{"listen", "token", "max_connections", "max_connections_per_source", "idle_minutes", "trusted_proxy", "check_update", "update_mirrors", "update_proxy"}
+var settingKeys = []string{"listen", "token", "max_connections", "max_connections_per_source", "idle_minutes", "trusted_proxy", "check_update", "update_mirrors", "update_proxy", "vault_upstream", "vault_max_connections"}
 
 // 配置项的来源。
 const (
@@ -170,7 +180,11 @@ func loadFrom(dataDir string, create bool) (s settings, src map[string]string, c
 				"# 一条隧道连接多少分钟没有数据就关闭\nidle_minutes = 10\n" +
 				"# 每 6 小时检查一次新版本，只提示不下载；关闭后不访问任何外部地址\ncheck_update = true\n" +
 				"# 连不上 GitHub 时：加速前缀（多个用逗号分隔，按顺序尝试，都不行再直连），或 HTTP、SOCKS5 代理\n" +
-				"# update_mirrors = \"https://gh-proxy.com/\"\n# update_proxy = \"socks5://127.0.0.1:1080\"\n"
+				"# update_mirrors = \"https://gh-proxy.com/\"\n# update_proxy = \"socks5://127.0.0.1:1080\"\n" +
+				"# 替 Agent 中转到 Vaultwarden 的流量（直连不通时的备用线路）。不写就不提供。\n" +
+				"# 盲管道，Relay 只见密文：vault_upstream = \"tcp://<Vaultwarden 域名>:443\"\n" +
+				"# 反向代理，Relay 能看到 HTTP 内容：vault_upstream = \"http://vaultwarden:80\"\n" +
+				"# 中转的并发上限\n# vault_max_connections = 16\n"
 			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 				return s, src, false, err
 			}
@@ -262,6 +276,7 @@ func main() {
 	srv := relay.New(relay.Config{
 		Token: s.Token, MaxConnections: s.MaxConnections, MaxPerSource: s.MaxPerSource,
 		IdleTimeout: time.Duration(s.IdleMinutes) * time.Minute, TrustedProxy: s.TrustedProxy,
+		VaultUpstream: s.VaultUpstream, VaultMaxConnections: s.VaultMaxConnections,
 	}, log)
 	srv.Version = version
 	var latest atomic.Value
@@ -311,6 +326,12 @@ func main() {
 	}()
 	log.Info("WebSSH Relay 已启动", "version", version, "listen", s.Listen, "maxConnections", s.MaxConnections,
 		"idleMinutes", s.IdleMinutes, "trustedProxy", s.TrustedProxy, "checkUpdate", s.CheckUpdate)
+	switch srv.VaultMode() {
+	case relay.VaultPipe:
+		log.Info("保险库中转已开启：盲管道，只转发密文", "upstream", s.VaultUpstream)
+	case relay.VaultHTTP:
+		log.Warn("保险库中转已开启：反向代理，这个 Relay 能看到 Agent 和 Vaultwarden 之间的 HTTP 内容", "upstream", s.VaultUpstream)
+	}
 	if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Error("服务退出", "err", err)
 		os.Exit(1)

@@ -48,6 +48,8 @@ type Config struct {
 	VaultRetries      *int `json:"vaultRetries,omitempty"`
 	VaultSyncMinutes  int  `json:"vaultSyncMinutes,omitempty"`  // 定时同步的间隔
 	VaultRetrySeconds int  `json:"vaultRetrySeconds,omitempty"` // 离线后多久再试一次
+	// VaultRoute 是到 Vaultwarden 走哪条线路：auto（先直连，不通换 Relay）、direct、relay。没写按 auto。
+	VaultRoute string `json:"vaultRoute,omitempty"`
 }
 
 // VaultSettings 是补上默认值之后的保险库参数。

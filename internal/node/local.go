@@ -56,6 +56,8 @@ type Manager struct {
 	Proxy func(ctx context.Context, req tunnel.ProxyRequest) (attach func(net.Conn), err error)
 	// Shell 报告本机是否允许其他 Agent 打开它的终端，见 tunnel.Exit.Shell。可为 nil。
 	Shell func() bool
+	// AgentPort 返回本机 Agent 界面的端口，见 tunnel.Exit.AgentPort。可为 nil。
+	AgentPort func() int
 
 	mu      sync.Mutex
 	started bool
@@ -191,7 +193,7 @@ func (m *Manager) start() {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m.exit = &tunnel.Exit{NodeID: l.NodeID, Relay: l.Relay, HostKey: host, TunnelPub: pub, Deny: deny,
-		Version: m.version, Log: m.log.With("component", "tunnel"), Busy: m.Busy, Proxy: m.Proxy, Shell: m.Shell, Retire: m.retire}
+		Version: m.version, Log: m.log.With("component", "tunnel"), Busy: m.Busy, Proxy: m.Proxy, Shell: m.Shell, Retire: m.retire, AgentPort: m.AgentPort}
 	m.cancel = cancel
 	if l.Mode() == TransportRelay {
 		go m.exit.Run(ctx)

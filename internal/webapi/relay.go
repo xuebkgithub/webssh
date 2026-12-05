@@ -74,6 +74,7 @@ func (s *Server) reconcileNode(v *vault.Vault) {
 	if err != nil {
 		return
 	}
+	s.refreshVaultRelay(acc)
 	st := &s.relay
 	stale := s.node.Reconcile(acc)
 	if !stale {

@@ -179,6 +179,16 @@ function syncText() {
             <dt>探测时间</dt>
             <dd>{{ ago(vault.probe.checked) }}</dd>
           </template>
+          <template v-if="vault.probe?.relay">
+            <dt>备用线路</dt>
+            <dd>
+              <span class="dot" :class="vault.probe.relay.kind === 'error' ? 'bad' : vault.probe.relay.kind" /> {{ vault.probe.relay.verdict }}
+            </dd>
+          </template>
+          <template v-if="vault.probe?.via === 'relay'">
+            <dt>当前线路</dt>
+            <dd>经 Relay 中转（直连不通，恢复后会自动换回）</dd>
+          </template>
           <dt>上次同步</dt>
           <dd>{{ syncText() }}</dd>
         </dl>

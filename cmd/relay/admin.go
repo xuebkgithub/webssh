@@ -265,6 +265,14 @@ func (c *relayCLI) status() error {
 		per = fmt.Sprint(st.MaxPerSource)
 	}
 	fmt.Fprintf(tw, "每个来源的上限\t%s\n", per)
+	switch st.Vault {
+	case relay.VaultPipe:
+		fmt.Fprintf(tw, "保险库中转\t盲管道，%d / %d\n", st.VaultConnections, st.VaultMaxConnections)
+	case relay.VaultHTTP:
+		fmt.Fprintf(tw, "保险库中转\t反向代理，%d / %d\n", st.VaultConnections, st.VaultMaxConnections)
+	default:
+		fmt.Fprintf(tw, "保险库中转\t没有开启\n")
+	}
 	fmt.Fprintf(tw, "在线节点\t%d\n", len(st.Nodes))
 	tw.Flush()
 	if len(st.Nodes) > 0 {
@@ -352,6 +360,7 @@ func (c *relayCLI) configCheck() error {
 		"max_connections_per_source": s.MaxPerSource, "idle_minutes": s.IdleMinutes,
 		"trusted_proxy": s.TrustedProxy, "check_update": s.CheckUpdate,
 		"update_mirrors": strings.Join(s.UpdateMirrors, ","), "update_proxy": update.RedactProxy(s.UpdateProxy),
+		"vault_upstream": s.VaultUpstream, "vault_max_connections": s.VaultMaxConnections,
 	}
 	if src["max_connections_per_source"] == srcDefault {
 		values["max_connections_per_source"] = 16

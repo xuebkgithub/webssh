@@ -145,6 +145,12 @@ export interface Probe {
   verdict: string
   kind: 'ok' | 'warn' | 'error'
 }
+// 到 Vaultwarden 的探测另外带着线路的情况。
+export interface VaultProbe extends Probe {
+  via?: 'direct' | 'relay'
+  // 经 Relay 那条备用线路单独探的结果；本机不知道 Relay 的地址时没有。
+  relay?: { ok: boolean; mode?: 'pipe' | 'http'; totalMs: number; error?: string; verdict: string; kind: 'ok' | 'warn' | 'error' }
+}
 export interface RelayProbe extends Probe {
   version?: string
   latest?: string
@@ -163,7 +169,7 @@ export interface DiagPeer {
 // 网络诊断页的全部内容。tailnet 和 relay 只有当前传输方式对应的那一个。
 export interface Diag {
   transport: Transport
-  vault: { url: string; unlocked: boolean; online: boolean; offlineReason?: string; lastSync?: string; lastSyncMs?: number; probe: Probe | null }
+  vault: { url: string; unlocked: boolean; online: boolean; offlineReason?: string; lastSync?: string; lastSyncMs?: number; probe: VaultProbe | null }
   tailnet?: { status: TailnetStatus; diag: TailnetDiag | null }
   relay?: {
     configured: boolean
@@ -244,6 +250,10 @@ export interface Status {
   // 保险库离线（只读）时的原因。
   offlineReason?: string
   sessions?: number
+  // 本机正在运行的端口转发条数。
+  forwards?: number
+  // 保险库此刻走的线路。
+  vaultVia?: 'direct' | 'relay'
   // 这个浏览器能不能用本机终端（开关打开，并且是本机，或允许了局域网设备）。
   localShell?: boolean
   loginRetryAfter?: number
@@ -264,6 +274,53 @@ export interface Asset {
   hasPassword: boolean
   hasPrivateKey: boolean
   hasPassphrase: boolean
+  // kind 为空是 SSH 主机，其余是端口转发：host、port 是出口节点网络里的目标（socks5 没有），
+  // exitNode 必填。
+  kind: ForwardKind | ''
+  // 默认的本机端口，0 表示按目标端口推出来。
+  listenPort: number
+  // 只对 tcp：http 或 https 表示这是一个网页，界面上多一个"在浏览器打开"。
+  web: '' | 'http' | 'https'
+  // 监听节点：节点 ID 到它上面的设置。
+  listen?: Record<string, ListenNode>
+}
+
+export type ForwardKind = 'tcp' | 'udp' | 'socks5'
+
+export interface ListenNode {
+  auto: boolean
+  port?: number
+  lan?: boolean
+}
+
+// 一条端口转发在这台 Agent 上的情况。
+export interface ForwardInfo {
+  id: string
+  name: string
+  kind: ForwardKind
+  target?: string
+  web?: string
+  exitNode: string
+  exitName?: string
+  // error 表示没能启动起来（端口被占用等），原因在 error 里。
+  state: 'stopped' | 'listening' | 'error'
+  error?: string
+  // 本机是不是它的监听节点；auto、port、lan 是本机生效的设置。
+  listener: boolean
+  auto: boolean
+  port: number
+  lan: boolean
+  via?: string
+  listen?: string
+  conns: number
+  total: number
+  bytesUp: number
+  bytesDown: number
+  since?: string
+  // 最近一次经出口节点的拨号成功了。
+  ready: boolean
+  lastError?: string
+  lastErrorAt?: string
 }
 
 export interface AssetInput {
@@ -279,6 +336,11 @@ export interface AssetInput {
   privateKey?: string | null
   passphrase?: string | null
   hostKey?: string
+  // 端口转发。kind 只在新建时有效。
+  kind?: ForwardKind
+  listenPort?: number
+  web?: string
+  listen?: Record<string, ListenNode>
 }
 
 export interface Folder {
@@ -387,6 +449,9 @@ export interface RemoteTerminal {
   files?: boolean
 }
 
+// auto：先直连，不通换 Relay；direct：只直连；relay：只经 Relay。
+export type VaultRoute = 'auto' | 'direct' | 'relay'
+
 export interface Settings {
   lan: boolean
   port: number
@@ -410,6 +475,9 @@ export interface Settings {
   vaultRetries: number
   vaultSyncMinutes: number
   vaultRetrySeconds: number
+  // 到 Vaultwarden 走哪条线路，以及此刻实际走的线路、本机知不知道 Relay 的地址。
+  vaultRoute: VaultRoute
+  vaultRouteInfo?: { mode: VaultRoute; via: 'direct' | 'relay'; relayKnown: boolean; relayHost?: string }
   // 本机在局域网里的 IPv4 地址。
   lanAddrs?: string[]
   // 本机终端的两个开关只能在 Agent 所在机器自己的浏览器里改。
@@ -452,7 +520,9 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
 
 export const api = {
   status: () => call<Status>('GET', '/status'),
-  setup: (serverUrl: string, email: string) => call('POST', '/setup', { serverUrl, email }),
+  // relay 是这台机器直连不上 Vaultwarden 时用来中转的 Relay。
+  setup: (serverUrl: string, email: string, relay?: { url: string; token: string }) =>
+    call<{ ok: boolean; via?: 'direct' | 'relay' }>('POST', '/setup', { serverUrl, email, relayUrl: relay?.url, relayToken: relay?.token }),
   login: (password: string, totp: string) => call<{ online: boolean }>('POST', '/login', { password, totp }),
   logout: () => call('POST', '/logout'),
   lock: () => call('POST', '/lock'),
@@ -474,6 +544,10 @@ export const api = {
       acceptHostKey,
       path,
     }),
+  // node 是本机的节点 ID（没登记时为空）；locked 为真时保险库锁着，只列得出正在运行的。
+  forwards: () => call<{ forwards: ForwardInfo[]; node: string; locked: boolean }>('GET', '/forwards'),
+  startForward: (id: string) => call<{ listen: string }>('POST', `/forwards/${id}/start`),
+  stopForward: (id: string) => call('POST', `/forwards/${id}/stop`),
   nodes: () => call<{ nodes: NodeInfo[]; relay: RelaySummary }>('GET', '/nodes'),
   enrollNode: (name: string) => call<{ node: { id: string; name: string } }>('POST', '/nodes/enroll', { name }),
   deleteNode: (id: string) => call('DELETE', `/nodes/${id}`),
@@ -482,7 +556,7 @@ export const api = {
   leaveTailnet: () => call<TailnetStatus>('POST', '/tailnet/leave'),
   updateTest: (mirror: string, proxy: string) => call<UpdateTestResult>('POST', '/update/test', { mirror, proxy }),
   diag: () => call<Diag>('GET', '/diag'),
-  diagVault: () => call<Probe>('POST', '/diag/vault'),
+  diagVault: () => call<VaultProbe>('POST', '/diag/vault'),
   diagRelay: () => call<RelayProbe>('POST', '/diag/relay'),
   diagPing: (n: { id?: string; addr?: string }) => call<PingResult>('POST', '/diag/ping', { id: n.id ?? '', addr: n.addr ?? '' }),
   // after 是已经拿到的最大序号，只取它之后的。

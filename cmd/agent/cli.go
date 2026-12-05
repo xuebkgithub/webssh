@@ -54,13 +54,14 @@ func init() {
 		{"start", "", "启动已注册的服务", cmdStart},
 		{"stop", "", "停止服务", cmdStop},
 		{"restart", "", "重启服务", cmdRestart},
-		{"setup", "-server <Vaultwarden 地址> -email <邮箱>", "首次配置", cmdSetup},
+		{"setup", "-server <Vaultwarden 地址> -email <邮箱> [-relay-url <Relay 地址>]", "首次配置", cmdSetup},
 		{"login", "", "输入主密码，解锁保险库", cmdLogin},
 		{"lock", "", "锁定保险库", cmdLock},
 		{"config", "get [项] | set <项> <值>", "查看、修改本机配置", cmdConfig},
 		{"tailnet", "status | join | leave", "内嵌的 Tailscale 节点", cmdTailnet},
 		{"node", "list | enroll [-name 名称] | remove <ID 或名称>", "出口节点（要先解锁）", cmdNode},
 		{"sessions", "[close <ID>]", "列出会话，或关闭一个会话", cmdSessions},
+		{"forward", "list | start <名称> | stop <名称> | set <名称> [-node 节点] [-auto on|off] [-port N] [-lan on|off] | unset <名称> [-node 节点]", "端口转发：列出、启停，改某个节点上的自动启动、端口、是否允许局域网设备连接（要先解锁）", cmdForward},
 		{"ls", "[<机器>:]<路径>", "列出一台机器上的文件。机器写资产或 Agent 的名称，不写是本机", cmdLs},
 		{"cp", "[-r] [-f|-n] <源>... <目的目录>", "在机器之间复制文件，源和目的都写成 [<机器>:]<路径>", cmdCp},
 		{"logs", "[-f] [-files] [-n 条数] [-level 级别] [-component 模块] [-machine 机器]", "查看日志，-f 持续跟随，-files 看文件操作日志", cmdLogs},
@@ -190,6 +191,11 @@ type cli struct {
 	acceptKey                   string
 	follow                      bool
 	lines                       int
+	// forward set 的参数。fwPort 为 -1 表示没写。
+	fwNode, fwAuto, fwLAN string
+	fwPort                int
+	// setup 经 Relay 连接时的参数。
+	relayURL, relayToken string
 
 	hc    *http.Client
 	token string
@@ -204,8 +210,15 @@ func (c *cli) flags(cmd string) *flag.FlagSet {
 	case "setup":
 		fs.StringVar(&c.server, "server", "", "Vaultwarden 地址")
 		fs.StringVar(&c.email, "email", "", "账号邮箱")
+		fs.StringVar(&c.relayURL, "relay-url", "", "这台机器直连不上 Vaultwarden 时，经哪个 Relay 中转")
+		fs.StringVar(&c.relayToken, "relay-token", "", "Relay 的令牌；不写会提示输入")
 	case "node":
 		fs.StringVar(&c.name, "name", "", "节点名称，默认是主机名")
+	case "forward":
+		fs.StringVar(&c.fwNode, "node", "", "改哪个节点上的设置：节点的名称或 ID，不写是本机")
+		fs.StringVar(&c.fwAuto, "auto", "", "保险库解锁后自动启动：on 或 off")
+		fs.StringVar(&c.fwLAN, "lan", "", "允许局域网设备连接：on 或 off")
+		fs.IntVar(&c.fwPort, "port", -1, "这个节点上监听的端口，0 表示用资产的默认端口")
 	case "ls", "cp":
 		fs.StringVar(&c.acceptKey, "accept-hostkey", "", "主机第一次连接时不询问，指纹和这个一样就接受")
 		if cmd == "cp" {
@@ -418,6 +431,8 @@ func cmdStatus(c *cli, _ []string) error {
 	switch {
 	case !truthy(st, "unlocked"):
 		row("保险库", "已锁定")
+	case truthy(st, "online") && str(st, "vaultVia") == "relay":
+		row("保险库", "已解锁，在线（经 Relay 中转）")
 	case truthy(st, "online"):
 		row("保险库", "已解锁，在线")
 	default:
@@ -526,8 +541,23 @@ func cmdSetup(c *cli, _ []string) error {
 	if c.server == "" || c.email == "" {
 		return usageError("要同时给出 -server 和 -email")
 	}
-	if err := c.call("POST", "/setup", obj{"serverUrl": c.server, "email": c.email}, nil); err != nil {
+	in := obj{"serverUrl": c.server, "email": c.email}
+	if c.relayURL != "" {
+		if c.relayToken == "" {
+			tok, err := readSecret("Relay 令牌: ")
+			if err != nil {
+				return err
+			}
+			c.relayToken = tok
+		}
+		in["relayUrl"], in["relayToken"] = c.relayURL, c.relayToken
+	}
+	var out obj
+	if err := c.call("POST", "/setup", in, &out); err != nil {
 		return err
+	}
+	if str(out, "via") == "relay" {
+		fmt.Fprintln(c.out, "直连不上 Vaultwarden，这次是经 Relay 中转连上的")
 	}
 	fmt.Fprintln(c.out, "已配置。接着执行 webssh-agent login 解锁保险库")
 	return nil
@@ -623,6 +653,7 @@ var configKeys = []configKey{
 	{"vault-retries", "vaultRetries", "int", "同步连不上时再试几次（0 到 5）"},
 	{"vault-sync-interval", "vaultSyncMinutes", "int", "每隔多少分钟同步一次保险库（1 到 1440）"},
 	{"vault-retry-interval", "vaultRetrySeconds", "int", "保险库离线后每隔多少秒再试（10 到 600）"},
+	{"vault-route", "vaultRoute", "string", "到 Vaultwarden 走哪条线路：auto（先直连，不通换 Relay）、direct、relay"},
 	{"update-url", "updateUrl", "string", "更新源，留空（写 \"\"）用默认的 GitHub Releases"},
 	{"update-mirrors", "updateMirrors", "list", "连不上 GitHub 时的加速前缀，多个用逗号分隔，例如 https://gh-proxy.com/"},
 	{"update-proxy", "updateProxy", "string", "下载更新用的代理，例如 socks5://127.0.0.1:1080"},
@@ -770,6 +801,9 @@ func readConfigFile(dataDir string) (obj, error) {
 		vs := cfg.Vault()
 		m["vaultConnectSeconds"], m["vaultTimeoutSeconds"], m["vaultRetries"] = vs.ConnectSeconds, vs.TimeoutSeconds, vs.Retries
 		m["vaultSyncMinutes"], m["vaultRetrySeconds"] = vs.SyncMinutes, vs.RetrySeconds
+		if m["vaultRoute"] = cfg.VaultRoute; cfg.VaultRoute == "" {
+			m["vaultRoute"] = "auto"
+		}
 		// 和设置接口一样，代理地址里的密码不显示。
 		m["updateUrl"], m["updateProxy"] = cfg.UpdateURL, update.RedactProxy(cfg.UpdateProxy)
 		mirrors := make([]any, len(cfg.UpdateMirrors))
@@ -1155,6 +1189,12 @@ func cmdDiag(c *cli, _ []string) error {
 	v := sub(out, "vault")
 	fmt.Fprintf(tw, "Vaultwarden\t%s\n", str(v, "url"))
 	fmt.Fprintf(tw, "  探测\t%s\n", probeLine(sub(v, "probe")))
+	if rp := sub(sub(v, "probe"), "relay"); rp != nil {
+		fmt.Fprintf(tw, "  备用线路\t%s\n", str(rp, "verdict"))
+	}
+	if str(sub(v, "probe"), "via") == "relay" {
+		fmt.Fprintln(tw, "  当前线路\t经 Relay 中转")
+	}
 	switch {
 	case !truthy(v, "unlocked"):
 		fmt.Fprintln(tw, "  保险库\t已锁定")

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/xuebkgithub/webssh/internal/asset"
+	"github.com/xuebkgithub/webssh/internal/node"
 	"github.com/xuebkgithub/webssh/internal/vault"
 )
 
@@ -62,6 +63,11 @@ type assetInput struct {
 	Password   *string `json:"password"`
 	PrivateKey *string `json:"privateKey"`
 	Passphrase *string `json:"passphrase"`
+	// 下面四项只有端口转发用。Kind 只在新建时有效，之后不能改。
+	Kind       *string                      `json:"kind"`
+	ListenPort *int                         `json:"listenPort"`
+	Web        *string                      `json:"web"`
+	Listen     *map[string]asset.ListenNode `json:"listen"`
 }
 
 func (in assetInput) apply(a *asset.Asset) {
@@ -84,11 +90,34 @@ func (in assetInput) apply(a *asset.Asset) {
 	if in.Port != nil {
 		a.Port = *in.Port
 	}
+	if in.ListenPort != nil {
+		a.ListenPort = *in.ListenPort
+	}
+	set(&a.Web, in.Web)
+	if in.Listen != nil {
+		a.Listen = *in.Listen
+	}
+	a.ExitNode = strings.TrimSpace(a.ExitNode)
 	a.HostKey = strings.TrimSpace(a.HostKey)
 	a.Host = strings.TrimSpace(a.Host)
 }
 
 func (s *Server) saveAsset(ctx context.Context, v *vault.Vault, it vault.Item, a asset.Asset) (asset.Asset, error) {
+	if a.IsForward() {
+		// 出口节点和监听节点都得是登记过的节点；已经被移除的监听节点顺手清掉。
+		acc, err := node.LoadAccount(v)
+		if err != nil {
+			return asset.Asset{}, err
+		}
+		if _, ok := acc.Node(a.ExitNode); !ok && a.ExitNode != "" {
+			return asset.Asset{}, badRequest("选的出口节点不在节点名单里")
+		}
+		for id := range a.Listen {
+			if _, ok := acc.Node(id); !ok {
+				delete(a.Listen, id)
+			}
+		}
+	}
 	if err := a.Validate(); err != nil {
 		return asset.Asset{}, badRequest(err.Error())
 	}
@@ -103,6 +132,9 @@ func (s *Server) saveAsset(ctx context.Context, v *vault.Vault, it vault.Item, a
 		return asset.Asset{}, err
 	}
 	out, _ := asset.FromItem(saved)
+	if out.IsForward() {
+		s.reconcileForwards()
+	}
 	return out, nil
 }
 
@@ -116,6 +148,9 @@ func (s *Server) handleCreateAsset(w http.ResponseWriter, r *http.Request) error
 		return err
 	}
 	a := asset.Asset{Port: 22, Route: asset.RouteAuto}
+	if in.Kind != nil && *in.Kind != asset.KindSSH && *in.Kind != "ssh" {
+		a = asset.Asset{Kind: *in.Kind}
+	}
 	in.apply(&a)
 	out, err := s.saveAsset(r.Context(), v, vault.Item{}, a)
 	if err != nil {
@@ -171,6 +206,7 @@ func (s *Server) handleDeleteAsset(w http.ResponseWriter, r *http.Request) error
 		return err
 	}
 	s.hostKeys.set(id, "")
+	s.reconcileForwards()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	return nil
 }
