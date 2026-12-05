@@ -2,7 +2,7 @@
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
-import { streamURL } from '../api'
+import { streamURL, type ConnStats } from '../api'
 import { MONO, terminalTheme } from '../theme'
 
 // 一个终端标签页：把 xterm.js 附着到 Agent 里的会话。
@@ -14,6 +14,8 @@ const emit = defineEmits<{
   // abnormal：会话不是远端正常退出，而是连接中断。上层据此决定要不要自动重连。
   state: [state: PaneState, detail: string, abnormal?: boolean]
   status: [truncated: boolean]
+  // 连接情况，Agent 每 2 秒发一次。
+  net: [stats: ConnStats]
 }>()
 
 const host = ref<HTMLDivElement>()
@@ -89,6 +91,8 @@ function attach() {
         if (msg.truncated) term.write('\x1b[2m[更早的输出已被覆盖]\x1b[0m\r\n')
         // 附着后发一次尺寸，Agent 会让全屏程序重绘。
         nextTick(sendSize)
+      } else if (msg.t === 'stats') {
+        emit('net', msg as ConnStats)
       } else if (msg.t === 'notice') {
         notice.value = msg.text ?? ''
       } else if (msg.t === 'exit') {

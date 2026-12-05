@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -77,6 +78,32 @@ type Vault struct {
 	items         map[string]*Item
 	folders       []Folder
 	lastSync      time.Time
+	lastSyncTook  time.Duration // 最近一次成功的同步用了多久，含重试
+}
+
+// SyncError 是重试之后仍然失败的同步。Attempts 是一共试了几次。
+type SyncError struct {
+	Attempts int
+	Err      error
+}
+
+func (e *SyncError) Error() string { return e.Err.Error() }
+func (e *SyncError) Unwrap() error { return e.Err }
+
+// retryWait 是第 n 次重试（从 1 起）之前等多久。
+var retryWait = func(n int) time.Duration { return time.Duration(2*n-1) * time.Second }
+
+// SetTuning 设置读取超时和重试参数的函数，之后的每次请求都按它返回的值来。
+func (v *Vault) SetTuning(f func() Tuning) { v.client.Tuning = f }
+
+// SyncBudget 是一次同步连同重试最多要用的时间，调用方据此给期限。
+func (v *Vault) SyncBudget() time.Duration {
+	t := v.client.tuning()
+	d := t.Request*time.Duration(t.Retries+1) + 10*time.Second
+	for n := 1; n <= t.Retries; n++ {
+		d += retryWait(n)
+	}
+	return d
 }
 
 // Open 创建一个未解锁的保险库。
@@ -94,6 +121,8 @@ type Status struct {
 	Unlocked bool
 	Online   bool
 	LastSync time.Time
+	// LastSyncTook 是最近一次成功的同步用了多久；还没有同步成功过时为 0。
+	LastSyncTook time.Duration
 	// OfflineReason 是离线的原因，在线时为空。
 	OfflineReason string
 	// OfflineRetry 表示离线是因为连不上服务器，过一会儿重试可能就好了；
@@ -105,7 +134,7 @@ type Status struct {
 func (v *Vault) Status() Status {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
-	return Status{Unlocked: v.unlocked, Online: v.online, LastSync: v.lastSync,
+	return Status{Unlocked: v.unlocked, Online: v.online, LastSync: v.lastSync, LastSyncTook: v.lastSyncTook,
 		OfflineReason: v.offlineReason, OfflineRetry: v.offlineRetry}
 }
 
@@ -120,7 +149,8 @@ func (v *Vault) KDF() KDFParams {
 // 服务器明确拒绝（密码错误、需要两步验证等）不算。
 func isUnavailable(err error) bool {
 	var ue *url.Error
-	if errors.As(err, &ue) {
+	var be *BodyError
+	if errors.As(err, &ue) || errors.As(err, &be) {
 		return true
 	}
 	var ae *APIError
@@ -131,7 +161,18 @@ func isUnavailable(err error) bool {
 func describeOffline(err error) string {
 	var ue *url.Error
 	var ae *APIError
+	var de *DialError
+	var be *BodyError
+	const hint = "多半是这台机器到它的网络有问题"
 	switch {
+	case errors.As(err, &de) && de.Stage == StageDNS:
+		return "解析不了 Vaultwarden 的域名：" + de.Err.Error()
+	case errors.As(err, &de) && de.Stage == StageTLS:
+		return fmt.Sprintf("和 Vaultwarden 的 TLS 握手没有完成，试过 %d 个地址。%s", len(de.Tried), hint)
+	case errors.As(err, &de):
+		return fmt.Sprintf("连不上 Vaultwarden，试过 %d 个地址。%s", len(de.Tried), hint)
+	case errors.As(err, &be):
+		return fmt.Sprintf("Vaultwarden 的响应没有收完（已收到 %d KB），可以在设置里调大请求超时", be.Got/1024)
 	case errors.As(err, &ue) && ue.Timeout():
 		return "连接 Vaultwarden 超时"
 	case errors.As(err, &ue):
@@ -295,16 +336,36 @@ func (v *Vault) Sync(ctx context.Context) error {
 	if !unlocked {
 		return ErrLocked
 	}
-	raw, err := v.client.Sync(ctx)
-	if errors.Is(err, ErrNotLoggedIn) && hash != "" {
-		// 离线解锁后的首次联网：带两步验证的账号在这里会失败，需要重新登录。
-		if _, lerr := v.client.Login(ctx, v.cfg.Email, hash, ""); lerr != nil {
-			err = lerr
-		} else {
-			raw, err = v.client.Sync(ctx)
+	started := time.Now()
+	fetch := func() (json.RawMessage, error) {
+		raw, err := v.client.Sync(ctx)
+		if errors.Is(err, ErrNotLoggedIn) && hash != "" {
+			// 离线解锁后的首次联网：带两步验证的账号在这里会失败，需要重新登录。
+			if _, lerr := v.client.Login(ctx, v.cfg.Email, hash, ""); lerr != nil {
+				return nil, lerr
+			}
+			return v.client.Sync(ctx)
 		}
+		return raw, err
+	}
+	// 连不上的再试几次：一次握手超时不该让界面变成只读。服务器明确拒绝的不重试。
+	retries := v.client.tuning().Retries
+	raw, err := fetch()
+	attempts := 1
+retry:
+	for err != nil && attempts <= retries && isUnavailable(err) {
+		select {
+		case <-ctx.Done():
+			break retry
+		case <-time.After(retryWait(attempts)):
+		}
+		raw, err = fetch()
+		attempts++
 	}
 	if err != nil {
+		if attempts > 1 {
+			err = &SyncError{Attempts: attempts, Err: err}
+		}
 		// 连不上才转为离线；服务器明确拒绝时在线状态不变，但已经离线的要更新原因
 		// （比如离线解锁后服务器要两步验证）。
 		v.mu.Lock()
@@ -321,6 +382,7 @@ func (v *Vault) Sync(ctx context.Context) error {
 		return ErrLocked
 	}
 	v.applySync(raw, now)
+	v.lastSyncTook = now.Sub(started)
 	v.online = true
 	v.offlineReason, v.offlineRetry = "", false
 	v.mu.Unlock()
@@ -628,6 +690,8 @@ func (v *Vault) DeleteFolder(ctx context.Context, id string) error {
 	return nil
 }
 
+// noteUnavailable 在写入因为连不上而失败后调用：转为离线并记下原因。写请求不自动重试
+// （可能已经到了服务器）；后台每隔一会儿会带着重试再同步，下一次写入之前也会先重连。
 func (v *Vault) noteUnavailable(err error) {
 	if isUnavailable(err) {
 		v.mu.Lock()

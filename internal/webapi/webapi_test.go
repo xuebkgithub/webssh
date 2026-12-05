@@ -251,6 +251,38 @@ func TestEndToEnd(t *testing.T) {
 	send(t, ws, "again\n")
 	readUntil(t, ws, "echo:again")
 
+	// 连接情况：数据流里定时有 stats 帧，带累计字节数、速率和到主机的往返时间；会话列表里也有。
+	var stats map[string]any
+	deadline := time.Now().Add(10 * time.Second)
+	for stats == nil || stats["rttMs"] == nil {
+		if time.Now().After(deadline) {
+			t.Fatalf("没有等到带往返时间的 stats 帧，最后一帧: %v", stats)
+		}
+		rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		typ, data, err := ws.Read(rctx)
+		cancel()
+		if err != nil {
+			t.Fatalf("等 stats 帧时连接结束: %v", err)
+		}
+		var m map[string]any
+		if typ == websocket.MessageText && json.Unmarshal(data, &m) == nil && m["t"] == "stats" {
+			stats = m
+		}
+	}
+	if in, out := stats["bytesIn"].(float64), stats["bytesOut"].(float64); in != float64(len("hello\nagain\n")) || out <= 0 {
+		t.Fatalf("累计字节数不对: %v", stats)
+	}
+	if stats["rttMs"].(float64) <= 0 || stats["tunnelMs"] != nil || stats["via"] != "" || stats["reconnects"] != float64(0) || stats["since"] == nil {
+		t.Fatalf("直连会话的 stats 帧不对: %v", stats)
+	}
+	if _, ok := stats["down"].(float64); !ok {
+		t.Fatalf("stats 帧里应当有速率: %v", stats)
+	}
+	listed := h.must("GET", "/sessions", nil)["sessions"].([]any)[0].(map[string]any)
+	if listed["rttMs"] == nil || listed["bytesIn"] != stats["bytesIn"] {
+		t.Fatalf("会话列表里的连接情况不对: %v", listed)
+	}
+
 	// A13 的一半：保险库锁定（模拟自动锁定）后，已开的终端继续可用，新连接要求主密码。
 	h.api.v().Lock()
 	send(t, ws, "after-lock\n")

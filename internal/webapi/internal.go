@@ -316,6 +316,8 @@ type holderLink struct {
 	fileHC  *http.Client
 	uploads map[string]time.Time
 	busy    atomic.Bool // 会话进程说它有传输任务在跑
+	// rtt 是会话进程量到的、到目标主机的往返时间（纳秒）；没有量过为 0。
+	rtt atomic.Int64
 	// proto 是这个会话进程的接口版本：旧版本留下的进程不认得后来加的消息。
 	proto atomic.Int32
 	// peerMu 让"再连一台主机、登记成任务的来源"这一串消息一次只走一趟。
@@ -460,6 +462,8 @@ func (l *holderLink) readLoop(ctx context.Context, conn *websocket.Conn) {
 			l.mu.Unlock()
 		case "busy":
 			l.busy.Store(m.OK)
+		case "stats":
+			l.rtt.Store(m.RTTUs * int64(time.Microsecond))
 		case "notice":
 			// 会话进程报告的提示（续传中的断线等），转给附着着的浏览器。
 			if sess, err := l.s.sessions.Get(l.id); err == nil {
@@ -563,6 +567,9 @@ func (l *holderLink) Write(p []byte) (int, error) {
 }
 
 // Resize 实现 session.Terminal。
+// RTT 是会话进程量到的、到目标主机的往返时间。实现 session.RTTer。
+func (l *holderLink) RTT() time.Duration { return time.Duration(l.rtt.Load()) }
+
 func (l *holderLink) Resize(cols, rows int) error {
 	return l.send(ipc.Msg{T: "resize", Cols: cols, Rows: rows})
 }

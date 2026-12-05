@@ -1,4 +1,5 @@
-// Package config 管理 Agent 本机的配置文件。里面没有任何凭据。
+// Package config 管理 Agent 本机的配置文件。里面没有保险库和主机的任何凭据；唯一可能出现
+// 密码的是更新代理的地址（UpdateProxy）。
 package config
 
 import (
@@ -34,6 +35,54 @@ type Config struct {
 	RemoteShell bool `json:"remoteShell,omitempty"`
 	// UpdateURL 是更新源；为空用默认的 GitHub Releases 地址。
 	UpdateURL string `json:"updateUrl,omitempty"`
+	// UpdateMirrors 是连不上 GitHub 时用的加速前缀，例如 "https://gh-proxy.com/"，按顺序尝试，
+	// 都不行再直连。UpdateProxy 是下载更新用的 HTTP 或 SOCKS5 代理，可以带用户名和密码：
+	// 这是配置文件里唯一可能有密码的地方，文件权限是 0600。两项都只用于更新。
+	UpdateMirrors []string `json:"updateMirrors,omitempty"`
+	UpdateProxy   string   `json:"updateProxy,omitempty"`
+
+	// 访问 Vaultwarden 的几个参数。没写的用 VaultDefaults 里的值；读的时候用 Vault()。
+	VaultConnectSeconds int `json:"vaultConnectSeconds,omitempty"` // 建立连接加 TLS 握手的超时，每个地址单独计
+	VaultTimeoutSeconds int `json:"vaultTimeoutSeconds,omitempty"` // 单次请求的超时
+	// VaultRetries 是同步连不上时再试几次。0 是有意义的值（不重试），所以用指针区分"没写"。
+	VaultRetries      *int `json:"vaultRetries,omitempty"`
+	VaultSyncMinutes  int  `json:"vaultSyncMinutes,omitempty"`  // 定时同步的间隔
+	VaultRetrySeconds int  `json:"vaultRetrySeconds,omitempty"` // 离线后多久再试一次
+}
+
+// VaultSettings 是补上默认值之后的保险库参数。
+type VaultSettings struct {
+	ConnectSeconds, TimeoutSeconds, Retries, SyncMinutes, RetrySeconds int
+}
+
+// VaultDefaults 是保险库参数的默认值。
+var VaultDefaults = VaultSettings{ConnectSeconds: 8, TimeoutSeconds: 30, Retries: 2, SyncMinutes: 5, RetrySeconds: 30}
+
+// VaultLimits 是各个保险库参数允许的范围，下标 0 是下限，1 是上限。
+var VaultLimits = struct{ Connect, Timeout, Retries, Sync, Retry [2]int }{
+	Connect: [2]int{3, 60}, Timeout: [2]int{5, 300}, Retries: [2]int{0, 5}, Sync: [2]int{1, 1440}, Retry: [2]int{10, 600},
+}
+
+// Vault 返回保险库的参数，没写的或超出范围的用默认值。
+func (c Config) Vault() VaultSettings {
+	pick := func(v int, lim [2]int, def int) int {
+		if v < lim[0] || v > lim[1] {
+			return def
+		}
+		return v
+	}
+	d, l := VaultDefaults, VaultLimits
+	out := VaultSettings{
+		ConnectSeconds: pick(c.VaultConnectSeconds, l.Connect, d.ConnectSeconds),
+		TimeoutSeconds: pick(c.VaultTimeoutSeconds, l.Timeout, d.TimeoutSeconds),
+		Retries:        d.Retries,
+		SyncMinutes:    pick(c.VaultSyncMinutes, l.Sync, d.SyncMinutes),
+		RetrySeconds:   pick(c.VaultRetrySeconds, l.Retry, d.RetrySeconds),
+	}
+	if c.VaultRetries != nil {
+		out.Retries = pick(*c.VaultRetries, l.Retries, d.Retries)
+	}
+	return out
 }
 
 // Configured 报告是否已完成首次配置。

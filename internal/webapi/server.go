@@ -89,6 +89,11 @@ type Server struct {
 	paths     *pathCache
 	caps      capsCache // 各节点允许的可选功能
 	relay     relayState
+	// peers 是 tailnet 设备列表的短时缓存，见 peersCached。
+	peersMu sync.Mutex
+	peers   map[string]tsnode.Peer
+	peersAt time.Time
+	diag    diagState
 	// dialDirect 是直连拨号，测试里替换它来模拟“连不上”或“同一地址上是另一台主机”。
 	dialDirect func(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error)
 	// fromThisMachine 判断请求是否来自本机的浏览器，测试里替换它来模拟局域网访问。
@@ -222,6 +227,16 @@ func (s *Server) openVault() {
 		ServerURL: c.ServerURL, Email: c.Email, CachePath: s.cfg.Path("vault-cache.json"),
 		DeviceID: c.DeviceID, DeviceName: "WebSSH Agent (" + host + ")",
 	})
+	// 每次请求时现读，设置里改了不用重启。
+	s.vault.SetTuning(func() vault.Tuning {
+		vs := s.cfg.Get().Vault()
+		t := vault.Tuning{Connect: time.Duration(vs.ConnectSeconds) * time.Second,
+			Request: time.Duration(vs.TimeoutSeconds) * time.Second, Retries: vs.Retries}
+		if t.Retries == 0 {
+			t.Retries = -1 // Tuning 里 0 表示用默认值，负数才是不重试
+		}
+		return t
+	})
 }
 
 func (s *Server) v() *vault.Vault {
@@ -239,11 +254,11 @@ func (s *Server) touch() {
 // background 负责空闲自动锁定和定时同步。
 func (s *Server) background() {
 	lockTick := time.NewTicker(20 * time.Second)
-	syncTick := time.NewTicker(5 * time.Minute)
-	retryTick := time.NewTicker(30 * time.Second)
+	// 同步和重试的间隔可以在设置里改，所以不用固定间隔的定时器：每几秒看一次到没到时间。
+	syncTick := time.NewTicker(5 * time.Second)
 	defer lockTick.Stop()
 	defer syncTick.Stop()
-	defer retryTick.Stop()
+	lastTry := time.Now()
 	for {
 		select {
 		case <-s.stop:
@@ -260,20 +275,22 @@ func (s *Server) background() {
 				s.authLog.Info("空闲超时，保险库已自动锁定", "idleMinutes", mins)
 			}
 		case <-syncTick.C:
-			if v := s.v(); v != nil && v.Status().Unlocked {
-				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			v := s.v()
+			if v == nil {
+				continue
+			}
+			st, vs := v.Status(), s.cfg.Get().Vault()
+			due := time.Since(lastTry) >= time.Duration(vs.SyncMinutes)*time.Minute
+			// 因为连不上而离线时不等到下一次定时同步：一次失败不该让界面只读那么久。
+			// 服务器明确拒绝（两步验证、限流）的不在这里重试，免得反复撞登录接口。
+			if !st.Online && st.OfflineRetry && time.Since(lastTry) >= time.Duration(vs.RetrySeconds)*time.Second {
+				due = true
+			}
+			if st.Unlocked && due {
+				ctx, cancel := context.WithTimeout(context.Background(), v.SyncBudget())
 				s.syncAndFlush(ctx, v)
 				cancel()
-			}
-		case <-retryTick.C:
-			// 因为连不上而离线时不等 5 分钟：一次超时不该让界面只读那么久。
-			// 服务器明确拒绝（两步验证、限流）的不在这里重试，免得反复撞登录接口。
-			if v := s.v(); v != nil {
-				if st := v.Status(); st.Unlocked && !st.Online && st.OfflineRetry {
-					ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-					s.syncAndFlush(ctx, v)
-					cancel()
-				}
+				lastTry = time.Now()
 			}
 		}
 	}
@@ -285,7 +302,19 @@ func (s *Server) syncAndFlush(ctx context.Context, v *vault.Vault) error {
 	wasOnline := v.Status().Online
 	if err := v.Sync(ctx); err != nil {
 		st := v.Status()
-		s.vaultLog.Warn("同步保险库失败", "err", err, "took", time.Since(started), "online", st.Online, "reason", st.OfflineReason)
+		attrs := []any{"err", err, "took", time.Since(started), "online", st.Online, "reason", st.OfflineReason}
+		// 卡在哪一步、试过哪些地址、一共试了几次：连不上的时候靠这几项判断是哪里的问题。
+		if stage := vault.Stage(err); stage != "" {
+			attrs = append(attrs, "stage", stage)
+		}
+		if tried := vault.Tried(err); len(tried) > 0 {
+			attrs = append(attrs, "tried", strings.Join(tried, ","))
+		}
+		var se *vault.SyncError
+		if errors.As(err, &se) {
+			attrs = append(attrs, "attempts", se.Attempts)
+		}
+		s.vaultLog.Warn("同步保险库失败", attrs...)
 		return err
 	}
 	if !wasOnline {
@@ -356,6 +385,10 @@ func (s *Server) routes() *http.ServeMux {
 	api("POST /nodes/enroll", true, s.handleEnrollNode)
 	api("DELETE /nodes/{id}", true, s.handleDeleteNode)
 	api("GET /tailnet", true, s.handleGetTailnet)
+	api("GET /diag", true, s.handleDiag)
+	api("POST /diag/vault", true, s.handleDiagVault)
+	api("POST /diag/relay", true, s.handleDiagRelay)
+	api("POST /diag/ping", true, s.handleDiagPing)
 	api("GET /tailnet/diag", true, s.handleTailnetDiag)
 	api("POST /tailnet/ping", true, s.handleTailnetPing)
 	api("GET /logs", true, s.handleGetLogs)
@@ -372,6 +405,7 @@ func (s *Server) routes() *http.ServeMux {
 	api("POST /update/check", true, s.handleUpdateCheck)
 	api("POST /update/cancel", true, s.handleUpdateCancel)
 	api("POST /update/apply", true, s.handleUpdateApply)
+	api("POST /update/test", true, s.handleUpdateTest)
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, &apiError{Status: http.StatusNotFound, Code: "NOT_FOUND", Message: "接口不存在"})
 	})
@@ -582,7 +616,8 @@ func (s *Server) toAPIError(err error) *apiError {
 		return &apiError{Status: http.StatusBadGateway, Code: "VAULT_ERROR", Message: "Vaultwarden 返回错误: " + ve.Message}
 	}
 	var ue *url.Error
-	if errors.As(err, &ue) {
+	var be *vault.BodyError
+	if errors.As(err, &ue) || errors.As(err, &be) {
 		return &apiError{Status: http.StatusServiceUnavailable, Code: "VAULT_UNREACHABLE", Message: "连不上 Vaultwarden"}
 	}
 	s.log.Error("未归类的错误", "err", err)

@@ -235,6 +235,12 @@ func run(dataDir string, logs *logx.Store, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	// 更新源、加速前缀和代理每次检查时现读，设置里改了不用重启。
+	upd.Source = func() string { return cfg.Get().UpdateURL }
+	upd.Net = func() update.Net {
+		c := cfg.Get()
+		return update.Net{Mirrors: c.UpdateMirrors, Proxy: c.UpdateProxy}
+	}
 	// 上次更新后的新版本反复起不来时，这里会换回上一版并重启，不再往下执行。
 	if err := upd.Startup(); err != nil {
 		log.Error("处理未完成的更新失败", "err", err)

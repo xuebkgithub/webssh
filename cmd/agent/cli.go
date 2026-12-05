@@ -25,6 +25,7 @@ import (
 	"github.com/xuebkgithub/webssh/internal/config"
 	"github.com/xuebkgithub/webssh/internal/ipc"
 	"github.com/xuebkgithub/webssh/internal/service"
+	"github.com/xuebkgithub/webssh/internal/update"
 )
 
 // 管理用的子命令：经数据目录里的内部套接字和运行中的 Agent 通信。
@@ -64,7 +65,7 @@ func init() {
 		{"cp", "[-r] [-f|-n] <源>... <目的目录>", "在机器之间复制文件，源和目的都写成 [<机器>:]<路径>", cmdCp},
 		{"logs", "[-f] [-files] [-n 条数] [-level 级别] [-component 模块] [-machine 机器]", "查看日志，-f 持续跟随，-files 看文件操作日志", cmdLogs},
 		{"update", "status | check | apply", "检查、安装更新", cmdUpdate},
-		{"diag", "", "网络诊断：NAT 类型、中继、到各节点的路径", cmdDiag},
+		{"diag", "", "网络诊断：到 Vaultwarden、到 Relay 或 Tailscale 的情况、到各节点的路径", cmdDiag},
 		{"ping", "<节点名称、ID 或地址>", "探测到一个节点的路径和延迟", cmdPing},
 	}
 }
@@ -617,6 +618,14 @@ var configKeys = []configKey{
 	{"local-shell", "localShell", "bool", "本机终端"},
 	{"local-shell-lan", "localShellLan", "bool", "允许局域网设备使用本机终端"},
 	{"remote-shell", "remoteShell", "bool", "允许其他 Agent 打开本机终端和文件"},
+	{"vault-connect-timeout", "vaultConnectSeconds", "int", "连 Vaultwarden 时每个地址等多少秒（3 到 60）"},
+	{"vault-timeout", "vaultTimeoutSeconds", "int", "Vaultwarden 单次请求的超时秒数（5 到 300）"},
+	{"vault-retries", "vaultRetries", "int", "同步连不上时再试几次（0 到 5）"},
+	{"vault-sync-interval", "vaultSyncMinutes", "int", "每隔多少分钟同步一次保险库（1 到 1440）"},
+	{"vault-retry-interval", "vaultRetrySeconds", "int", "保险库离线后每隔多少秒再试（10 到 600）"},
+	{"update-url", "updateUrl", "string", "更新源，留空（写 \"\"）用默认的 GitHub Releases"},
+	{"update-mirrors", "updateMirrors", "list", "连不上 GitHub 时的加速前缀，多个用逗号分隔，例如 https://gh-proxy.com/"},
+	{"update-proxy", "updateProxy", "string", "下载更新用的代理，例如 socks5://127.0.0.1:1080"},
 }
 
 func cmdConfig(c *cli, args []string) error {
@@ -665,9 +674,20 @@ func cmdConfig(c *cli, args []string) error {
 			}
 			var val any
 			var err error
-			if k.kind == "bool" {
+			switch k.kind {
+			case "bool":
 				val, err = parseBool(args[2])
-			} else {
+			case "string":
+				val = args[2]
+			case "list":
+				items := []string{}
+				for _, it := range strings.Split(args[2], ",") {
+					if it = strings.TrimSpace(it); it != "" {
+						items = append(items, it)
+					}
+				}
+				val = items
+			default:
 				val, err = strconv.Atoi(args[2])
 			}
 			if err != nil {
@@ -716,6 +736,20 @@ func valueText(v any) string {
 		return strconv.FormatFloat(x, 'f', -1, 64)
 	case nil:
 		return "off"
+	case string:
+		if x == "" {
+			return "（没有设置）"
+		}
+		return x
+	case []any:
+		if len(x) == 0 {
+			return "（没有设置）"
+		}
+		parts := make([]string, len(x))
+		for i, it := range x {
+			parts[i] = fmt.Sprint(it)
+		}
+		return strings.Join(parts, ",")
 	}
 	return fmt.Sprint(v)
 }
@@ -729,6 +763,20 @@ func readConfigFile(dataDir string) (obj, error) {
 	var m obj
 	if err := json.Unmarshal(b, &m); err != nil {
 		return nil, err
+	}
+	// 保险库的几个参数没写时文件里没有，补上实际生效的默认值。
+	var cfg config.Config
+	if json.Unmarshal(b, &cfg) == nil {
+		vs := cfg.Vault()
+		m["vaultConnectSeconds"], m["vaultTimeoutSeconds"], m["vaultRetries"] = vs.ConnectSeconds, vs.TimeoutSeconds, vs.Retries
+		m["vaultSyncMinutes"], m["vaultRetrySeconds"] = vs.SyncMinutes, vs.RetrySeconds
+		// 和设置接口一样，代理地址里的密码不显示。
+		m["updateUrl"], m["updateProxy"] = cfg.UpdateURL, update.RedactProxy(cfg.UpdateProxy)
+		mirrors := make([]any, len(cfg.UpdateMirrors))
+		for i, x := range cfg.UpdateMirrors {
+			mirrors[i] = x
+		}
+		m["updateMirrors"] = mirrors
 	}
 	return m, nil
 }
@@ -1069,33 +1117,94 @@ func (c *cli) followUpdate(restarts bool) error {
 
 // ---- diag / ping ----
 
+// probeLine 把一次分段探测写成一行。
+func probeLine(p obj) string {
+	if p == nil {
+		return "没有探测"
+	}
+	line := str(p, "verdict")
+	if truthy(p, "ok") {
+		line += fmt.Sprintf("（解析 %d，连接 %d，握手 %d，首字节 %d 毫秒", num(p, "dnsMs"), num(p, "connectMs"), num(p, "tlsMs"), num(p, "firstByteMs"))
+		if truthy(p, "proxied") {
+			line += "，经代理"
+		}
+		line += "）"
+	}
+	return line
+}
+
+// cmdDiag 现探测一次 Vaultwarden（用 Relay 时还有 Relay），再输出诊断页的全部内容。
 func cmdDiag(c *cli, _ []string) error {
-	var out obj
-	if err := c.call("GET", "/tailnet/diag", nil, &out); err != nil {
+	var out, tmp obj
+	if err := c.call("GET", "/diag", nil, &out); err != nil {
+		return err
+	}
+	relayMode := str(out, "transport") == "relay"
+	// 探测失败不影响其余内容的输出：结果已经记在诊断里了。
+	c.call("POST", "/diag/vault", obj{}, &tmp)
+	if relayMode && truthy(sub(out, "relay"), "configured") {
+		c.call("POST", "/diag/relay", obj{}, &tmp)
+	}
+	if err := c.call("GET", "/diag", nil, &out); err != nil {
 		return err
 	}
 	if c.emit(out) {
 		return nil
 	}
 	tw := c.table()
-	fmt.Fprintf(tw, "Tailscale\t%s\n", tailnetLine(sub(out, "status")))
-	if d := sub(out, "diag"); d != nil {
-		nat := map[string]string{"easy": "容易打洞", "hard": "对称型，难打洞"}[str(d, "nat")]
-		fmt.Fprintf(tw, "NAT\t%s\n", nat)
-		fmt.Fprintf(tw, "UDP / IPv4 / IPv6\t%s / %s / %s\n", yesNo(truthy(d, "udp")), yesNo(truthy(d, "ipv4")), yesNo(truthy(d, "ipv6")))
-		fmt.Fprintf(tw, "公网地址\t%s %s\n", str(d, "publicV4"), str(d, "publicV6"))
-		fmt.Fprintf(tw, "最近的中继\t%s\n", str(d, "derp"))
-		fmt.Fprintf(tw, "探测时间\t%s\n", localTime(str(d, "checked")))
+	v := sub(out, "vault")
+	fmt.Fprintf(tw, "Vaultwarden\t%s\n", str(v, "url"))
+	fmt.Fprintf(tw, "  探测\t%s\n", probeLine(sub(v, "probe")))
+	switch {
+	case !truthy(v, "unlocked"):
+		fmt.Fprintln(tw, "  保险库\t已锁定")
+	case truthy(v, "online"):
+		fmt.Fprintf(tw, "  保险库\t在线，上次同步 %s，用了 %d 毫秒\n", localTime(str(v, "lastSync")), num(v, "lastSyncMs"))
+	default:
+		fmt.Fprintf(tw, "  保险库\t离线只读。%s\n", str(v, "offlineReason"))
+	}
+	if relayMode {
+		rl := sub(out, "relay")
+		fmt.Fprintf(tw, "传输方式\t自建 Relay %s\n", str(rl, "url"))
+		if !truthy(rl, "configured") {
+			fmt.Fprintln(tw, "  Relay\t还没有配置")
+		} else {
+			p := sub(rl, "probe")
+			fmt.Fprintf(tw, "  探测\t%s\n", probeLine(p))
+			if str(p, "version") != "" {
+				fmt.Fprintf(tw, "  版本\t%s，协议 %s，在线节点 %s 个\n", str(p, "version"), str(p, "proto"), str(p, "nodesOnline"))
+			}
+			ws := map[string]string{"ok": "能过", "failed": "HTTP 正常但出口节点的控制连接连不上，检查 Relay 前面的反向代理有没有放行 WebSocket", "unknown": "还不知道，探测一个节点（webssh-agent ping）就知道了"}[str(rl, "websocket")]
+			fmt.Fprintf(tw, "  WebSocket\t%s\n", ws)
+			if ex := sub(rl, "exit"); ex != nil {
+				line := "不在线 " + str(ex, "error")
+				if truthy(ex, "connected") {
+					line = "在线，隧道 " + str(ex, "tunnels") + " 条"
+				}
+				fmt.Fprintf(tw, "  本机出口节点\t%s，%s\n", str(ex, "name"), line)
+			}
+		}
 	} else {
-		fmt.Fprintln(tw, "网络探测\t还没有结果")
+		tn := sub(out, "tailnet")
+		fmt.Fprintf(tw, "传输方式\tTailscale，%s\n", tailnetLine(sub(tn, "status")))
+		if d := sub(tn, "diag"); d != nil {
+			nat := map[string]string{"easy": "容易打洞", "hard": "对称型，难打洞"}[str(d, "nat")]
+			fmt.Fprintf(tw, "  NAT\t%s\n", nat)
+			fmt.Fprintf(tw, "  UDP / IPv4 / IPv6\t%s / %s / %s\n", yesNo(truthy(d, "udp")), yesNo(truthy(d, "ipv4")), yesNo(truthy(d, "ipv6")))
+			fmt.Fprintf(tw, "  公网地址\t%s %s\n", str(d, "publicV4"), str(d, "publicV6"))
+			fmt.Fprintf(tw, "  最近的中继\t%s\n", str(d, "derp"))
+			fmt.Fprintf(tw, "  探测时间\t%s\n", localTime(str(d, "checked")))
+		} else {
+			fmt.Fprintln(tw, "  网络探测\t还没有结果")
+		}
 	}
 	tw.Flush()
 	if nodes := list(out, "nodes"); len(nodes) > 0 {
 		fmt.Fprintln(c.out)
 		tw = c.table()
-		fmt.Fprintln(tw, "节点\t地址\t在线\t路径\t对端")
+		fmt.Fprintln(tw, "节点\t地址\t在线\t路径\t对端\t说明")
 		for _, n := range nodes {
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", str(n, "name"), str(n, "addr"), yesNo(truthy(n, "online")), str(n, "path"), str(n, "endpoint"))
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", str(n, "name"), str(n, "addr"), yesNo(truthy(n, "online")), str(n, "path"), str(n, "endpoint"), str(n, "note"))
 		}
 		tw.Flush()
 	}
@@ -1107,24 +1216,43 @@ func cmdPing(c *cli, args []string) error {
 		return usageError("写法是 ping <节点名称、ID 或地址>")
 	}
 	var diag obj
-	if err := c.call("GET", "/tailnet/diag", nil, &diag); err != nil {
+	if err := c.call("GET", "/diag", nil, &diag); err != nil {
 		return err
 	}
-	addr := ""
+	var target obj
 	for _, n := range list(diag, "nodes") {
-		if args[0] == str(n, "name") || args[0] == str(n, "id") || args[0] == str(n, "addr") {
-			addr = str(n, "addr")
+		if args[0] == str(n, "name") || args[0] == str(n, "id") || (str(n, "addr") != "" && args[0] == str(n, "addr")) {
+			target = n
 		}
 	}
-	if addr == "" {
+	if target == nil {
 		return fmt.Errorf("没有这个节点：%s。用 webssh-agent diag 看有哪些", args[0])
 	}
 	var res obj
-	if err := c.call("POST", "/tailnet/ping", obj{"addr": addr}, &res); err != nil {
+	if err := c.call("POST", "/diag/ping", obj{"id": str(target, "id"), "addr": str(target, "addr")}, &res); err != nil {
 		return err
 	}
-	if !c.emit(res) {
-		fmt.Fprintf(c.out, "%s：路径 %s %s，延迟 %s 毫秒\n", addr, str(res, "path"), str(res, "endpoint"), str(res, "latencyMs"))
+	if c.emit(res) {
+		return nil
 	}
+	line := str(target, "name") + "：路径 " + str(res, "path")
+	if ep := str(res, "endpoint"); ep != "" {
+		line += " " + ep
+	}
+	if _, ok := res["latencyMs"]; ok {
+		line += fmt.Sprintf("，延迟 %d 毫秒", num(res, "latencyMs"))
+	}
+	if _, ok := res["tunnelMs"]; ok {
+		line += fmt.Sprintf("；隧道往返 %d 毫秒", num(res, "tunnelMs"))
+		if truthy(res, "reused") {
+			line += "（用的是已有的隧道）"
+		} else {
+			line += fmt.Sprintf("（隧道是新建的，用了 %d 毫秒）", num(res, "setupMs"))
+		}
+	}
+	if te := str(res, "tunnelError"); te != "" {
+		line += "；网络通，但隧道没建成：" + te
+	}
+	fmt.Fprintln(c.out, line)
 	return nil
 }

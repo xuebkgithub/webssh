@@ -190,6 +190,24 @@ type RelayStatus struct {
 	Nodes   []NodeStatus `json:"nodes"`
 }
 
+// NodesRequest 构造查询 Relay 版本和在线节点的请求，网络诊断用它来量各阶段的耗时。
+func (c RelayConfig) NodesRequest(ctx context.Context) (*http.Request, error) {
+	if !c.Configured() {
+		return nil, ErrNotConfigured
+	}
+	target, err := c.endpoint("/v1/nodes", nil)
+	if err != nil {
+		return nil, err
+	}
+	target = strings.Replace(strings.Replace(target, "wss://", "https://", 1), "ws://", "http://", 1)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header = c.header("")
+	return req, nil
+}
+
 // QueryRelay 查询 Relay 的版本和在线节点。
 func QueryRelay(ctx context.Context, c RelayConfig) (*RelayStatus, error) {
 	if !c.Configured() {
@@ -244,11 +262,13 @@ func pipeConns(a, b io.ReadWriteCloser) {
 	<-done
 }
 
-// keepalive 每 30 秒发一次 SSH keepalive，失败就关闭连接。replyTimeout 大于 0 时，
+// keepalive 定时发 SSH keepalive，失败就关闭连接。replyTimeout 大于 0 时，
 // 这么久等不到应答也关闭：会话能续传的隧道宁可早点断开重建，也不要卡在一条
 // 已经不通的连接上。
-func keepalive(conn ssh.Conn, stop <-chan struct{}, replyTimeout time.Duration) {
-	t := time.NewTicker(30 * time.Second)
+//
+// every 是间隔；onRTT 非空时，每次收到应答就把往返时间告诉它。
+func keepalive(conn ssh.Conn, stop <-chan struct{}, replyTimeout, every time.Duration, onRTT func(time.Duration)) {
+	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
 		select {
@@ -259,6 +279,7 @@ func keepalive(conn ssh.Conn, stop <-chan struct{}, replyTimeout time.Duration) 
 			if replyTimeout > 0 {
 				timer = time.AfterFunc(replyTimeout, func() { conn.Close() })
 			}
+			sent := time.Now()
 			_, _, err := conn.SendRequest("keepalive@webssh", true, nil)
 			if timer != nil {
 				timer.Stop()
@@ -266,6 +287,9 @@ func keepalive(conn ssh.Conn, stop <-chan struct{}, replyTimeout time.Duration) 
 			if err != nil {
 				conn.Close()
 				return
+			}
+			if onRTT != nil {
+				onRTT(time.Since(sent))
 			}
 		}
 	}

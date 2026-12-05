@@ -4,6 +4,7 @@ import { NButton, NSwitch } from 'naive-ui'
 import { ArrowDownToLine, ArrowRight, Ban, Check, ChevronDown, ChevronUp, Copy, Minimize2, RotateCcw } from '@lucide/vue'
 import { api, ApiError, type UpdateInfo, type UpdatePhase } from '../api'
 import { useConfirm } from '../ui'
+import UpdateNetPane from './UpdateNetPane.vue'
 import { adoptUpdate, updateInfo, updateLogs, updateOffline, updateRunning, updateTask, watchUpdate } from '../updateTask'
 
 // 更新页面：上面是版本和任务状态，中间是进度，下面是 Agent 的执行日志。
@@ -18,6 +19,11 @@ const task = updateTask
 const running = updateRunning
 const busy = ref(false)
 const error = ref('')
+
+// 下载方式（加速前缀、代理）配没配。更新失败又什么都没配时，提示一下可以去配。
+const netConfigured = ref(true)
+const netPane = ref<HTMLElement>()
+const failed = computed(() => !running.value && (task.value?.state === 'failed' || !!info.value?.error))
 
 let unwatch = () => {}
 onMounted(() => (unwatch = watchUpdate()))
@@ -280,6 +286,10 @@ async function copyLogs() {
     </div>
     <p v-if="error" class="callout error" role="alert">{{ error }}</p>
     <p v-if="!running && info?.error && task?.state !== 'failed'" class="callout warn">上次检查失败：{{ info.error }}</p>
+    <p v-if="failed && !netConfigured" class="callout">
+      如果是连不上 GitHub，可以
+      <a href="#" @click.prevent="netPane?.scrollIntoView({ behavior: 'smooth' })">在下面的"下载方式"里配置加速前缀或代理</a>。
+    </p>
     <p v-if="info?.rolledBack" class="callout warn">上次更新到 {{ info.rolledBack }} 后无法启动，已自动回滚。这个版本不会再安装。</p>
 
     <!-- 日志 -->
@@ -314,6 +324,10 @@ async function copyLogs() {
         <p class="hint">每 6 小时检查一次。没有终端会话时自动安装并重启；有会话时只下载，等你点"安装并重启"。</p>
       </div>
       <NSwitch :value="autoUpdate" :disabled="autoUpdate === undefined" @update:value="(v: boolean) => emit('update:autoUpdate', v)" />
+    </div>
+
+    <div ref="netPane">
+      <UpdateNetPane @configured="(v) => (netConfigured = v)" />
     </div>
   </div>
 </template>

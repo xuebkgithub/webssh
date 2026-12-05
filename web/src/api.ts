@@ -88,23 +88,92 @@ export interface TailnetDiag {
   derp?: string
   regions: { code: string; name: string; latencyMs: number }[]
 }
-export interface DiagNode {
+export interface PingResult {
+  path?: string
+  endpoint?: string
+  latencyMs?: number
+  // 经隧道发一次保活请求的往返时间：本机到出口节点，含途经的 Relay 或 Tailscale。
+  tunnelMs?: number
+  // 用的是已有的隧道；否则是为这次探测新建的，setupMs 是建立它用的时间。
+  reused?: boolean
+  setupMs?: number
+  // Tailscale 通但隧道没建成时的原因。
+  tunnelError?: string
+}
+// 经某个来源读一次版本清单并验签的结果。
+export interface UpdateTestResult {
+  ok: boolean
+  source: string
+  version?: string
+  ms: number
+  error?: string
+}
+// 终端数据流里的 stats 帧：这个会话的连接情况，Agent 每 2 秒发一次。
+export interface ConnStats {
+  // 经 Tailscale 时 Agent 之间的路径，其余为空。
+  via: string
+  // 本机到目标主机的往返时间（毫秒），含途经的出口节点；量不了或还没量过时没有。
+  rttMs?: number
+  // 本机到出口节点这一段；直连和本机终端没有。
+  tunnelMs?: number
+  // 最近 2 秒的平均速率，字节每秒。up 是发往主机，down 是从主机收到。
+  up: number
+  down: number
+  bytesIn: number
+  bytesOut: number
+  // 会话建立的时间。
+  since: string
+  // 连接中断后自己接上的次数。
+  reconnects: number
+}
+// 一次分段探测：各阶段的耗时（毫秒）和一句结论。
+export interface Probe {
+  url: string
+  checked: string
+  ok: boolean
+  status?: number
+  stage?: string
+  error?: string
+  dnsMs: number
+  connectMs: number
+  tlsMs: number
+  firstByteMs: number
+  totalMs: number
+  addr?: string
+  proxied?: boolean
+  certExpires?: string
+  verdict: string
+  kind: 'ok' | 'warn' | 'error'
+}
+export interface RelayProbe extends Probe {
+  version?: string
+  latest?: string
+  proto?: number
+  nodesOnline: number
+}
+export interface DiagPeer {
   id?: string
   name: string
-  addr: string
+  addr?: string
   online: boolean
   path?: string
   endpoint?: string
+  note?: string
 }
-export interface DiagReport {
-  status: TailnetStatus
-  diag: TailnetDiag | null
-  nodes: DiagNode[]
-}
-export interface PingResult {
-  path: string
-  endpoint?: string
-  latencyMs: number
+// 网络诊断页的全部内容。tailnet 和 relay 只有当前传输方式对应的那一个。
+export interface Diag {
+  transport: Transport
+  vault: { url: string; unlocked: boolean; online: boolean; offlineReason?: string; lastSync?: string; lastSyncMs?: number; probe: Probe | null }
+  tailnet?: { status: TailnetStatus; diag: TailnetDiag | null }
+  relay?: {
+    configured: boolean
+    url?: string
+    headers: number
+    probe: RelayProbe | null
+    websocket: 'ok' | 'failed' | 'unknown'
+    exit?: { name: string; connected: boolean; tunnels: number; error?: string }
+  }
+  nodes: DiagPeer[]
 }
 
 export interface RelaySummary {
@@ -170,6 +239,8 @@ export interface Status {
   email?: string
   serverUrl?: string
   lastSync?: string
+  // 最近一次成功的同步用了多少毫秒。
+  lastSyncMs?: number
   // 保险库离线（只读）时的原因。
   offlineReason?: string
   sessions?: number
@@ -329,6 +400,16 @@ export interface Settings {
   localShellLan: boolean
   // 允许本账号的其他 Agent 打开这台机器的终端。
   remoteShell: boolean
+  // 更新的下载方式。updateProxy 里的密码是打过码的（***），原样交回去表示没改。
+  updateUrl: string
+  updateMirrors: string[]
+  updateProxy: string
+  // 访问 Vaultwarden 的几个参数。
+  vaultConnectSeconds: number
+  vaultTimeoutSeconds: number
+  vaultRetries: number
+  vaultSyncMinutes: number
+  vaultRetrySeconds: number
   // 本机在局域网里的 IPv4 地址。
   lanAddrs?: string[]
   // 本机终端的两个开关只能在 Agent 所在机器自己的浏览器里改。
@@ -399,8 +480,11 @@ export const api = {
   tailnet: () => call<TailnetStatus>('GET', '/tailnet'),
   joinTailnet: () => call<TailnetStatus>('POST', '/tailnet/join'),
   leaveTailnet: () => call<TailnetStatus>('POST', '/tailnet/leave'),
-  tailnetDiag: () => call<DiagReport>('GET', '/tailnet/diag'),
-  tailnetPing: (addr: string) => call<PingResult>('POST', '/tailnet/ping', { addr }),
+  updateTest: (mirror: string, proxy: string) => call<UpdateTestResult>('POST', '/update/test', { mirror, proxy }),
+  diag: () => call<Diag>('GET', '/diag'),
+  diagVault: () => call<Probe>('POST', '/diag/vault'),
+  diagRelay: () => call<RelayProbe>('POST', '/diag/relay'),
+  diagPing: (n: { id?: string; addr?: string }) => call<PingResult>('POST', '/diag/ping', { id: n.id ?? '', addr: n.addr ?? '' }),
   // after 是已经拿到的最大序号，只取它之后的。
   // source 为 files 时取文件操作日志（另一个文件，序号各算各的）。
   logs: (after = 0, source = '') => call<LogBatch>('GET', `/logs?after=${after}${source ? `&source=${source}` : ''}`),

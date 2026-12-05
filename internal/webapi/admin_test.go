@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 
+	"github.com/xuebkgithub/webssh/internal/config"
 	"github.com/xuebkgithub/webssh/internal/ipc"
 	"github.com/xuebkgithub/webssh/internal/vault/vaulttest"
 )
@@ -75,6 +78,50 @@ func TestAdminInterface(t *testing.T) {
 	if code, st = admin(token, "PUT", "/settings", map[string]any{"remoteShell": true}); code != http.StatusOK || st["remoteShell"] != true {
 		t.Fatalf("改开关: %d %v", code, st)
 	}
+	// 保险库的参数：没设置时是默认值；能改；0 次重试是有效的值；超出范围被拒绝且不改动。
+	if st["vaultTimeoutSeconds"] != float64(30) || st["vaultRetries"] != float64(2) || st["vaultSyncMinutes"] != float64(5) ||
+		st["vaultConnectSeconds"] != float64(8) || st["vaultRetrySeconds"] != float64(30) {
+		t.Fatalf("保险库参数的默认值不对: %v", st)
+	}
+	if code, st = admin(token, "PUT", "/settings", map[string]any{"vaultTimeoutSeconds": 60, "vaultRetries": 0}); code != http.StatusOK ||
+		st["vaultTimeoutSeconds"] != float64(60) || st["vaultRetries"] != float64(0) {
+		t.Fatalf("改保险库参数: %d %v", code, st)
+	}
+	for field, bad := range map[string]int{"vaultConnectSeconds": 2, "vaultTimeoutSeconds": 301, "vaultRetries": 6, "vaultSyncMinutes": 0, "vaultRetrySeconds": 5} {
+		if code, out := admin(token, "PUT", "/settings", map[string]any{field: bad}); code != http.StatusBadRequest {
+			t.Fatalf("%s=%d 应被拒绝，得到 %d %v", field, bad, code, out)
+		}
+	}
+	if _, st = admin(token, "GET", "/settings", nil); st["vaultTimeoutSeconds"] != float64(60) || st["vaultSyncMinutes"] != float64(5) {
+		t.Fatalf("被拒绝的修改不该生效: %v", st)
+	}
+	// 更新的下载方式：前缀补上斜杠、去重；代理的密码读不出来；打过码的地址交回来不算修改。
+	if code, st = admin(token, "PUT", "/settings", map[string]any{
+		"updateMirrors": []string{"https://gh-proxy.com", " https://gh-proxy.com/ ", ""}, "updateProxy": "socks5://me:s3cret@127.0.0.1:1080"}); code != http.StatusOK ||
+		fmt.Sprint(st["updateMirrors"]) != "[https://gh-proxy.com/]" || st["updateProxy"] != "socks5://me:***@127.0.0.1:1080" {
+		t.Fatalf("改下载方式: %d %v", code, st)
+	}
+	if code, st = admin(token, "PUT", "/settings", map[string]any{"updateProxy": "socks5://me:***@127.0.0.1:1080"}); code != http.StatusOK || h.api.cfg.Get().UpdateProxy != "socks5://me:s3cret@127.0.0.1:1080" {
+		t.Fatalf("打过码的地址交回来不该覆盖密码: %d %v %q", code, st, h.api.cfg.Get().UpdateProxy)
+	}
+	for field, bad := range map[string]any{"updateMirrors": []string{"http://insecure.example/"}, "updateProxy": "ftp://x:21", "updateUrl": "not a url"} {
+		if code, out := admin(token, "PUT", "/settings", map[string]any{field: bad}); code != http.StatusBadRequest {
+			t.Fatalf("%s=%v 应被拒绝，得到 %d %v", field, bad, code, out)
+		}
+	}
+	if code, st = admin(token, "PUT", "/settings", map[string]any{"updateMirrors": []string{}, "updateProxy": ""}); code != http.StatusOK ||
+		fmt.Sprint(st["updateMirrors"]) != "[]" || st["updateProxy"] != "" {
+		t.Fatalf("清空下载方式: %d %v", code, st)
+	}
+	// 测试一个来源：更新源不是 GitHub 时前缀不起作用，直接说明。
+	h.api.cfg.Update(func(c *config.Config) error { c.UpdateURL = "http://127.0.0.1:1"; return nil })
+	if code, out := admin(token, "POST", "/update/test", map[string]any{"mirror": "https://gh-proxy.com/"}); code != http.StatusOK || out["ok"] != false || !strings.Contains(fmt.Sprint(out["error"]), "不是 GitHub") {
+		t.Fatalf("测试来源: %d %v", code, out)
+	}
+	if code, out := admin(token, "POST", "/update/test", map[string]any{}); code != http.StatusOK || out["ok"] != false || out["source"] != "直连" {
+		t.Fatalf("测试直连一个不通的更新源: %d %v", code, out)
+	}
+	h.api.cfg.Update(func(c *config.Config) error { c.UpdateURL = ""; return nil })
 	if code, _ = admin(token, "POST", "/setup", map[string]any{"serverUrl": base, "email": email}); code != http.StatusOK {
 		t.Fatalf("setup: %d", code)
 	}

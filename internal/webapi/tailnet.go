@@ -109,6 +109,67 @@ type sessionView struct {
 	// Via 只在经 Tailscale 时有值："p2p"、"derp:<区域>" 或 "peer-relay"。
 	// 路径会变（刚连上时常是 DERP，随后升级为直连），所以每次列出时现查。
 	Via string `json:"via,omitempty"`
+	connStats
+}
+
+// connStats 是一个会话的连接情况，会话列表和终端数据流里的 stats 帧都用它。
+type connStats struct {
+	// RTTMs 是本机到目标主机的往返时间（毫秒），含途经的出口节点；量不了或还没量过时没有。
+	RTTMs *float64 `json:"rttMs,omitempty"`
+	// TunnelMs 是本机到出口节点这一段的往返时间；直连和本机终端没有。
+	TunnelMs *float64 `json:"tunnelMs,omitempty"`
+	BytesIn  int64    `json:"bytesIn"`  // 累计发往主机
+	BytesOut int64    `json:"bytesOut"` // 累计从主机收到
+	// Reconnects 是连接中断后自己接上的次数。
+	Reconnects int `json:"reconnects"`
+}
+
+func durMs(d time.Duration) *float64 {
+	if d <= 0 {
+		return nil
+	}
+	v := float64(d.Microseconds()) / 1000
+	return &v
+}
+
+// connStatsOf 汇总一个会话的连接情况。
+func (s *Server) connStatsOf(sess *session.Session, info session.Info) connStats {
+	st := sess.Stats()
+	out := connStats{RTTMs: durMs(st.RTT), BytesIn: st.BytesIn, BytesOut: st.BytesOut, Reconnects: st.Interruptions}
+	if info.Path != "" && info.Path != "direct" && info.Path != pathLocal {
+		out.TunnelMs = durMs(s.dialer.RTT(info.Path))
+		if info.Kind == "remote" && out.RTTMs == nil {
+			// 另一台 Agent 的终端：目标就是那台 Agent，隧道这一段就是全程。
+			out.RTTMs = out.TunnelMs
+		}
+	}
+	return out
+}
+
+// peersCached 返回 tailnet 里的设备。几个终端同时在看时，3 秒内只查一次。
+func (s *Server) peersCached(ctx context.Context) map[string]tsnode.Peer {
+	s.peersMu.Lock()
+	defer s.peersMu.Unlock()
+	if time.Since(s.peersAt) > 3*time.Second {
+		peers, _ := s.tailnet.Peers(ctx)
+		if peers == nil {
+			peers = map[string]tsnode.Peer{}
+		}
+		s.peers, s.peersAt = peers, time.Now()
+	}
+	return s.peers
+}
+
+// viaOf 返回一个经 Tailscale 的会话此刻走的路径，其余的返回空。
+func (s *Server) viaOf(ctx context.Context, info session.Info) string {
+	if info.Transport != node.TransportTailscale || info.Exited {
+		return ""
+	}
+	addr, ok := s.tailAddrs.Load(info.Path)
+	if !ok {
+		return ""
+	}
+	return s.peersCached(ctx)[addr.(string)].Path
 }
 
 func (s *Server) sessionViews(r *http.Request) []sessionView {
@@ -135,23 +196,12 @@ func (s *Server) sessionViews(r *http.Request) []sessionView {
 		list = kept
 	}
 	out := make([]sessionView, len(list))
-	var peers map[string]tsnode.Peer
 	for i, info := range list {
 		out[i].Info = info
-		if info.Transport != node.TransportTailscale || info.Exited {
-			continue
+		out[i].Via = s.viaOf(ctx, info)
+		if sess, err := s.sessions.Get(info.ID); err == nil {
+			out[i].connStats = s.connStatsOf(sess, info)
 		}
-		addr, ok := s.tailAddrs.Load(info.Path)
-		if !ok {
-			continue
-		}
-		if peers == nil {
-			peers, _ = s.tailnet.Peers(ctx)
-			if peers == nil {
-				peers = map[string]tsnode.Peer{}
-			}
-		}
-		out[i].Via = peers[addr.(string)].Path
 	}
 	return out
 }

@@ -376,6 +376,9 @@ func (h *holder) serve(ctx context.Context, conn *websocket.Conn) (done bool) {
 	if !push(replay) {
 		return wasClosed()
 	}
+	statsTick := time.NewTicker(2 * time.Second)
+	defer statsTick.Stop()
+	var lastRTT time.Duration
 	for {
 		select {
 		case <-ctx.Done():
@@ -422,6 +425,16 @@ func (h *holder) serve(ctx context.Context, conn *websocket.Conn) (done bool) {
 		case <-h.busyCh:
 			if l.send(ipc.Msg{T: "busy", OK: h.busy.Load()}) != nil {
 				return wasClosed()
+			}
+		case <-statsTick.C:
+			// 延迟变了才说。旧版本的主进程不认得这条消息，会忽略。
+			if cur, _ := h.state(); cur != nil {
+				if rtt := cur.Stats().RTT; rtt > 0 && rtt != lastRTT {
+					lastRTT = rtt
+					if l.send(ipc.Msg{T: "stats", RTTUs: rtt.Microseconds()}) != nil {
+						return wasClosed()
+					}
+				}
 			}
 		case ev := <-sub.C:
 			switch {

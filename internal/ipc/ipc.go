@@ -206,6 +206,8 @@ type Msg struct {
 	Meta      *session.Meta `json:"meta,omitempty"`
 	CreatedAt time.Time     `json:"createdAt,omitzero"`
 	Total     int64         `json:"total,omitempty"`
+	// stats：会话进程量到的、到目标主机的往返时间（微秒）。旧版本的会话进程不发这条消息。
+	RTTUs int64 `json:"rttUs,omitempty"`
 
 	OK        bool   `json:"ok,omitempty"`
 	Presented string `json:"presented,omitempty"`

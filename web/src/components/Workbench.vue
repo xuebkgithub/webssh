@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, h, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch, type Component, type Ref } from 'vue'
-import { NButton, NDropdown, NInput, NModal, NScrollbar, useMessage, type DropdownOption, type InputInst } from 'naive-ui'
+import { NButton, NDropdown, NInput, NModal, NPopover, NScrollbar, useMessage, type DropdownOption, type InputInst } from 'naive-ui'
 import {
   ChevronRight,
   CircleArrowUp,
@@ -24,7 +24,7 @@ import {
   Trash,
   X,
 } from '@lucide/vue'
-import { api, ApiError, type Asset, type ConnectStep, type Folder, type NodeInfo, type PathChoice, type RemoteTerminal, type Status } from '../api'
+import { api, type ConnStats, ApiError, type Asset, type ConnectStep, type Folder, type NodeInfo, type PathChoice, type RemoteTerminal, type Status } from '../api'
 import { useConfirm } from '../ui'
 import { noticeUpdate, resetUpdate, setUpdateAuthLost, updateOffline, updateTask } from '../updateTask'
 import AppLogo from './AppLogo.vue'
@@ -403,6 +403,95 @@ async function refreshVia() {
   }
 }
 let viaTimer = 0
+
+// ---- 终端的连接情况 ----
+// 每个终端的数据流里，Agent 每 2 秒发来一帧 stats。状态栏显示当前标签的那一份。
+// 约定见 docs/网络诊断与连接状态方案.md 第 4 节。
+interface TabNet {
+  last: ConnStats
+  at: number // 收到最近一帧的时间
+  rttMax: number
+  upPeak: number
+  downPeak: number
+  // 路径变化的记录，最近的在后，最多留 8 条。
+  vias: { at: number; via: string }[]
+}
+const nets = reactive<Record<string, TabNet>>({})
+function onNet(t: Tab, s: ConnStats) {
+  let n = nets[t.id]
+  if (!n) n = nets[t.id] = { last: s, at: 0, rttMax: 0, upPeak: 0, downPeak: 0, vias: [] }
+  n.last = s
+  n.at = Date.now()
+  n.rttMax = Math.max(n.rttMax, s.rttMs ?? 0)
+  n.upPeak = Math.max(n.upPeak, s.up)
+  n.downPeak = Math.max(n.downPeak, s.down)
+  if (s.via && n.vias[n.vias.length - 1]?.via !== s.via) {
+    n.vias.push({ at: Date.now(), via: s.via })
+    if (n.vias.length > 8) n.vias.shift()
+  }
+  // 标签上的路径文字跟着这里走，不用等下一次轮询。
+  if (t.transport === 'tailscale') t.via = s.via
+}
+watch(
+  () => tabs.value.map((t) => t.id).join(),
+  () => {
+    const live = new Set(tabs.value.map((t) => t.id))
+    for (const id of Object.keys(nets)) if (!live.has(id)) delete nets[id]
+  },
+)
+
+const fmtMs = (v: number) => (v >= 1000 ? `${(v / 1000).toFixed(1)} s` : `${v < 10 ? v.toFixed(1) : Math.round(v)} ms`)
+function fmtBytes(v: number) {
+  if (v < 1024) return `${Math.round(v)} B`
+  if (v < 1024 * 1024) return `${(v / 1024).toFixed(v < 10240 ? 1 : 0)} KB`
+  if (v < 1024 ** 3) return `${(v / 1024 / 1024).toFixed(1)} MB`
+  return `${(v / 1024 ** 3).toFixed(2)} GB`
+}
+const fmtRate = (v: number) => `${fmtBytes(v)}/s`
+function fmtDuration(ms: number) {
+  const s = Math.max(0, Math.floor(ms / 1000))
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  if (h) return `${h} 小时 ${m} 分`
+  if (m) return `${m} 分 ${s % 60} 秒`
+  return `${s} 秒`
+}
+function viaText(via: string) {
+  if (via === 'p2p') return 'P2P'
+  if (via === 'peer-relay') return '节点中继'
+  if (via.startsWith('derp:')) return `DERP(${via.slice(5)})`
+  return via
+}
+const clock = (at: number) => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+
+// 每秒走一下，"已连接多久"和"数据是不是过时了"靠它更新。
+const nowTick = ref(Date.now())
+const nowTimer = window.setInterval(() => (nowTick.value = Date.now()), 1000)
+onBeforeUnmount(() => window.clearInterval(nowTimer))
+
+// 状态栏上的连接情况：只有当前标签是开着的终端时才有。本机终端没有网络，只显示流量。
+const activeNet = computed(() => {
+  const t = tabs.value.find((t) => t.id === activeTab.value)
+  if (!t || t.kind === FILES || t.state !== 'open') return null
+  const n = nets[t.id]
+  if (!n) return null
+  const s = n.last
+  const local = t.path === LOCAL
+  const viaNode = !local && t.path !== 'direct'
+  // 10 秒没有新的一帧（Agent 连不上、页面刚从后台回来）：数字不可信，标出来。
+  const stale = nowTick.value - n.at > 10_000
+  let level: 'ok' | 'warn' | 'bad' | '' = ''
+  if (s.rttMs != null) level = s.rttMs >= 300 ? 'bad' : s.rttMs >= 100 ? 'warn' : 'ok'
+  // 出口节点到主机这一段是两个测量值相减，不是直接量的；两次测量不同时，差可能略小于 0。
+  const far = viaNode && t.kind !== 'remote' && s.rttMs != null && s.tunnelMs != null ? Math.max(0, s.rttMs - s.tunnelMs) : null
+  const nodeName = t.pathName || nodes.value.find((x) => x.id === t.path)?.name || t.path
+  let route = '本机'
+  if (!local) {
+    const hop = viaNode ? ` → ${nodeName}${t.transport === 'relay' ? '（经 Relay）' : s.via ? `（${viaText(s.via)}）` : ''}` : ''
+    route = t.kind === 'remote' ? `本机${hop}` : `本机${hop} → ${t.title}`
+  }
+  return { tab: t, n, s, local, viaNode, stale, level, far, nodeName, route, label: pathLabel(t), elapsed: fmtDuration(nowTick.value - new Date(s.since).getTime()) }
+})
 
 let lateLoads: number[] = []
 onMounted(() => {
@@ -1166,6 +1255,7 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
             :session-id="t.id"
             :active="t.id === activeTab"
             @state="(s, d, abnormal) => onPaneState(t, s, d, abnormal)"
+            @net="(s) => onNet(t, s)"
           >
             <template #banner-actions>
               <template v-if="t.state === 'exited' || t.state === 'lost'">
@@ -1203,6 +1293,70 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
           <span class="dot warn" />{{ syncing ? '正在重连…' : '保险库离线（只读）· 点此重试' }}
         </a>
         <span class="item">上次同步 {{ lastSync }}</span>
+        <NPopover v-if="activeNet" trigger="click" placement="top-start" :show-arrow="false" style="padding: 0">
+          <template #trigger>
+            <a href="#" class="item net" :class="{ stale: activeNet.stale }" title="这个终端的连接情况，点开看详情" @click.prevent>
+              <span v-if="activeNet.level" class="dot" :class="activeNet.level" />
+              <span class="net-path">{{ activeNet.label }}</span>
+              <span v-if="activeNet.s.rttMs != null" class="num" :class="activeNet.level">{{ fmtMs(activeNet.s.rttMs) }}</span>
+              <span class="num net-rate">↑ {{ fmtRate(activeNet.s.up) }}</span>
+              <span class="num net-rate">↓ {{ fmtRate(activeNet.s.down) }}</span>
+            </a>
+          </template>
+          <div class="net-pop">
+            <div class="net-title">{{ activeNet.tab.title }} 的连接情况</div>
+            <p v-if="activeNet.stale" class="callout warn">有一会儿没有收到 Agent 的数据了，下面是最后一次的数字。</p>
+            <dl>
+              <dt>路径</dt>
+              <dd>{{ activeNet.route }}</dd>
+              <template v-if="!activeNet.local">
+                <dt>延迟</dt>
+                <dd>
+                  <template v-if="activeNet.s.rttMs != null">
+                    到{{ activeNet.tab.kind === 'remote' ? '那台 Agent' : '主机' }}
+                    <span class="num" :class="activeNet.level">{{ fmtMs(activeNet.s.rttMs) }}</span>
+                    <span class="muted">（最大 {{ fmtMs(activeNet.n.rttMax) }}）</span>
+                  </template>
+                  <span v-else class="muted">还没有量到，连上后几秒内会有</span>
+                  <template v-if="activeNet.viaNode && activeNet.tab.kind !== 'remote' && activeNet.s.tunnelMs != null">
+                    <br />本机 ↔ {{ activeNet.nodeName }} <span class="num">{{ fmtMs(activeNet.s.tunnelMs) }}</span>
+                    <template v-if="activeNet.far != null">
+                      <br />{{ activeNet.nodeName }} ↔ 主机 约 <span class="num">{{ fmtMs(activeNet.far) }}</span>
+                    </template>
+                  </template>
+                </dd>
+              </template>
+              <dt>速率</dt>
+              <dd>
+                <span class="num">↑ {{ fmtRate(activeNet.s.up) }}</span>
+                <span class="num"> ↓ {{ fmtRate(activeNet.s.down) }}</span>
+                <span class="muted">（最高 ↑ {{ fmtRate(activeNet.n.upPeak) }} ↓ {{ fmtRate(activeNet.n.downPeak) }}）</span>
+              </dd>
+              <dt>累计</dt>
+              <dd>
+                <span class="num">发送 {{ fmtBytes(activeNet.s.bytesIn) }}，接收 {{ fmtBytes(activeNet.s.bytesOut) }}</span>
+              </dd>
+              <dt>时长</dt>
+              <dd>已连接 {{ activeNet.elapsed }}</dd>
+              <template v-if="!activeNet.local">
+                <dt>连接质量</dt>
+                <dd>
+                  {{ activeNet.s.reconnects ? `中断后自己接上 ${activeNet.s.reconnects} 次` : '没有中断过' }}
+                  <template v-if="activeNet.n.vias.length > 1">
+                    <br />路径变化：
+                    <span v-for="(v, i) in activeNet.n.vias" :key="v.at" class="num">
+                      <template v-if="i"> → </template>{{ clock(v.at) }} {{ viaText(v.via) }}
+                    </span>
+                  </template>
+                </dd>
+              </template>
+            </dl>
+            <p class="hint">
+              延迟用 SSH 连接自己的保活请求来量，每 10 秒一次，不在主机上执行任何命令。<template v-if="activeNet.far != null">出口节点到主机这一段是两个数相减算出来的。</template>
+              <a v-if="!activeNet.local" href="#" @click.prevent="settingsSection = 'diag'">打开网络诊断</a>
+            </p>
+          </div>
+        </NPopover>
         <a v-if="relayHint" href="#" class="item" :title="relayHint.title" @click.prevent="settingsSection = 'nodes'">
           <span class="dot" :class="relayHint.cls" />{{ relayHint.text }}
         </a>
@@ -1493,6 +1647,24 @@ kbd {
 .statusbar .ok { color: var(--ok); font-size: inherit; }
 .statusbar .lan { color: var(--warn); }
 .statusbar .email { overflow: hidden; text-overflow: ellipsis; }
+.statusbar .net { gap: 8px; }
+.statusbar .net.stale { opacity: 0.55; }
+.statusbar .num { font-variant-numeric: tabular-nums; }
+.statusbar .num.warn { color: var(--warn); }
+.statusbar .num.bad { color: var(--danger); }
+.statusbar .dot.bad { background: var(--danger); }
+.bench.narrow .statusbar .net-rate { display: none; }
+.net-pop { width: 340px; max-width: 80vw; padding: 12px 14px; font-size: 13px; }
+.net-pop .net-title { font-weight: 600; margin-bottom: 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.net-pop dl { display: grid; grid-template-columns: 64px 1fr; gap: 8px 12px; margin: 0; }
+.net-pop dt { color: var(--muted); }
+.net-pop dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.net-pop .num { font-variant-numeric: tabular-nums; }
+.net-pop .num.warn { color: var(--warn); }
+.net-pop .num.bad { color: var(--danger); }
+.net-pop .muted { color: var(--muted); }
+.net-pop .hint { margin: 10px 0 0; }
+.net-pop .callout { margin: 0 0 8px; }
 
 /* 对话框里的零件 */
 .fp { padding: 12px 14px; border-radius: var(--radius); background: var(--hover); font-size: 13px; user-select: all; }

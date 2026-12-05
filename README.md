@@ -2,7 +2,7 @@
 
 个人使用的 Web SSH 工作台：在自己的电脑上装一个 Agent，用浏览器打开终端，连接保存在自建 Vaultwarden 里的主机。
 
-功能都已写完，macOS、Linux、Windows 上都实测过，两台不同网络的机器经 Tailscale 互连也已验收。当前版本 v0.7.0。还没验收的事项见[开发计划](docs/开发计划.md)最后一节。
+功能都已写完，macOS、Linux、Windows 上都实测过，两台不同网络的机器经 Tailscale 互连也已验收。当前版本 v0.8.0。还没验收的事项见[开发计划](docs/开发计划.md)最后一节。
 
 ## 它能做什么
 
@@ -25,7 +25,7 @@
 | Agent | 一个可执行文件，装在自己的电脑上。提供浏览器界面，执行 SSH，同时可以充当出口节点。SSH 永远由 Agent 执行，凭据不会到浏览器 |
 | Vaultwarden | 用户自建，为 WebSSH 单独开一个账号。Agent 自己实现了 Bitwarden 客户端协议的一个子集 |
 | Agent 之间的连接 | 默认走内嵌的 Tailscale，两台 Agent 优先直连，不用另装 Tailscale 客户端。上面再跑一层 Agent 之间的 SSH，对端身份只由这一层校验 |
-| Relay Server（可选） | 自建的备用传输，Docker 部署，经 Cloudflare Tunnel 对外。默认不用，延迟比 Tailscale 高 |
+| Relay Server（可选） | 自建的备用传输，Docker 部署，经 Cloudflare Tunnel 对外；Linux 上也可以用 `webssh-relay install` 装成系统服务。默认不用，延迟比 Tailscale 高 |
 
 ## 安装和使用
 
@@ -108,7 +108,7 @@ docker run -d --name webssh-dev-vaultwarden -p 127.0.0.1:18480:80 \
 | 目录 | 内容 |
 |---|---|
 | `cmd/agent` | Agent 入口：主进程、`session` 子命令（会话进程）、`install` / `uninstall`、管理用的子命令（`cli.go`） |
-| `cmd/relay` | Relay 入口：读 `relay.toml`、健康检查、新版本提示、管理接口和管理命令（`admin.go`） |
+| `cmd/relay` | Relay 入口：读 `relay.toml`、健康检查、新版本提示、管理接口和管理命令（`admin.go`）、装成系统服务（`service.go`） |
 | `cmd/release` | 发布工具：生成密钥、生成并签名版本清单 |
 | `cmd/vaultcheck` | 阶段 0 的验证工具，对 `dev.env` 里的账号做登录、读写和离线检查 |
 | `internal/vault` | Bitwarden 客户端、加解密、本地密文缓存 |
@@ -140,8 +140,9 @@ docker run -d --name webssh-dev-vaultwarden -p 127.0.0.1:18480:80 \
 | [Tailscale 接入方案](docs/Tailscale接入方案.md) | Agent 间传输改为内嵌 Tailscale（D18 到 D23）、后台的准备工作、验收项 |
 | [日志、会话持久化与终端方案](docs/日志与会话持久化方案.md) | 日志与网络诊断、会话进程、续传、本机终端与远程终端（D24 到 D38） |
 | [命令行与文件管理方案](docs/命令行与文件管理方案.md) | 管理用的子命令、文件管理（SFTP）、按机器查日志（D39 到 D52）。Agent 和 Relay 的命令行、文件管理、传输任务、本机磁盘、其他 Agent 的磁盘和主机之间互传、命令行的 `ls` 和 `cp` 都已实现（v0.7.0） |
+| [网络诊断与连接状态方案](docs/网络诊断与连接状态方案.md) | 按传输方式的网络诊断、终端的连接状态、保险库同步的超时与重试、更新的加速前缀和代理（D53 到 D63），都已实现（v0.8.0） |
 | [接口与协议](docs/接口与协议.md) | Bitwarden 子集、条目字段、本地接口、终端数据流、Relay 协议、Agent 间隧道、内部接口、续传协议、远程终端的帧 |
-| [部署与更新](docs/部署与更新.md) | Relay 的 Docker 部署、Agent 安装、发布流程、自动更新 |
+| [部署与更新](docs/部署与更新.md) | Relay 的 Docker 部署和系统服务安装、Agent 安装、发布流程、自动更新 |
 | [开发计划](docs/开发计划.md) | 各阶段的任务、验收结果、已知风险，最后一节是还没做和还没验收的事项 |
 | [阶段 0 验证记录](docs/阶段0-验证记录.md) | Vaultwarden 接入的实测结果和需要留意的风险 |
 | [v0.1 技术设计方案](docs/历史/v0.1-技术设计方案.md) | 最初的讨论稿，已被取代 |

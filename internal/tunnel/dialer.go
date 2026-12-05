@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -62,6 +63,23 @@ type clientTunnel struct {
 	stop     chan struct{}
 	open     int
 	lastUsed time.Time
+	// rtt 是最近一次保活或探测的往返时间（纳秒），没有量过为 0。
+	rtt atomic.Int64
+}
+
+// clientKeepalive 是发起端隧道的保活间隔。
+var clientKeepalive = 10 * time.Second
+
+// RTT 返回到指定节点的隧道最近一次量到的往返时间：本机到出口节点，含途经的 Relay 或
+// Tailscale。没有隧道或还没量过时返回 0。
+func (d *Dialer) RTT(nodeID string) time.Duration {
+	d.mu.Lock()
+	t := d.tunnels[nodeID]
+	d.mu.Unlock()
+	if t == nil {
+		return 0
+	}
+	return time.Duration(t.rtt.Load())
 }
 
 var discard = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -202,6 +220,61 @@ func (d *Dialer) Caps(ctx context.Context, nodeID string) (Caps, error) {
 		return caps, nil
 	case <-ctx.Done():
 		return caps, ctx.Err()
+	}
+}
+
+// PingResult 是经隧道探测一个节点的结果。
+type PingResult struct {
+	// RTT 是隧道里一次保活请求的往返时间：本机到出口节点，含途经的 Relay 或 Tailscale。
+	RTT time.Duration
+	// Reused 表示用的是已有的隧道；否则是为这次探测新建的，Setup 是建立它用的时间。
+	Reused bool
+	Setup  time.Duration
+}
+
+// Ping 经隧道向指定的节点发一次保活请求，量往返时间。只为探测而建的隧道，探测完就关掉。
+func (d *Dialer) Ping(ctx context.Context, nodeID string) (PingResult, error) {
+	d.mu.Lock()
+	existed := d.tunnels[nodeID] != nil
+	d.mu.Unlock()
+	res := PingResult{Reused: existed}
+	started := time.Now()
+	t, err := d.tunnel(ctx, nodeID)
+	if err != nil {
+		return res, err
+	}
+	if !existed {
+		res.Setup = time.Since(started)
+	}
+	d.mu.Lock()
+	if !existed {
+		t.probe = true
+	}
+	d.mu.Unlock()
+	defer func() {
+		d.release(t)
+		d.mu.Lock()
+		idleProbe := t.probe && t.open <= 0
+		d.mu.Unlock()
+		if idleProbe {
+			d.drop(nodeID, t)
+		}
+	}()
+	done := make(chan error, 1)
+	sent := time.Now()
+	go func() {
+		_, _, err := t.client.SendRequest("keepalive@webssh", true, nil)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		res.RTT = time.Since(sent)
+		if err == nil {
+			t.rtt.Store(int64(res.RTT))
+		}
+		return res, err
+	case <-ctx.Done():
+		return res, ctx.Err()
 	}
 }
 
@@ -393,7 +466,8 @@ func (d *Dialer) tunnel(ctx context.Context, nodeID string) (*clientTunnel, erro
 	if proto >= 2 {
 		replyTimeout = keepaliveReply
 	}
-	go keepalive(conn, t.stop, replyTimeout)
+	// 发起端的保活比单纯探活要密：它量到的往返时间是界面上"本机到出口节点"的延迟。
+	go keepalive(conn, t.stop, replyTimeout, clientKeepalive, func(d time.Duration) { t.rtt.Store(int64(d)) })
 
 	d.mu.Lock()
 	if d.tunnels == nil {

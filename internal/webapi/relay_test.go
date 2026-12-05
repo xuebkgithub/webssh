@@ -141,6 +141,38 @@ func TestRelayEndToEnd(t *testing.T) {
 	if st["configured"] != true || st["connected"] != true || st["updateAvailable"] != true {
 		t.Fatalf("状态里的 Relay: %v", st)
 	}
+	// 网络诊断：用 Relay 时是到 Relay 的分段探测和经 Relay 到节点的探测。
+	dg := away.must("GET", "/diag", nil)
+	peers := dg["nodes"].([]any)
+	if dg["transport"] != "relay" || dg["tailnet"] != nil || len(peers) != 1 || peers[0].(map[string]any)["online"] != true || peers[0].(map[string]any)["path"] != "relay" {
+		t.Fatalf("诊断: %v", dg)
+	}
+	if rl := dg["relay"].(map[string]any); rl["configured"] != true || rl["websocket"] != "unknown" || rl["probe"] != nil || strings.Contains(fmt.Sprint(dg), token) {
+		t.Fatalf("还没探测过时的 Relay 部分: %v", rl)
+	}
+	if rp := away.must("POST", "/diag/relay", nil); rp["kind"] != "ok" || rp["version"] != "0.1.0" || rp["nodesOnline"] != float64(1) || rp["ok"] != true {
+		t.Fatalf("探测 Relay: %v", rp)
+	}
+	pg := away.must("POST", "/diag/ping", map[string]any{"id": nodeID})
+	if ms, _ := pg["tunnelMs"].(float64); ms <= 0 || pg["reused"] != false || pg["path"] != "relay" {
+		t.Fatalf("探测节点: %v", pg)
+	}
+	away.expect("POST", "/diag/ping", map[string]any{"id": "n-000000000000"}, 400, "BAD_REQUEST")
+	dg = away.must("GET", "/diag", nil)
+	if rl := dg["relay"].(map[string]any); rl["websocket"] != "ok" || rl["probe"].(map[string]any)["kind"] != "ok" {
+		t.Fatalf("探测之后的 Relay 部分: %v", rl)
+	}
+	// 本机是出口节点时，控制连接在线就说明 WebSocket 能过。
+	if rl := home.must("GET", "/diag", nil)["relay"].(map[string]any); rl["websocket"] != "ok" || rl["exit"].(map[string]any)["connected"] != true {
+		t.Fatalf("出口节点上的 Relay 部分: %v", rl)
+	}
+	if vp := home.must("POST", "/diag/vault", nil); vp["ok"] != true || vp["kind"] != "ok" {
+		t.Fatalf("探测 Vaultwarden: %v", vp)
+	}
+	if vd := home.must("GET", "/diag", nil)["vault"].(map[string]any); vd["online"] != true || vd["probe"].(map[string]any)["ok"] != true {
+		t.Fatalf("诊断里的保险库: %v", vd)
+	}
+
 	if self := home.must("GET", "/nodes", nil)["nodes"].([]any)[0].(map[string]any); self["self"] != true {
 		t.Fatalf("home 应认出自己: %v", self)
 	}

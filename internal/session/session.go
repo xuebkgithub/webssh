@@ -106,19 +106,22 @@ type Session struct {
 	window  int64
 	log     *slog.Logger
 
-	mu         sync.Mutex
-	cond       *sync.Cond
-	meta       Meta
-	ring       []byte
-	ringPos    int   // 下一次写入的位置
-	total      int64 // 累计输出字节数
-	subs       map[*Subscriber]struct{}
-	exited     bool
-	exitCode   int
-	exitErr    string
-	notice     string
-	closed     bool
-	detachedAt time.Time
+	mu      sync.Mutex
+	cond    *sync.Cond
+	meta    Meta
+	ring    []byte
+	ringPos int   // 下一次写入的位置
+	total   int64 // 累计输出字节数
+	written int64 // 累计输入字节数
+	// interruptions 是提示出现过几次，也就是连接中断过几次。
+	interruptions int
+	subs          map[*Subscriber]struct{}
+	exited        bool
+	exitCode      int
+	exitErr       string
+	notice        string
+	closed        bool
+	detachedAt    time.Time
 }
 
 var discard = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -179,6 +182,10 @@ func (s *Session) SetNotice(text string) {
 		return
 	}
 	s.notice = text
+	if text != "" {
+		// 提示只在连接中断、正在重新接上时出现：出现一次算中断一次。
+		s.interruptions++
+	}
 	for sub := range s.subs {
 		s.sendLocked(sub, Event{Notice: &text})
 	}
@@ -376,12 +383,41 @@ func (sub *Subscriber) Detach() {
 func (s *Session) Write(p []byte) error {
 	s.mu.Lock()
 	dead := s.exited || s.closed
+	if !dead {
+		s.written += int64(len(p))
+	}
 	s.mu.Unlock()
 	if dead {
 		return ErrGone
 	}
 	_, err := s.term.Write(p)
 	return err
+}
+
+// RTTer 是能报告往返时间的终端：SSH 终端用保活请求量，主进程里的会话转述会话进程量到的。
+type RTTer interface {
+	RTT() time.Duration
+}
+
+// Stats 是会话的连接情况。
+type Stats struct {
+	BytesIn  int64 // 累计发往主机的字节数（键盘输入）
+	BytesOut int64 // 累计从主机收到的字节数
+	// RTT 是到主机的往返时间，含途经的出口节点；量不了（本机终端等）或还没量过时为 0。
+	RTT time.Duration
+	// Interruptions 是连接中断过几次（之后自己接上了）。
+	Interruptions int
+}
+
+// Stats 返回会话的连接情况。
+func (s *Session) Stats() Stats {
+	s.mu.Lock()
+	st := Stats{BytesIn: s.written, BytesOut: s.total, Interruptions: s.interruptions}
+	s.mu.Unlock()
+	if r, ok := s.term.(RTTer); ok {
+		st.RTT = r.RTT()
+	}
+	return st
 }
 
 // Resize 调整窗口尺寸，以最后一次为准。尺寸没变时先改成少一列再改回来，

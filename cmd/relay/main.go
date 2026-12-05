@@ -7,6 +7,8 @@
 //	webssh-relay token show      查看令牌
 //	webssh-relay token rotate    更换令牌，立即生效
 //	webssh-relay config check    检查配置，列出生效的值和来源
+//	webssh-relay install         装成 systemd 系统服务（见 service.go）
+//	webssh-relay uninstall       移除系统服务
 //	webssh-relay -version        显示版本
 //
 // 配置在 <数据目录>/relay.toml，环境变量 WEBSSH_RELAY_* 优先。
@@ -46,6 +48,9 @@ type settings struct {
 	IdleMinutes    int
 	TrustedProxy   bool
 	CheckUpdate    bool
+	// 检查新版本时用的加速前缀（逗号分隔，按顺序尝试，都不行再直连）和代理。
+	UpdateMirrors []string
+	UpdateProxy   string
 }
 
 func defaults() settings {
@@ -74,6 +79,22 @@ func (s *settings) apply(key, val string) error {
 		s.TrustedProxy, err = strconv.ParseBool(val)
 	case "check_update":
 		s.CheckUpdate, err = strconv.ParseBool(val)
+	case "update_mirrors":
+		s.UpdateMirrors = nil
+		for _, m := range strings.Split(val, ",") {
+			if m = strings.TrimSpace(m); m == "" {
+				continue
+			}
+			var norm string
+			if norm, err = update.NormalizeMirror(m); err != nil {
+				return fmt.Errorf("配置项 %s: %w", key, err)
+			}
+			s.UpdateMirrors = append(s.UpdateMirrors, norm)
+		}
+	case "update_proxy":
+		if s.UpdateProxy, err = update.NormalizeProxy(val); err != nil {
+			return fmt.Errorf("配置项 %s: %w", key, err)
+		}
 	default:
 		return fmt.Errorf("不认识的配置项 %q", key)
 	}
@@ -90,7 +111,7 @@ func newToken() string {
 }
 
 // settingKeys 是全部配置项，按显示顺序。
-var settingKeys = []string{"listen", "token", "max_connections", "max_connections_per_source", "idle_minutes", "trusted_proxy", "check_update"}
+var settingKeys = []string{"listen", "token", "max_connections", "max_connections_per_source", "idle_minutes", "trusted_proxy", "check_update", "update_mirrors", "update_proxy"}
 
 // 配置项的来源。
 const (
@@ -147,7 +168,9 @@ func loadFrom(dataDir string, create bool) (s settings, src map[string]string, c
 				"# 同时存在的隧道连接上限\nmax_connections = 64\n" +
 				"# 同一个来源地址同时存在的隧道连接上限，-1 表示不限\nmax_connections_per_source = 16\n" +
 				"# 一条隧道连接多少分钟没有数据就关闭\nidle_minutes = 10\n" +
-				"# 每 6 小时检查一次新版本，只提示不下载；关闭后不访问任何外部地址\ncheck_update = true\n"
+				"# 每 6 小时检查一次新版本，只提示不下载；关闭后不访问任何外部地址\ncheck_update = true\n" +
+				"# 连不上 GitHub 时：加速前缀（多个用逗号分隔，按顺序尝试，都不行再直连），或 HTTP、SOCKS5 代理\n" +
+				"# update_mirrors = \"https://gh-proxy.com/\"\n# update_proxy = \"socks5://127.0.0.1:1080\"\n"
 			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 				return s, src, false, err
 			}
@@ -198,13 +221,15 @@ func main() {
 		switch args[0] {
 		case "status", "token", "config", "help":
 			os.Exit(runCLI(args[0], args[1:]))
+		case "install", "uninstall":
+			os.Exit(runService(args[0], args[1:]))
 		case "healthcheck":
 			sub, args = args[0], args[1:]
 		}
 	}
 	fs := flag.NewFlagSet("webssh-relay", flag.ExitOnError)
 	fs.Usage = func() { printHelp(os.Stderr) }
-	dataDir := fs.String("data", cmp(os.Getenv("WEBSSH_RELAY_DATA"), "/data"), "数据目录，里面放 relay.toml")
+	dataDir := fs.String("data", defaultDataDir(), "数据目录，里面放 relay.toml")
 	showVersion := fs.Bool("version", false, "显示版本后退出")
 	fs.Parse(args)
 	if *showVersion {
@@ -250,13 +275,14 @@ func main() {
 			defer t.Stop()
 			for {
 				cctx, cancel := context.WithTimeout(ctx, time.Minute)
-				v, err := update.LatestVersion(cctx, os.Getenv("WEBSSH_RELAY_UPDATE_URL"), "webssh-relay/"+version)
+				v, err := update.LatestVersion(cctx, os.Getenv("WEBSSH_RELAY_UPDATE_URL"), "webssh-relay/"+version,
+					update.Net{Mirrors: s.UpdateMirrors, Proxy: s.UpdateProxy})
 				cancel()
 				if err != nil {
 					log.Warn("检查新版本失败", "err", err)
 				} else if update.Newer(v, version) {
 					if srv.Latest() != v {
-						log.Info("Relay 有新版本，执行 docker compose pull webssh && docker compose up -d webssh 升级", "current", version, "latest", v)
+						log.Info("Relay 有新版本。用 Docker 的执行 docker compose pull webssh && docker compose up -d webssh；装成系统服务的下载新程序后再运行一次 install", "current", version, "latest", v)
 					}
 					latest.Store(v)
 				}

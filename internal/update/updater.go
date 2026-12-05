@@ -57,7 +57,12 @@ type Updater struct {
 	BaseURL string // 更新源，下面有 manifest.json、manifest.json.sig 和各平台的程序文件
 	DataDir string
 	Pub     ed25519.PublicKey
-	HTTP    *http.Client
+	// HTTP 不为空时所有请求都用它（测试里用）；为空时按 Net 里的代理设置现建。
+	HTTP *http.Client
+	// Net 返回加速前缀和代理，每次检查、下载时读取；可为 nil。
+	Net func() Net
+	// Source 返回更新源，覆盖 BaseURL；可为 nil，返回空串时用 BaseURL。
+	Source func() string
 	// 以下三项在测试里替换。
 	ExePath  string
 	Restart  func(exe string) error
@@ -65,11 +70,13 @@ type Updater struct {
 	// RestartDelay 是装好之后到重启之前的停顿，让界面来得及取走最后几条日志。
 	RestartDelay time.Duration
 
-	mu      sync.Mutex
-	latest  *Manifest
-	staged  string // 已下载文件的路径
-	checked time.Time
-	lastErr string
+	mu     sync.Mutex
+	latest *Manifest
+	staged string // 已下载文件的路径
+	// goodSource 是上一次成功的来源，下一次先试它。
+	goodSource string
+	checked    time.Time
+	lastErr    string
 	// 以下是更新任务，见 task.go。
 	task       *Task
 	taskLoaded bool
@@ -91,7 +98,7 @@ func New(current, baseURL, dataDir string) (*Updater, error) {
 	}
 	u := &Updater{
 		Current: current, BaseURL: strings.TrimRight(baseURL, "/"), DataDir: dataDir,
-		HTTP: &http.Client{Timeout: 10 * time.Minute}, ExePath: exe, Restart: restart,
+		ExePath: exe, Restart: restart,
 		RestartDelay: time.Second,
 	}
 	u.SelfTest = func(ctx context.Context, exe, want string) error { return runSelfTest(ctx, exe, want, dataDir) }
@@ -136,34 +143,87 @@ func (u *Updater) infoLocked() Info {
 	return i
 }
 
+func (u *Updater) netSettings() Net {
+	if u.Net != nil {
+		return u.Net()
+	}
+	return Net{}
+}
+
+func (u *Updater) base() string {
+	if u.Source != nil {
+		if b := strings.TrimRight(strings.TrimSpace(u.Source()), "/"); b != "" {
+			return b
+		}
+	}
+	return u.BaseURL
+}
+
+func (u *Updater) client() (*http.Client, error) {
+	if u.HTTP != nil {
+		return u.HTTP, nil
+	}
+	return newClient(u.netSettings().Proxy)
+}
+
+func (u *Updater) userAgent() string { return "webssh-agent/" + u.Current }
+
+// sources 排出这一次要试的来源，上一次成功的那个排在最前面。
+func (u *Updater) sources() []source {
+	srcs := sourcesFor(u.base(), u.netSettings().Mirrors)
+	u.mu.Lock()
+	good := u.goodSource
+	u.mu.Unlock()
+	for i, s := range srcs {
+		if s.base == good && i > 0 {
+			srcs = append([]source{s}, append(srcs[:i:i], srcs[i+1:]...)...)
+			break
+		}
+	}
+	return srcs
+}
+
+func (u *Updater) noteGood(s source) {
+	u.mu.Lock()
+	u.goodSource = s.base
+	u.mu.Unlock()
+}
+
+// fetch 取一个小文件（清单、签名）。各个来源依次试，都不行才失败。
 func (u *Updater) fetch(ctx context.Context, name string, limit int64) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.BaseURL+"/"+name, nil)
+	client, err := u.client()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("update: %w", err)
 	}
-	req.Header.Set("User-Agent", "webssh-agent/"+u.Current)
-	resp, err := u.HTTP.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("update: 下载 %s 失败: %w", name, err)
+	srcs := u.sources()
+	var last error
+	for i, src := range srcs {
+		b, err := fetchSmall(ctx, client, src.base+"/"+name, u.userAgent(), limit)
+		if err == nil {
+			if src.label != "" && name == "manifest.json" {
+				u.logf(LevelInfo, "%s读到了版本清单", src.label)
+			}
+			u.noteGood(src)
+			return b, nil
+		}
+		last = err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if i+1 < len(srcs) {
+			u.logf(LevelWarn, "%s下载 %s 失败（%v），改为%s", src.label, name, err, srcs[i+1].label)
+		}
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("update: 下载 %s 失败: HTTP %d", name, resp.StatusCode)
-	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(b)) > limit {
-		return nil, fmt.Errorf("update: %s 超过大小上限", name)
-	}
-	return b, nil
+	return nil, fmt.Errorf("update: 下载 %s 失败: %w", name, last)
 }
 
 // Check 下载并校验版本清单。只有签名正确、版本更高、且不在坏版本名单里的才算可用。
 func (u *Updater) Check(ctx context.Context) (Info, error) {
 	u.setPhase(PhaseCheck, true)
-	u.logf(LevelInfo, "当前版本 %s，读取版本清单 %s/manifest.json", u.Current, u.BaseURL)
+	u.logf(LevelInfo, "当前版本 %s，读取版本清单 %s/manifest.json", u.Current, u.base())
+	if n := u.netSettings(); n.Proxy != "" && u.HTTP == nil {
+		u.logf(LevelInfo, "经代理 %s", RedactProxy(n.Proxy))
+	}
 	m, err := u.check(ctx)
 	if err == nil {
 		if Newer(m.Version, u.Current) {
@@ -234,7 +294,7 @@ func (u *Updater) Download(ctx context.Context) error {
 	u.setPhase(PhaseDownload, true)
 	u.setProgress(0, f.Size, 0)
 	u.logf(LevelInfo, "下载 %s（%s）", name, formatBytes(float64(f.Size)))
-	data, err := u.fetchFile(ctx, name, f.Size)
+	data, err := u.fetchFile(ctx, m.Version, name, f.Size)
 	if err != nil {
 		return u.fail(err)
 	}
@@ -260,51 +320,100 @@ func (u *Updater) Download(ctx context.Context) error {
 }
 
 // fetchFile 下载程序文件，边下边报告进度。size 是清单里写的大小，多一个字节都不收。
-func (u *Updater) fetchFile(ctx context.Context, name string, size int64) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.BaseURL+"/"+name, nil)
+// 中断了就带着已经下到的部分接着下：先在同一个来源上重试，再换下一个来源。各个来源给的
+// 应当是同一个文件，拼起来对不对由调用方用 SHA-256 核对。
+func (u *Updater) fetchFile(ctx context.Context, version, name string, size int64) ([]byte, error) {
+	client, err := u.client()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("update: %w", err)
 	}
-	req.Header.Set("User-Agent", "webssh-agent/"+u.Current)
-	resp, err := u.HTTP.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("update: 下载 %s 失败: %w", name, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("update: 下载 %s 失败: HTTP %d", name, resp.StatusCode)
-	}
+	srcs := u.sources()
 	data := make([]byte, 0, size)
-	chunk := make([]byte, 64<<10)
 	start := time.Now()
 	markT, markN, logT, speed := start, 0, start, 0.0
-	for {
-		n, err := resp.Body.Read(chunk)
-		data = append(data, chunk[:n]...)
-		if int64(len(data)) > size {
-			return nil, fmt.Errorf("update: %s 超过大小上限", name)
-		}
-		// 字节数每读一块就更新；速度按不短于 400 毫秒的窗口算，免得跳得太厉害。
-		now := time.Now()
-		window := now.Sub(markT) >= 400*time.Millisecond
-		if window {
-			speed = float64(len(data)-markN) / now.Sub(markT).Seconds()
-			markT, markN = now, len(data)
-		}
-		u.setProgress(int64(len(data)), size, speed)
-		if window {
-			if now.Sub(logT) >= 3*time.Second {
+	// 读一段响应体，接在 data 后面。
+	read := func(body io.Reader) error {
+		chunk := make([]byte, 64<<10)
+		for {
+			n, err := body.Read(chunk)
+			data = append(data, chunk[:n]...)
+			if int64(len(data)) > size {
+				return errTooBig
+			}
+			// 字节数每读一块就更新；速度按不短于 400 毫秒的窗口算，免得跳得太厉害。
+			now := time.Now()
+			window := now.Sub(markT) >= 400*time.Millisecond
+			if window {
+				speed = float64(len(data)-markN) / now.Sub(markT).Seconds()
+				markT, markN = now, len(data)
+			}
+			u.setProgress(int64(len(data)), size, speed)
+			if window && now.Sub(logT) >= 3*time.Second {
 				logT = now
 				u.logf(LevelInfo, "已下载 %s / %s（%d%%），%s/s", formatBytes(float64(len(data))),
 					formatBytes(float64(size)), int64(len(data))*100/size, formatBytes(speed))
 			}
+			if err == io.EOF {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
 		}
-		if err == io.EOF {
+	}
+	// 一次请求：从 data 现在的长度接着取。
+	once := func(src source) error {
+		resp, err := get(ctx, client, fileBase(src.base, version)+"/"+name, u.userAgent(), int64(len(data)))
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		switch {
+		case resp.StatusCode == http.StatusOK:
+			// 服务器不认 Range（或者本来就是从头取）：从头来。
+			data = data[:0]
+			markN = 0
+		case resp.StatusCode == http.StatusPartialContent && len(data) > 0:
+		default:
+			return fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+		return read(resp.Body)
+	}
+	var last error
+	for i, src := range srcs {
+		for attempt := 0; attempt <= fileRetries; attempt++ {
+			if int64(len(data)) == size {
+				break
+			}
+			if attempt > 0 {
+				u.logf(LevelWarn, "下载中断（%v），从 %s 处接着下，第 %d 次重试", last, formatBytes(float64(len(data))), attempt)
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(retryPause):
+				}
+			}
+			if last = once(src); last == nil {
+				break
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if errors.Is(last, errTooBig) {
+				return nil, fmt.Errorf("update: %s 超过大小上限", name)
+			}
+		}
+		if int64(len(data)) == size || last == nil {
+			u.noteGood(src)
+			last = nil
 			break
 		}
-		if err != nil {
-			return nil, fmt.Errorf("update: 下载 %s 失败: %w", name, err)
+		if i+1 < len(srcs) {
+			u.logf(LevelWarn, "%s下载 %s 失败（%v），改为%s", src.label, name, last, srcs[i+1].label)
 		}
+	}
+	if last != nil {
+		return nil, fmt.Errorf("update: 下载 %s 失败: %w", name, last)
 	}
 	took := time.Since(start)
 	avg := float64(len(data)) / max(took.Seconds(), 0.001)
@@ -312,6 +421,8 @@ func (u *Updater) fetchFile(ctx context.Context, name string, size int64) ([]byt
 	u.logf(LevelInfo, "下载完成，用时 %s，平均 %s/s", took.Round(100*time.Millisecond), formatBytes(avg))
 	return data, nil
 }
+
+var errTooBig = errors.New("超过大小上限")
 
 func (u *Updater) fail(err error) error {
 	// 用户取消不算出错，不留在状态里。

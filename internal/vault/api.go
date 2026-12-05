@@ -50,22 +50,56 @@ type Client struct {
 	DeviceID   string
 	DeviceName string
 	UserAgent  string
+	// Tuning 返回当前的超时和重试参数，每次请求时读取；为空用默认值。
+	Tuning func() Tuning
+
+	dialer *dialer
+	// refreshing 保证同一时刻只有一个续期请求。用通道而不是互斥量，等的人可以按自己的期限放弃。
+	refreshing chan struct{}
 
 	mu           sync.Mutex
 	accessToken  string
 	refreshToken string
 	expiresAt    time.Time
+	gen          int // 每次 Logout 加一，让迟到的登录响应作废
+}
+
+func (c *Client) tuning() Tuning {
+	if c.Tuning != nil {
+		return c.Tuning().withDefaults()
+	}
+	return DefaultTuning
 }
 
 // NewClient 创建客户端。deviceID 是本机固定的 UUID。
 func NewClient(baseURL, deviceID, deviceName string) *Client {
-	return &Client{
+	c := &Client{
 		BaseURL:    strings.TrimRight(baseURL, "/"),
-		HTTP:       &http.Client{Timeout: 30 * time.Second},
 		DeviceID:   deviceID,
 		DeviceName: deviceName,
 		UserAgent:  "webssh-agent",
+		refreshing: make(chan struct{}, 1),
 	}
+	// 没有总超时：每次请求按 Tuning().Request 单独计时，见 do。
+	tr, d := newTransport(func() time.Duration { return c.tuning().Connect })
+	c.HTTP, c.dialer = &http.Client{Transport: tr}, d
+	return c
+}
+
+// do 发出请求并读完响应体，整个过程受 Tuning().Request 限制。
+func (c *Client) do(req *http.Request, limit int64) (status int, body []byte, err error) {
+	ctx, cancel := context.WithTimeout(req.Context(), c.tuning().Request)
+	defer cancel()
+	resp, err := c.HTTP.Do(req.WithContext(ctx))
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	body, err = io.ReadAll(io.LimitReader(resp.Body, limit))
+	if err != nil {
+		return 0, nil, &BodyError{Got: int64(len(body)), Err: err}
+	}
+	return resp.StatusCode, body, nil
 }
 
 func deviceType() string {
@@ -151,27 +185,42 @@ func (c *Client) Login(ctx context.Context, email, passwordHash, totp string) (*
 	return tok, nil
 }
 
-// refresh 用刷新令牌换新的访问令牌。调用方持有 c.mu。
-func (c *Client) refreshLocked(ctx context.Context) error {
-	if c.refreshToken == "" {
-		return ErrNotLoggedIn
+// refresh 用刷新令牌换新的访问令牌。stale 是调用方手里那个不能用了的令牌：
+// 等到自己时如果令牌已经被别人换过，就不再发请求。
+func (c *Client) refresh(ctx context.Context, stale string) (string, error) {
+	select {
+	case c.refreshing <- struct{}{}:
+		defer func() { <-c.refreshing }()
+	case <-ctx.Done():
+		// 等别人续期等到了自己的期限：和连不上是一回事。
+		return "", &url.Error{Op: "Post", URL: c.BaseURL + "/identity/connect/token", Err: ctx.Err()}
+	}
+	c.mu.Lock()
+	tok, rt, fresh := c.accessToken, c.refreshToken, time.Until(c.expiresAt) >= 60*time.Second
+	c.mu.Unlock()
+	if tok == "" || rt == "" {
+		return "", ErrNotLoggedIn
+	}
+	if tok != stale && fresh {
+		return tok, nil
 	}
 	form := url.Values{
 		"grant_type":    {"refresh_token"},
-		"refresh_token": {c.refreshToken},
+		"refresh_token": {rt},
 		"client_id":     {"desktop"},
 	}
-	_, err := c.tokenLocked(ctx, form, "")
-	return err
+	res, err := c.token(ctx, form, "")
+	if err != nil {
+		return "", err
+	}
+	return res.AccessToken, nil
 }
 
+// token 请求令牌并记下结果。请求期间不持有 c.mu，慢的时候不堵别的请求。
 func (c *Client) token(ctx context.Context, form url.Values, email string) (*TokenResponse, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.tokenLocked(ctx, form, email)
-}
-
-func (c *Client) tokenLocked(ctx context.Context, form url.Values, email string) (*TokenResponse, error) {
+	gen := c.gen
+	c.mu.Unlock()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/identity/connect/token", strings.NewReader(form.Encode()))
 	if err != nil {
 		return nil, err
@@ -181,16 +230,11 @@ func (c *Client) tokenLocked(ctx context.Context, form url.Values, email string)
 		req.Header.Set("Auth-Email", base64.RawURLEncoding.EncodeToString([]byte(email)))
 	}
 	c.setCommonHeaders(req)
-	resp, err := c.HTTP.Do(req)
+	status, raw, err := c.do(req, 4<<20)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode/100 != 2 {
+	if status/100 != 2 {
 		var e struct {
 			Error             string          `json:"error"`
 			ErrorDescription  string          `json:"error_description"`
@@ -200,7 +244,7 @@ func (c *Client) tokenLocked(ctx context.Context, form url.Values, email string)
 			} `json:"ErrorModel"`
 		}
 		_ = json.Unmarshal(raw, &e)
-		if resp.StatusCode == http.StatusTooManyRequests {
+		if status == http.StatusTooManyRequests {
 			return nil, ErrRateLimited
 		}
 		if len(e.TwoFactorProvider) > 0 && string(e.TwoFactorProvider) != "null" {
@@ -214,7 +258,7 @@ func (c *Client) tokenLocked(ctx context.Context, form url.Values, email string)
 		if e.Error == "invalid_grant" || strings.Contains(msg, "Username or password is incorrect") {
 			return nil, ErrInvalidCredentials
 		}
-		return nil, &APIError{Status: resp.StatusCode, Message: msg}
+		return nil, &APIError{Status: status, Message: msg}
 	}
 	var tok TokenResponse
 	if err := json.Unmarshal(raw, &tok); err != nil {
@@ -222,6 +266,12 @@ func (c *Client) tokenLocked(ctx context.Context, form url.Values, email string)
 	}
 	if tok.AccessToken == "" {
 		return nil, errors.New("vault: 登录响应里没有访问令牌")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.gen != gen {
+		// 等响应的时候已经锁定了，这份令牌不能留下。
+		return nil, ErrNotLoggedIn
 	}
 	c.accessToken = tok.AccessToken
 	if tok.RefreshToken != "" {
@@ -236,21 +286,24 @@ func (c *Client) Logout() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.accessToken, c.refreshToken, c.expiresAt = "", "", time.Time{}
+	c.gen++
 }
 
-// bearer 返回可用的访问令牌，快过期时先续期。
-func (c *Client) bearer(ctx context.Context, force bool) (string, error) {
+// bearer 返回可用的访问令牌，快过期时先续期。stale 非空表示这个令牌刚被服务器拒绝，要换一个。
+func (c *Client) bearer(ctx context.Context, stale string) (string, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.accessToken == "" {
+	tok, fresh := c.accessToken, time.Until(c.expiresAt) >= 60*time.Second
+	c.mu.Unlock()
+	if tok == "" {
 		return "", ErrNotLoggedIn
 	}
-	if force || time.Until(c.expiresAt) < 60*time.Second {
-		if err := c.refreshLocked(ctx); err != nil {
-			return "", err
-		}
+	if tok != stale && fresh {
+		return tok, nil
 	}
-	return c.accessToken, nil
+	if stale == "" {
+		stale = tok
+	}
+	return c.refresh(ctx, stale)
 }
 
 // call 发起一个需要登录的 JSON 请求。遇到 401 时续期后重试一次。
@@ -262,8 +315,9 @@ func (c *Client) call(ctx context.Context, method, path string, in, out any) err
 			return err
 		}
 	}
+	stale := ""
 	for attempt := 0; ; attempt++ {
-		tok, err := c.bearer(ctx, attempt > 0)
+		tok, err := c.bearer(ctx, stale)
 		if err != nil {
 			return err
 		}
@@ -279,6 +333,7 @@ func (c *Client) call(ctx context.Context, method, path string, in, out any) err
 		err = c.send(req, out)
 		var apiErr *APIError
 		if attempt == 0 && errors.As(err, &apiErr) && apiErr.Status == http.StatusUnauthorized {
+			stale = tok
 			continue
 		}
 		return err
@@ -286,16 +341,11 @@ func (c *Client) call(ctx context.Context, method, path string, in, out any) err
 }
 
 func (c *Client) send(req *http.Request, out any) error {
-	resp, err := c.HTTP.Do(req)
+	status, raw, err := c.do(req, 256<<20)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 256<<20))
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode/100 != 2 {
+	if status/100 != 2 {
 		var e struct {
 			Message    string `json:"message"`
 			ErrorModel struct {
@@ -308,12 +358,12 @@ func (c *Client) send(req *http.Request, out any) error {
 			msg = e.Message
 		}
 		if msg == "" {
-			msg = http.StatusText(resp.StatusCode)
+			msg = http.StatusText(status)
 		}
 		if strings.Contains(msg, "out of date") {
 			return ErrConflict
 		}
-		return &APIError{Status: resp.StatusCode, Message: msg}
+		return &APIError{Status: status, Message: msg}
 	}
 	if out == nil {
 		return nil

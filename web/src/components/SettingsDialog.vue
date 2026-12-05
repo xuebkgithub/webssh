@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, type Component } from 'vue'
 import { NButton, NInputNumber, NModal, NSwitch } from 'naive-ui'
-import { Activity, CircleArrowUp, Globe, Info, LoaderCircle, Monitor, Moon, Network, Palette, ScrollText, Sun, Timer, X } from '@lucide/vue'
+import { Activity, CircleArrowUp, Globe, Info, KeyRound, LoaderCircle, Monitor, Moon, Network, Palette, ScrollText, Sun, Timer, X } from '@lucide/vue'
 import { setThemeMode, themeMode, type ThemeMode } from '../theme'
 import { api, ApiError, type Settings, type Status } from '../api'
 import { updateInfo, updateRunning } from '../updateTask'
@@ -10,7 +10,7 @@ import LogsPane from './LogsPane.vue'
 import NodesPane from './NodesPane.vue'
 import UpdatePane from './UpdatePane.vue'
 
-export type SettingsSection = 'appearance' | 'access' | 'session' | 'nodes' | 'diag' | 'logs' | 'update' | 'about'
+export type SettingsSection = 'appearance' | 'access' | 'session' | 'vault' | 'nodes' | 'diag' | 'logs' | 'update' | 'about'
 
 const props = defineProps<{ status: Status; section?: SettingsSection }>()
 const emit = defineEmits<{ close: []; changed: [] }>()
@@ -21,6 +21,7 @@ const sections: { id: SettingsSection; label: string; icon: Component }[] = [
   { id: 'appearance', label: '外观', icon: Palette },
   { id: 'access', label: '访问', icon: Globe },
   { id: 'session', label: '会话', icon: Timer },
+  { id: 'vault', label: '保险库', icon: KeyRound },
   { id: 'nodes', label: '节点与中继', icon: Network },
   { id: 'diag', label: '网络诊断', icon: Activity },
   { id: 'logs', label: '日志', icon: ScrollText },
@@ -56,10 +57,21 @@ const error = ref('')
 const note = ref('')
 const busy = ref(false)
 
-type Key = 'lan' | 'port' | 'autoLockMinutes' | 'sessionKeepMinutes' | 'autoUpdate' | 'localShell' | 'localShellLan' | 'remoteShell'
+type VaultKey = 'vaultConnectSeconds' | 'vaultTimeoutSeconds' | 'vaultRetries' | 'vaultSyncMinutes' | 'vaultRetrySeconds'
+type Key = 'lan' | 'port' | 'autoLockMinutes' | 'sessionKeepMinutes' | 'autoUpdate' | 'localShell' | 'localShellLan' | 'remoteShell' | VaultKey
+
+// 保险库的几个参数。范围和 Agent 的校验一致（internal/config 的 VaultLimits）。
+const VAULT_FIELDS: { key: VaultKey; title: string; hint: string; min: number; max: number }[] = [
+  { key: 'vaultConnectSeconds', title: '连接超时', hint: '秒，3 到 60。连接加 TLS 握手，每个地址单独计；一个地址迟迟连不上时会自动换下一个。', min: 3, max: 60 },
+  { key: 'vaultTimeoutSeconds', title: '请求超时', hint: '秒，5 到 300。单次请求连同读完响应的时间。保险库很大或网络很慢时调大。', min: 5, max: 300 },
+  { key: 'vaultRetries', title: '同步失败后重试', hint: '次，0 到 5。连不上时再试几次，都失败才转为离线（只读）。', min: 0, max: 5 },
+  { key: 'vaultSyncMinutes', title: '定时同步间隔', hint: '分钟，1 到 1440。', min: 1, max: 1440 },
+  { key: 'vaultRetrySeconds', title: '离线后重试间隔', hint: '秒，10 到 600。因为连不上而离线时，隔这么久再试一次。', min: 10, max: 600 },
+]
 const KEYS: Partial<Record<SettingsSection, Key[]>> = {
   access: ['lan', 'port', 'localShell', 'localShellLan', 'remoteShell'],
   session: ['autoLockMinutes', 'sessionKeepMinutes'],
+  vault: VAULT_FIELDS.map((f) => f.key),
 }
 const dirty = computed(() => (KEYS[current.value] ?? []).some((k) => draft.value?.[k] !== saved.value?.[k]))
 
@@ -108,6 +120,27 @@ async function put(keys: Key[]) {
 }
 
 const save = () => put(KEYS[current.value] ?? [])
+
+// 保险库分区里的"立即同步"。结果由上层刷新后的 status 反映出来。
+const syncing = ref(false)
+async function syncNow() {
+  syncing.value = true
+  error.value = ''
+  try {
+    await api.sync()
+  } catch (e) {
+    error.value = (e as ApiError).message
+  } finally {
+    syncing.value = false
+    emit('changed')
+  }
+}
+const lastSyncText = computed(() => {
+  const s = props.status
+  if (!s.lastSync) return '尚未同步'
+  const took = s.lastSyncMs == null ? '' : `，用了 ${s.lastSyncMs < 1000 ? `${s.lastSyncMs} 毫秒` : `${(s.lastSyncMs / 1000).toFixed(1)} 秒`}`
+  return `${new Date(s.lastSync).toLocaleString()}${took}`
+})
 
 // 自动更新是个开关，拨了就生效。
 async function setAutoUpdate(v: boolean) {
@@ -173,7 +206,7 @@ async function setAutoUpdate(v: boolean) {
           <NodesPane v-else-if="current === 'nodes' && status.unlocked" :online="status.online" @changed="emit('changed')" />
           <p v-else-if="current === 'nodes'" class="callout warn">保险库已锁定。节点和 Relay 的设置保存在保险库里，解锁后才能查看和修改。</p>
 
-          <DiagPane v-else-if="current === 'diag'" />
+          <DiagPane v-else-if="current === 'diag'" @nodes="go('nodes')" />
           <LogsPane v-else-if="current === 'logs'" />
 
           <UpdatePane
@@ -290,6 +323,44 @@ async function setAutoUpdate(v: boolean) {
               </div>
             </template>
 
+            <template v-else-if="current === 'vault'">
+              <dl>
+                <dt>Vaultwarden</dt>
+                <dd>{{ draft.serverUrl }}</dd>
+                <dt>账号</dt>
+                <dd>{{ draft.email }}</dd>
+                <dt>状态</dt>
+                <dd>
+                  <template v-if="!status.unlocked">已锁定</template>
+                  <template v-else-if="status.online"><span class="dot ok" /> 在线</template>
+                  <template v-else><span class="dot warn" /> 离线（只读）。{{ status.offlineReason }}</template>
+                </dd>
+                <dt>上次同步</dt>
+                <dd>
+                  {{ lastSyncText }}
+                  <NButton size="tiny" class="sync-now" :loading="syncing" :disabled="syncing || !status.unlocked" @click="syncNow">立即同步</NButton>
+                </dd>
+              </dl>
+              <div v-for="f in VAULT_FIELDS" :key="f.key" class="setting">
+                <div>
+                  <div class="title">{{ f.title }}</div>
+                  <p class="hint">{{ f.hint }}</p>
+                </div>
+                <NInputNumber
+                  :value="draft[f.key]"
+                  :min="f.min"
+                  :max="f.max"
+                  :show-button="false"
+                  class="num"
+                  @update:value="(v: number | null) => v !== null && (draft![f.key] = v)"
+                />
+              </div>
+              <p class="hint after">
+                这几项只影响这台机器，保存后立即生效，不用重启。连不上时可以
+                <a href="#" @click.prevent="go('diag')">到网络诊断里测试连接</a>，看卡在哪一步。
+              </p>
+            </template>
+
             <dl v-else-if="current === 'about'">
               <dt>版本</dt>
               <dd class="mono">{{ status.version }}</dd>
@@ -363,6 +434,7 @@ async function setAutoUpdate(v: boolean) {
 .setting .hint { margin: 2px 0 0; }
 .setting > :last-child { flex: none; }
 .num { width: 96px; }
+.sync-now { margin-left: 10px; }
 dl { display: grid; grid-template-columns: auto 1fr; gap: 8px 20px; margin: 4px 0 8px; font-size: 13px; }
 dt { color: var(--muted); }
 dd { margin: 0; word-break: break-all; }

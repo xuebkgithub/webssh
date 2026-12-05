@@ -10,6 +10,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -222,6 +223,7 @@ type Shell struct {
 	Stdout  io.Reader
 	done    chan struct{}
 	once    sync.Once
+	rtt     atomic.Int64 // 最近一次保活的往返时间，纳秒
 }
 
 // Read 读取终端输出。
@@ -260,21 +262,33 @@ func StartShell(client *ssh.Client, cols, rows int) (*Shell, error) {
 	return s, nil
 }
 
+// KeepaliveInterval 是保活的间隔。每次保活顺带量一次往返时间，界面上的延迟就是它，
+// 所以比单纯为了探活要密一些。
+var KeepaliveInterval = 10 * time.Second
+
 func (s *Shell) keepalive() {
-	t := time.NewTicker(30 * time.Second)
+	// 刚连上就量一次，界面不用等一个间隔才有延迟可看。
+	t := time.NewTimer(time.Second)
 	defer t.Stop()
 	for {
 		select {
 		case <-s.done:
 			return
 		case <-t.C:
+			sent := time.Now()
 			if _, _, err := s.client.SendRequest("keepalive@openssh.com", true, nil); err != nil {
 				s.client.Close()
 				return
 			}
+			s.rtt.Store(int64(time.Since(sent)))
+			t.Reset(KeepaliveInterval)
 		}
 	}
 }
+
+// RTT 返回最近一次保活请求的往返时间：从这里到目标主机，含途经的出口节点。
+// 还没有量过时为 0。
+func (s *Shell) RTT() time.Duration { return time.Duration(s.rtt.Load()) }
 
 // Resize 通知远端窗口尺寸变化。
 func (s *Shell) Resize(cols, rows int) error {

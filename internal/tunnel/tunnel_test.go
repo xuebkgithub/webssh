@@ -157,6 +157,46 @@ func TestTunnelEndToEnd(t *testing.T) {
 	}
 }
 
+// 探测：没有隧道时新建一条、探测完关掉；有隧道时复用，并且记下往返时间；保活也会记。
+func TestTunnelPing(t *testing.T) {
+	old := clientKeepalive
+	clientKeepalive = 50 * time.Millisecond
+	defer func() { clientKeepalive = old }()
+	e := setup(t)
+	ctx := context.Background()
+	if e.dialer.RTT("office") != 0 {
+		t.Fatal("没有隧道时不该有往返时间")
+	}
+	res, err := e.dialer.Ping(ctx, "office")
+	if err != nil || res.Reused || res.RTT <= 0 || res.Setup <= 0 {
+		t.Fatalf("第一次探测: %+v %v", res, err)
+	}
+	if n := e.dialer.Active(); n != 0 {
+		t.Fatalf("只为探测建的隧道探测完应当关掉，还剩 %d 条", n)
+	}
+	c, err := e.dialer.Dial(ctx, "office", echoServer(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	res, err = e.dialer.Ping(ctx, "office")
+	if err != nil || !res.Reused || res.RTT <= 0 || res.Setup != 0 {
+		t.Fatalf("有隧道时的探测: %+v %v", res, err)
+	}
+	if e.dialer.RTT("office") <= 0 || e.dialer.Active() != 1 {
+		t.Fatalf("探测后应当记下往返时间，隧道还在: rtt=%v active=%d", e.dialer.RTT("office"), e.dialer.Active())
+	}
+	// 保活量到的值会覆盖它。
+	e.dialer.mu.Lock()
+	tn := e.dialer.tunnels["office"]
+	e.dialer.mu.Unlock()
+	tn.rtt.Store(0)
+	waitFor(t, func() bool { return e.dialer.RTT("office") > 0 })
+	if _, err := e.dialer.Ping(ctx, "ghost"); !errors.Is(err, ErrNodeOffline) {
+		t.Fatalf("不存在的节点: %v", err)
+	}
+}
+
 func TestTunnelErrors(t *testing.T) {
 	e := setup(t)
 	ctx := context.Background()

@@ -175,6 +175,9 @@ type stream struct {
 	cancel context.CancelFunc
 }
 
+// statsEvery 是终端数据流里 stats 帧的间隔。
+var statsEvery = 2 * time.Second
+
 type streamMsg struct {
 	T     string `json:"t"`
 	Cols  int    `json:"cols,omitempty"`
@@ -255,10 +258,34 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) error {
 		}
 		ping := time.NewTicker(25 * time.Second)
 		defer ping.Stop()
+		// 连接情况：每 2 秒一帧，只发给附着着的浏览器。速率是这两秒里的平均值。
+		// 约定见 docs/接口与协议.md 第 4 节。
+		statsTick := time.NewTicker(statsEvery)
+		defer statsTick.Stop()
+		prev, prevAt := s.connStatsOf(sess, info), time.Now()
+		sendStats := func() error {
+			cur, now := s.connStatsOf(sess, info), time.Now()
+			secs := now.Sub(prevAt).Seconds()
+			frame := map[string]any{"t": "stats", "via": s.viaOf(ctx, info), "bytesIn": cur.BytesIn, "bytesOut": cur.BytesOut,
+				"reconnects": cur.Reconnects, "since": info.CreatedAt,
+				"up": float64(cur.BytesIn-prev.BytesIn) / secs, "down": float64(cur.BytesOut-prev.BytesOut) / secs}
+			if cur.RTTMs != nil {
+				frame["rttMs"] = *cur.RTTMs
+			}
+			if cur.TunnelMs != nil {
+				frame["tunnelMs"] = *cur.TunnelMs
+			}
+			prev, prevAt = cur, now
+			return sendJSON(frame)
+		}
 		for {
 			select {
 			case <-ctx.Done():
 				return
+			case <-statsTick.C:
+				if err := sendStats(); err != nil {
+					return
+				}
 			case <-ping.C:
 				pctx, c := context.WithTimeout(ctx, 20*time.Second)
 				err := conn.Ping(pctx)

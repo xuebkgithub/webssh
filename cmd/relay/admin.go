@@ -19,6 +19,7 @@ import (
 
 	"github.com/xuebkgithub/webssh/internal/clitable"
 	"github.com/xuebkgithub/webssh/internal/relay"
+	"github.com/xuebkgithub/webssh/internal/update"
 )
 
 // 管理接口和管理命令。约定见 docs/命令行与文件管理方案.md 第 3 节。
@@ -95,32 +96,7 @@ func rotateToken(dataDir string) (string, error) {
 
 // writeToken 把 relay.toml 里的 token 一项换成新值，其余的行原样保留。先写临时文件再改名。
 func writeToken(path, token string) error {
-	line := `token = "` + token + `"`
-	var lines []string
-	if b, err := os.ReadFile(path); err == nil {
-		lines = strings.Split(strings.TrimRight(string(b), "\n"), "\n")
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	done := false
-	for i, l := range lines {
-		k, _, ok := strings.Cut(l, "=")
-		if ok && !strings.HasPrefix(strings.TrimSpace(l), "#") && strings.EqualFold(strings.TrimSpace(k), "token") {
-			lines[i], done = line, true
-		}
-	}
-	if !done {
-		lines = append(lines, line)
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return nil
+	return setKey(path, "token", `"`+token+`"`)
 }
 
 // ---- 命令 ----
@@ -134,12 +110,18 @@ func printHelp(w io.Writer) {
   webssh-relay token show      查看令牌
   webssh-relay token rotate    更换令牌并写回 relay.toml，立即生效；已有的连接保留
   webssh-relay config check    检查 relay.toml 和环境变量，列出生效的值和来源
+  webssh-relay install         装成 systemd 系统服务并启动（Linux，要 root）。
+                               可带 -listen <地址>、-trusted-proxy、-data <目录>
+  webssh-relay uninstall       停止并移除系统服务，数据目录留着
   webssh-relay -version        显示版本
 
-通用参数: -data <数据目录>（或环境变量 WEBSSH_RELAY_DATA，默认 /data）  -json（输出 JSON）
+通用参数: -data <数据目录>  -json（输出 JSON）
+数据目录: 环境变量 WEBSSH_RELAY_DATA；没有时是 /data（镜像里），装成系统服务的机器上是
+          /var/lib/webssh-relay
 退出码: 0 成功，1 失败，2 Relay 没有在运行
 
 在容器里执行：docker compose exec webssh /app/webssh-relay status
+装成系统服务的机器上用 root 执行：sudo webssh-relay status
 `)
 }
 
@@ -159,7 +141,7 @@ func runCLI(name string, args []string) int {
 	c := &relayCLI{out: os.Stdout}
 	fs := flag.NewFlagSet("webssh-relay "+name, flag.ContinueOnError)
 	fs.Usage = func() { printHelp(os.Stderr) }
-	fs.StringVar(&c.dataDir, "data", cmp(os.Getenv("WEBSSH_RELAY_DATA"), "/data"), "数据目录")
+	fs.StringVar(&c.dataDir, "data", defaultDataDir(), "数据目录")
 	fs.BoolVar(&c.asJSON, "json", false, "输出 JSON")
 	// 允许选项写在位置参数后面。
 	var pos []string
@@ -172,6 +154,11 @@ func runCLI(name string, args []string) int {
 		}
 		pos = append(pos, fs.Arg(0))
 		args = fs.Args()[1:]
+	}
+	// root 管理以别的用户运行的 Relay 时，换成那个用户再做：写出来的 relay.toml 它才读得了。
+	if err := becomeOwner(c.dataDir); err != nil {
+		fmt.Fprintln(os.Stderr, "失败:", err)
+		return exitFailed
 	}
 	var err error
 	switch {
@@ -364,6 +351,7 @@ func (c *relayCLI) configCheck() error {
 		"listen": s.Listen, "token": token, "max_connections": s.MaxConnections,
 		"max_connections_per_source": s.MaxPerSource, "idle_minutes": s.IdleMinutes,
 		"trusted_proxy": s.TrustedProxy, "check_update": s.CheckUpdate,
+		"update_mirrors": strings.Join(s.UpdateMirrors, ","), "update_proxy": update.RedactProxy(s.UpdateProxy),
 	}
 	if src["max_connections_per_source"] == srcDefault {
 		values["max_connections_per_source"] = 16

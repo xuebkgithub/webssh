@@ -1,9 +1,11 @@
 package webapi
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/xuebkgithub/webssh/internal/update"
 )
@@ -46,6 +48,34 @@ func (s *Server) handleUpdateCancel(w http.ResponseWriter, r *http.Request) erro
 		return &apiError{Status: http.StatusConflict, Code: "UPDATE_NOT_CANCELABLE", Message: "当前没有可以取消的任务"}
 	}
 	writeJSON(w, http.StatusAccepted, s.Updater.Snapshot(0))
+	return nil
+}
+
+// handleUpdateTest 经指定的加速前缀（空是直连）和代理读一次版本清单并验签，返回用了多久、
+// 读到的版本。用来在保存之前试一试某个来源能不能用，不改动任何设置。
+func (s *Server) handleUpdateTest(w http.ResponseWriter, r *http.Request) error {
+	var in struct {
+		Mirror string  `json:"mirror"`
+		Proxy  *string `json:"proxy"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		return err
+	}
+	c := s.cfg.Get()
+	proxy := c.UpdateProxy
+	// 没给，或者给的是打过码的已保存地址：用保存的那个。
+	if in.Proxy != nil && *in.Proxy != update.RedactProxy(c.UpdateProxy) {
+		p, err := update.NormalizeProxy(*in.Proxy)
+		if err != nil {
+			return badRequest(err.Error())
+		}
+		proxy = p
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	res := update.TestSource(ctx, c.UpdateURL, in.Mirror, proxy, "webssh-agent/"+s.Version)
+	s.log.Info("测试更新的下载方式", "source", res.Source, "proxy", update.RedactProxy(proxy), "ok", res.OK, "version", res.Version, "ms", int(res.Ms), "err", res.Error)
+	writeJSON(w, http.StatusOK, res)
 	return nil
 }
 

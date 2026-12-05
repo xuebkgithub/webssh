@@ -4,13 +4,16 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/xuebkgithub/webssh/internal/config"
+	"github.com/xuebkgithub/webssh/internal/update"
 	"github.com/xuebkgithub/webssh/internal/vault"
 )
 
@@ -59,6 +62,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) error {
 			}
 			if !st.LastSync.IsZero() {
 				out["lastSync"] = st.LastSync
+			}
+			if st.LastSyncTook > 0 {
+				out["lastSyncMs"] = st.LastSyncTook.Milliseconds()
 			}
 		}
 	}
@@ -252,7 +258,7 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) error {
 		return vault.ErrLocked
 	}
 	s.touch()
-	ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
+	ctx, cancel := context.WithTimeout(r.Context(), v.SyncBudget())
 	defer cancel()
 	if err := s.syncAndFlush(ctx, v); err != nil {
 		return err
@@ -263,11 +269,16 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) error {
 
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) error {
 	c := s.cfg.Get()
+	vs := c.Vault()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"lan": c.LAN, "port": c.Port, "autoLockMinutes": c.AutoLockMinutes,
 		"sessionKeepMinutes": c.SessionKeepMinutes, "autoUpdate": c.AutoUpdate,
 		"serverUrl": c.ServerURL, "email": c.Email, "dataDir": s.cfg.Dir(),
 		"localShell": c.LocalShell, "localShellLan": c.LocalShellLAN, "remoteShell": c.RemoteShell,
+		"vaultConnectSeconds": vs.ConnectSeconds, "vaultTimeoutSeconds": vs.TimeoutSeconds, "vaultRetries": vs.Retries,
+		"vaultSyncMinutes": vs.SyncMinutes, "vaultRetrySeconds": vs.RetrySeconds,
+		// 更新的下载方式。代理地址里的密码不外传。
+		"updateUrl": c.UpdateURL, "updateMirrors": append([]string{}, c.UpdateMirrors...), "updateProxy": update.RedactProxy(c.UpdateProxy),
 		// 本机终端的开关只能在这台机器自己的浏览器里改。
 		"localShellEditable": s.fromThisMachine(r),
 		// 本机在局域网里的地址，界面用它拼出别的设备该打开的网址。
@@ -286,6 +297,16 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) error
 		LocalShell         *bool `json:"localShell"`
 		LocalShellLAN      *bool `json:"localShellLan"`
 		RemoteShell        *bool `json:"remoteShell"`
+
+		VaultConnectSeconds *int `json:"vaultConnectSeconds"`
+		VaultTimeoutSeconds *int `json:"vaultTimeoutSeconds"`
+		VaultRetries        *int `json:"vaultRetries"`
+		VaultSyncMinutes    *int `json:"vaultSyncMinutes"`
+		VaultRetrySeconds   *int `json:"vaultRetrySeconds"`
+
+		UpdateURL     *string   `json:"updateUrl"`
+		UpdateMirrors *[]string `json:"updateMirrors"`
+		UpdateProxy   *string   `json:"updateProxy"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		return err
@@ -331,6 +352,61 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) error
 		}
 		if in.RemoteShell != nil {
 			c.RemoteShell = *in.RemoteShell
+		}
+		lim := config.VaultLimits
+		for _, f := range []struct {
+			in   *int
+			lim  [2]int
+			name string
+			set  func(int)
+		}{
+			{in.VaultConnectSeconds, lim.Connect, "连接超时（秒）", func(v int) { c.VaultConnectSeconds = v }},
+			{in.VaultTimeoutSeconds, lim.Timeout, "请求超时（秒）", func(v int) { c.VaultTimeoutSeconds = v }},
+			{in.VaultRetries, lim.Retries, "重试次数", func(v int) { c.VaultRetries = &v }},
+			{in.VaultSyncMinutes, lim.Sync, "同步间隔（分钟）", func(v int) { c.VaultSyncMinutes = v }},
+			{in.VaultRetrySeconds, lim.Retry, "离线重试间隔（秒）", func(v int) { c.VaultRetrySeconds = v }},
+		} {
+			if f.in == nil {
+				continue
+			}
+			if *f.in < f.lim[0] || *f.in > f.lim[1] {
+				return badRequest(fmt.Sprintf("%s应在 %d 到 %d 之间", f.name, f.lim[0], f.lim[1]))
+			}
+			f.set(*f.in)
+		}
+		if in.UpdateURL != nil {
+			v := strings.TrimRight(strings.TrimSpace(*in.UpdateURL), "/")
+			if u, err := url.Parse(v); v != "" && (err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http")) {
+				return badRequest("更新源要写成 https://… 的地址，留空用默认的 GitHub Releases")
+			}
+			c.UpdateURL = v
+		}
+		if in.UpdateMirrors != nil {
+			if len(*in.UpdateMirrors) > 8 {
+				return badRequest("加速前缀最多 8 个")
+			}
+			var list []string
+			for _, m := range *in.UpdateMirrors {
+				if strings.TrimSpace(m) == "" {
+					continue
+				}
+				norm, err := update.NormalizeMirror(m)
+				if err != nil {
+					return badRequest(err.Error())
+				}
+				if !slices.Contains(list, norm) {
+					list = append(list, norm)
+				}
+			}
+			c.UpdateMirrors = list
+		}
+		// 界面拿到的是打过码的地址，原样交回来表示没改。
+		if in.UpdateProxy != nil && *in.UpdateProxy != update.RedactProxy(c.UpdateProxy) {
+			p, err := update.NormalizeProxy(*in.UpdateProxy)
+			if err != nil {
+				return badRequest(err.Error())
+			}
+			c.UpdateProxy = p
 		}
 		return nil
 	})
