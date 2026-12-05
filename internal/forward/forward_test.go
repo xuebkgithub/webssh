@@ -105,10 +105,11 @@ func TestTCPForward(t *testing.T) {
 		t.Fatal(err)
 	}
 	roundTrip(t, c, "hello forward")
-	st, ok := m.Status("a1")
-	if !ok || st.Conns != 1 || st.Total != 1 || st.BytesUp != 13 || st.BytesDown != 13 || !st.Ready {
-		t.Fatalf("状态不对: %+v", st)
-	}
+	// 字节数是转发的那一头写完之后才记的，回显可能先到：等它记上，不立刻读。
+	waitFor(t, func() bool {
+		st, ok := m.Status("a1")
+		return ok && st.Conns == 1 && st.Total == 1 && st.BytesUp == 13 && st.BytesDown == 13 && st.Ready
+	})
 
 	// 端口已被这条转发占着：另一条绑同一个端口要报"被占用"，原来的不受影响。
 	if err := m.Start(Spec{ID: "a2", Kind: KindTCP, Target: spec.Target, Port: spec.Port}); !errors.Is(err, ErrPortInUse) {
@@ -320,9 +321,11 @@ func TestUDPForward(t *testing.T) {
 			t.Fatalf("got %q err=%v", buf[:n], err)
 		}
 	}
-	if st, _ := m.Status("u1"); st.Conns != 1 || st.BytesUp != 6 || st.BytesDown != 16 {
-		t.Fatalf("状态不对: %+v", st)
-	}
+	// 同上：字节数可能比回显晚一步记上。
+	waitFor(t, func() bool {
+		st, _ := m.Status("u1")
+		return st.Conns == 1 && st.BytesUp == 6 && st.BytesDown == 16
+	})
 	// 没有数据之后，这个来源的通道被回收。
 	waitFor(t, func() bool { st, _ := m.Status("u1"); return st.Conns == 0 })
 	if !m.Stop("u1") {
