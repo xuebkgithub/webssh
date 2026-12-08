@@ -10,8 +10,14 @@ import { MONO, terminalTheme } from '../theme'
 // 帧格式见 docs/接口与协议.md 第 4 节。
 export type PaneState = 'connecting' | 'open' | 'exited' | 'lost'
 
-const props = defineProps<{ sessionId: string; active: boolean }>()
+// active：这个面板现在看得见，可以按显示区域量尺寸。
+// focused：键盘焦点应该在这个面板上。一个标签里并排几个终端时，它们都 active，只有一个 focused。
+// 不传 focused 时跟着 active 走。
+const props = withDefaults(defineProps<{ sessionId: string; active: boolean; focused?: boolean }>(), { focused: undefined })
+const wantsFocus = () => props.focused ?? props.active
 const emit = defineEmits<{
+  // 焦点进了这个面板（用户点了它，或者程序把焦点交给了它）。
+  focus: []
   // abnormal：会话不是远端正常退出，而是连接中断。上层据此决定要不要自动重连。
   state: [state: PaneState, detail: string, abnormal?: boolean]
   status: [truncated: boolean]
@@ -20,6 +26,7 @@ const emit = defineEmits<{
 }>()
 
 const host = ref<HTMLDivElement>()
+const root = ref<HTMLDivElement>()
 const banner = ref('')
 // notice 是会话还在、但暂时不通时的提示（经出口节点的连接中断，正在重新接上）。
 const notice = ref('')
@@ -113,7 +120,7 @@ function attach() {
     term.write(chunk, () => onRendered(chunk.length))
     if (first) {
       first = false
-      if (props.active) term.focus()
+      if (wantsFocus()) term.focus()
     }
   }
   sock.onclose = (ev) => {
@@ -195,8 +202,15 @@ watch(
     if (on)
       nextTick(() => {
         sendSize()
-        term.focus()
+        if (wantsFocus()) term.focus()
       })
+  },
+)
+watch(
+  () => props.focused,
+  (on) => {
+    // 焦点已经在这个面板里（比如刚点了横幅上的按钮）就不抢，否则键盘够不到那些按钮。
+    if (on && props.active && !root.value?.contains(document.activeElement)) nextTick(() => term.focus())
   },
 )
 
@@ -218,7 +232,7 @@ defineExpose({ reattach, copySelection, focus: () => term.focus() })
 </script>
 
 <template>
-  <div class="pane">
+  <div ref="root" class="pane" @focusin="emit('focus')">
     <div ref="host" class="term" />
     <div v-if="notice && !banner" class="banner notice" role="status">
       <span>{{ notice }}</span>

@@ -35,6 +35,7 @@ import AppLogo from './AppLogo.vue'
 import AssetDialog from './AssetDialog.vue'
 import EndpointPicker from './EndpointPicker.vue'
 import type { FileClip } from '../fileClip'
+import { adopt, applyStored, canAdd, detach, hostOf, keepUnseen, membersOf, swapIn, toStored, type StoredPanes } from '../paneGroup'
 import FilePane from './FilePane.vue'
 import IconBtn from './IconBtn.vue'
 import LoginForm from './LoginForm.vue'
@@ -70,6 +71,12 @@ interface Tab {
   // 一个"标签"，只是不出现在标签栏里：mateOf 是它依附的那个标签的 uid。
   split?: boolean
   mateOf?: number
+  // 终端标签可以左右并排几个终端（规则在 paneGroup.ts）：第一个是主，其余的 mateOf 指向它。
+  // 主上的 split 表示最右边正开着"选一个终端"的那一栏；focus 是有焦点的那个面板的会话 ID
+  // （空就是主自己）；layer 是这个标签在界面上那一层的身份，主换了人（关掉、重连）也不变，
+  // 其余面板才不会跟着重新挂载。
+  focus?: string
+  layer?: number
   // 自动重连：已经连续试了几次、正在等的定时器、显示在横幅上的说明、这个会话是何时连上的。
   retries?: number
   retryTimer?: number
@@ -101,6 +108,19 @@ const panesOf = (t: Tab) => {
   const mate = t.split ? mateFor(t) : undefined
   return mate ? [t, mate] : [t]
 }
+// ---- 终端并排 ----
+const isTerm = (t: Tab) => t.kind !== FILES
+const layerKey = (t: Tab) => t.layer ?? tabKey(t)
+// 一个终端标签里的全部面板，从左到右。
+const termsOf = (t: Tab) => membersOf(tabs.value, t)
+// 标签里有焦点的那个面板。
+const focusedOf = (t: Tab) => (t.focus && termsOf(t).find((p) => p.id === t.focus)) || t
+// 当前标签，以及键盘现在对着的那个会话：终端标签是有焦点的面板，文件标签是它自己。
+const activeHost = computed(() => shownTabs.value.find((t) => t.id === activeTab.value))
+const activePane = computed(() => {
+  const t = activeHost.value
+  return t && isTerm(t) ? focusedOf(t) : t
+})
 // 这个文件标签看的是哪里的文件，复制、拖放时说明来源用。
 const endpointOf = (t: Tab) => (t.node ? 'node:' + t.node : t.path === 'local' ? 'local' : 'asset:' + t.assetId)
 // 双栏时某一栏旁边的那一栏。
@@ -129,10 +149,12 @@ const hostKeyPrompt = ref<{
   choices: PathChoice[]
   // 这次要打开的是文件，不是终端。
   files: boolean
-  // 打开在哪个文件标签的右边一栏。
+  // 打开在哪个标签里：文件是右边一栏，终端是并排的下一个面板。
   mateOf?: number
+  // 连上之后在原位置替换掉的那个面板（并排的终端手动重新连接）。
+  replace?: Tab
 } | null>(null)
-const failure = ref<{ asset: Asset; code: string; message: string; steps: ConnectStep[]; files?: boolean; mateOf?: number } | null>(null)
+const failure = ref<{ asset: Asset; code: string; message: string; steps: ConnectStep[]; files?: boolean; mateOf?: number; replace?: Tab } | null>(null)
 
 // 对话框关闭时有一小段退场动效，这期间内容还要画着，所以留住最后一次的值。
 function sticky<T>(src: Ref<T | null>) {
@@ -421,7 +443,7 @@ function openForward(a: Asset) {
 }
 // 标签栏上的复制按钮：复制当前终端里选中的文字。
 function copyTermSelection() {
-  const outcome = panes.get(activeTab.value)?.copySelection()
+  const outcome = panes.get(activePane.value?.id ?? '')?.copySelection()
   if (outcome === 'copied') message.success('已复制')
   else if (outcome === 'empty') message.info('先在终端里选中要复制的文字')
   else if (outcome === 'failed') message.warning('复制失败，浏览器拒绝了写入剪贴板')
@@ -473,6 +495,9 @@ async function loadSessions() {
       }
     }
     applyMates()
+    applyStored(tabs.value, storedPanes(), isTerm, tabKey)
+    const cur = tabs.value.find((t) => t.id === activeTab.value)
+    if (cur?.mateOf) activeTab.value = hostOf(tabs.value, cur).id
     if (!activeTab.value && shownTabs.value.length) activeTab.value = shownTabs.value[0].id
   } catch (e) {
     report(e)
@@ -496,7 +521,7 @@ function saveMates() {
     for (const [host, mate] of Object.entries(storedMates())) if (!tabs.value.some((t) => t.id === host || t.id === mate)) out[host] = mate
   }
   for (const t of tabs.value) {
-    const host = t.mateOf ? tabs.value.find((h) => h.uid === t.mateOf) : undefined
+    const host = t.mateOf && t.kind === FILES ? tabs.value.find((h) => h.uid === t.mateOf) : undefined
     if (host) out[host.id] = t.id
   }
   writeStore(MATES_KEY, JSON.stringify(out))
@@ -511,7 +536,27 @@ function applyMates() {
     if (activeTab.value === mate.id) activeTab.value = host.id
   }
 }
-watch(() => tabs.value.map((t) => `${t.id}:${t.mateOf ?? ''}`).join(), saveMates)
+// 哪些终端并排在一个标签里，也记在浏览器里。
+const PANES_KEY = 'webssh.termPanes'
+function storedPanes(): StoredPanes {
+  try {
+    return JSON.parse(readStore(PANES_KEY) ?? '{}') ?? {}
+  } catch {
+    return {}
+  }
+}
+function savePanes() {
+  const cur = toStored(tabs.value, isTerm)
+  const out = keepUnseenMates ? keepUnseen(storedPanes(), cur, new Set(tabs.value.map((t) => t.id))) : cur
+  writeStore(PANES_KEY, JSON.stringify(out))
+}
+watch(
+  () => tabs.value.map((t) => `${t.id}:${t.mateOf ?? ''}`).join(),
+  () => {
+    saveMates()
+    savePanes()
+  },
+)
 
 // 经 Tailscale 的会话，Agent 之间的路径会变（刚连上常是 DERP，随后升级为直连），定时刷新标签上的显示。
 async function refreshVia() {
@@ -595,7 +640,7 @@ onBeforeUnmount(() => window.clearInterval(nowTimer))
 
 // 状态栏上的连接情况：只有当前标签是开着的终端时才有。本机终端没有网络，只显示流量。
 const activeNet = computed(() => {
-  const t = tabs.value.find((t) => t.id === activeTab.value)
+  const t = activePane.value
   if (!t || t.kind === FILES || t.state !== 'open') return null
   const n = nets[t.id]
   if (!n) return null
@@ -628,6 +673,11 @@ onMounted(() => {
     window.setTimeout(() => {
       keepUnseenMates = false
       saveMates()
+      // 到这时还没回来的会话不会回来了：第一个面板没了的那些组，让剩下的仍并排。
+      applyStored(tabs.value, storedPanes(), isTerm, tabKey, undefined, true)
+      const cur = tabs.value.find((t) => t.id === activeTab.value)
+      if (cur?.mateOf) activeTab.value = hostOf(tabs.value, cur).id
+      savePanes()
     }, 10_000),
   )
   loadTerminals()
@@ -680,17 +730,58 @@ function estimateSize() {
   }
 }
 
-// 新开的文件会话放在哪：mateOf 指的那个标签还开着双栏并且右边空着，就放它右边；否则是一个新标签。
-function placeFiles(session: { id: string }, tab: Tab, mateOf?: number) {
-  const host = mateOf ? tabs.value.find((t) => t.uid === mateOf && t.split && !mateFor(t)) : undefined
-  if (host) tab.mateOf = mateOf
+// 新开的会话放在哪。mateOf 指的那个标签还放得下，就放进它里面：文件是"开着双栏并且右边空着"，
+// 终端是"并排的还不到上限"。否则是一个新标签。
+// mateOf 是那个标签的 layerKey：终端标签的主换了人（关掉、重连）它也不变；文件标签的就是 uid。
+function place(tab: Tab, mateOf?: number) {
+  const host = mateOf ? tabs.value.find((t) => !t.mateOf && layerKey(t) === mateOf) : undefined
+  if (tab.kind === FILES) {
+    const ok = !!host && host.kind === FILES && !!host.split && !mateFor(host)
+    if (ok) tab.mateOf = tabKey(host)
+    tabs.value.push(tab)
+    if (!ok) activeTab.value = tab.id
+    return
+  }
   tabs.value.push(tab)
-  if (!host) activeTab.value = session.id
+  const added = tabs.value[tabs.value.length - 1]
+  if (host && isTerm(host) && adopt(tabs.value, host, added, tabKey)) {
+    host.split = false
+    host.focus = added.id
+  } else activeTab.value = tab.id
+}
+
+// 重新连接后换了会话：在原位置用 fresh 替换 old，旧会话结束掉。并排的其他面板不动。
+function swapTerm(old: Tab, fresh: Tab) {
+  // 旧面板已经不在了（等连接的时候被关掉，或已被另一次重连换掉）：什么都不动。
+  if (!tabs.value.includes(old)) return false
+  const host = hostOf(tabs.value, old)
+  const wasHost = host === old
+  if (wasHost) {
+    // fresh 还没放进数组，这些要先设好。
+    fresh.layer = layerKey(old)
+    fresh.split = old.split
+    fresh.focus = !old.focus || old.focus === old.id ? undefined : old.focus
+  }
+  if (!swapIn(tabs.value, old, fresh, tabKey)) return false
+  cancelAuto(old)
+  panes.delete(old.id)
+  if (!wasHost && host.focus === old.id) host.focus = fresh.id
+  if (activeTab.value === old.id) activeTab.value = fresh.id
+  api.closeSession(old.id).catch(() => {})
+  return true
+}
+// 新会话落到界面上：没有要替换的面板，就按 mateOf 放；有的话原位替换。要替换的面板已经不在
+// 了（等连接的时候被用户关掉，或自动重连先一步换掉了它），这个新会话没人要，直接结束，
+// 不让它冒成一个新标签。
+function land(tab: Tab, mateOf?: number, replace?: Tab) {
+  if (!replace) place(tab, mateOf)
+  else if (!swapTerm(replace, tab)) api.closeSession(tab.id).catch(() => {})
 }
 
 // files 为真时打开的是文件：连接过程一样，连上之后开的是文件面板。dir 是文件面板一开始显示的目录。
-// mateOf 不为空时，文件开在那个标签的右边一栏。
-async function connect(asset: Asset, acceptHostKey?: string, path?: string, files = false, dir?: string, mateOf?: number) {
+// mateOf 不为空时，开在那个标签里（文件是右边一栏，终端是并排的下一个面板）。
+// replace 不为空时，连上之后在原位置替换它（并排的终端手动重新连接）。
+async function connect(asset: Asset, acceptHostKey?: string, path?: string, files = false, dir?: string, mateOf?: number, replace?: Tab) {
   if (connecting.value) return
   connecting.value = asset.id
   failure.value = null
@@ -699,8 +790,7 @@ async function connect(asset: Asset, acceptHostKey?: string, path?: string, file
     const { session, warning } = files
       ? await api.openFiles(asset.id, acceptHostKey, path)
       : await api.openSession(asset.id, cols, rows, acceptHostKey, path)
-    placeFiles(
-      session,
+    land(
       {
         id: session.id,
         assetId: asset.id,
@@ -715,11 +805,12 @@ async function connect(asset: Asset, acceptHostKey?: string, path?: string, file
         detail: '',
       },
       mateOf,
+      replace,
     )
     // 隧道刚建好，稍等一下就能拿到实际路径。
     if (session.transport === 'tailscale') window.setTimeout(refreshVia, 1500)
     if (warning) message.warning(warning, { duration: 8000, closable: true })
-    if (narrow.value && !mateOf) drawerOpen.value = false
+    if (narrow.value && !mateOf && !replace) drawerOpen.value = false
     // 主机公钥或自动找到的出口节点可能刚写回条目。
     if (acceptHostKey || (session.path !== 'direct' && !asset.exitNode)) load()
   } catch (e) {
@@ -734,12 +825,13 @@ async function connect(asset: Asset, acceptHostKey?: string, path?: string, file
         choices: (err.data.paths as PathChoice[] | undefined) ?? hostKeyPrompt.value?.choices ?? [],
         files,
         mateOf,
+        replace,
       }
     } else if (err.code === 'UNAUTHORIZED' || err.code === 'VAULT_LOCKED') {
       emit('refresh')
     } else {
       hostKeyPrompt.value = null
-      failure.value = { asset, code: err.code, message: err.message, steps: (err.data.steps as ConnectStep[] | undefined) ?? [], files, mateOf }
+      failure.value = { asset, code: err.code, message: err.message, steps: (err.data.steps as ConnectStep[] | undefined) ?? [], files, mateOf, replace }
     }
   } finally {
     connecting.value = ''
@@ -748,16 +840,15 @@ async function connect(asset: Asset, acceptHostKey?: string, path?: string, file
 
 // 打开本机终端：Agent 所在机器自己的 shell，不经过保险库里的资产。
 const LOCAL = 'local'
-async function connectLocal() {
+async function connectLocal(mateOf?: number, replace?: Tab) {
   if (connecting.value) return
   connecting.value = LOCAL
   failure.value = null
   try {
     const { cols, rows } = estimateSize()
     const { session } = await api.openLocalSession(cols, rows)
-    tabs.value.push({ id: session.id, assetId: '', title: session.title, path: session.path, pathName: '', transport: '', via: '', state: 'connecting', detail: '' })
-    activeTab.value = session.id
-    if (narrow.value) drawerOpen.value = false
+    land({ id: session.id, assetId: '', title: session.title, path: session.path, pathName: '', transport: '', via: '', state: 'connecting', detail: '' }, mateOf, replace)
+    if (narrow.value && !mateOf && !replace) drawerOpen.value = false
   } catch (e) {
     const err = e as ApiError
     if (err.code === 'UNAUTHORIZED' || err.code === 'VAULT_LOCKED' || err.code === 'LOCAL_SHELL_DISABLED') emit('refresh')
@@ -775,7 +866,7 @@ async function connectLocalFiles(mateOf?: number) {
   failure.value = null
   try {
     const { session } = await api.openLocalFiles()
-    placeFiles(session, { id: session.id, assetId: '', kind: FILES, title: session.title, path: session.path, pathName: '', transport: '', via: '', state: 'connecting', detail: '' }, mateOf)
+    place({ id: session.id, assetId: '', kind: FILES, title: session.title, path: session.path, pathName: '', transport: '', via: '', state: 'connecting', detail: '' }, mateOf)
     if (narrow.value && !mateOf) drawerOpen.value = false
   } catch (e) {
     const err = e as ApiError
@@ -793,7 +884,7 @@ async function connectNodeFiles(node: string, mateOf?: number) {
   failure.value = null
   try {
     const { session } = await api.openNodeFiles(node)
-    placeFiles(session, { id: session.id, assetId: '', kind: FILES, node, title: session.title, path: session.path, pathName: session.pathName ?? '', transport: session.transport ?? '', via: '', state: 'connecting', detail: '' }, mateOf)
+    place({ id: session.id, assetId: '', kind: FILES, node, title: session.title, path: session.path, pathName: session.pathName ?? '', transport: session.transport ?? '', via: '', state: 'connecting', detail: '' }, mateOf)
     if (session.transport === 'tailscale') window.setTimeout(refreshVia, 1500)
     if (narrow.value && !mateOf) drawerOpen.value = false
   } catch (e) {
@@ -817,10 +908,45 @@ async function closeSplit(t: Tab) {
   if (mate) await closeTab(mate)
   if (!mateFor(t)) t.split = false
 }
-function openMate(t: Tab, target: Asset | RemoteTerminal | 'local') {
+function openMate(t: Tab, target: Asset | RemoteTerminal | 'local' | { tab: string }) {
   if (target === 'local') connectLocalFiles(tabKey(t))
+  else if ('tab' in target) return // 只有终端分屏的选择栏会给出这一种
   else if ('node' in target) connectNodeFiles(target.node, tabKey(t))
   else connect(target, undefined, undefined, true, undefined, tabKey(t))
+}
+
+// ---- 终端分屏 ----
+
+// 顶栏上的分屏按钮：在当前终端标签的右边开一栏，先让用户选要打开什么。
+function splitTerm() {
+  const t = activeHost.value
+  if (!t || !isTerm(t)) return
+  if (!canAdd(tabs.value, t)) return void message.info('一个标签最多并排 4 个终端')
+  t.split = true
+}
+// 可以移进来的：别的只有一个面板的终端标签。
+const adoptable = (t: Tab) => shownTabs.value.filter((x) => x !== t && isTerm(x) && termsOf(x).length === 1).map((x) => ({ id: x.id, title: x.title, note: pathLabel(x) }))
+function openPane(t: Tab, target: Asset | RemoteTerminal | 'local' | { tab: string }) {
+  if (target === 'local') connectLocal(layerKey(t))
+  else if ('tab' in target) {
+    // 已经开着的终端：只是挪个地方，会话不动。
+    const x = tabs.value.find((x) => x.id === target.tab)
+    if (!x || !adopt(tabs.value, t, x, tabKey)) return
+    x.split = false
+    x.focus = undefined
+    t.split = false
+    t.focus = x.id
+  } else if ('node' in target) connectRemote(target.node, layerKey(t))
+  else connect(target, undefined, undefined, false, undefined, layerKey(t))
+}
+// 把键盘焦点交给标签里的某个面板。焦点记录没变时属性不会变，所以直接叫面板取焦点。
+function focusPane(t: Tab, p: Tab) {
+  t.focus = p.id
+  nextTick(() => panes.get(p.id)?.focus())
+}
+function closePicker(t: Tab) {
+  t.split = false
+  focusPane(t, focusedOf(t))
 }
 
 // 其他 Agent 的终端：在线并且在自己那边打开了开关的才列出来。
@@ -835,17 +961,16 @@ async function loadTerminals(refresh = false) {
   }
 }
 
-async function connectRemote(node: string) {
+async function connectRemote(node: string, mateOf?: number, replace?: Tab) {
   if (connecting.value) return
   connecting.value = 'remote:' + node
   failure.value = null
   try {
     const { cols, rows } = estimateSize()
     const { session } = await api.openRemoteSession(node, cols, rows)
-    tabs.value.push({ id: session.id, assetId: '', kind: 'remote', title: session.title, path: session.path, pathName: session.pathName ?? '', transport: session.transport ?? '', via: '', state: 'connecting', detail: '' })
-    activeTab.value = session.id
+    land({ id: session.id, assetId: '', kind: 'remote', title: session.title, path: session.path, pathName: session.pathName ?? '', transport: session.transport ?? '', via: '', state: 'connecting', detail: '' }, mateOf, replace)
     if (session.transport === 'tailscale') window.setTimeout(refreshVia, 1500)
-    if (narrow.value) drawerOpen.value = false
+    if (narrow.value && !mateOf && !replace) drawerOpen.value = false
   } catch (e) {
     const err = e as ApiError
     if (err.code === 'UNAUTHORIZED' || err.code === 'VAULT_LOCKED') emit('refresh')
@@ -860,19 +985,19 @@ function acceptHostKey() {
   const p = hostKeyPrompt.value
   if (!p) return
   hostKeyPrompt.value = null
-  connect(p.asset, p.fingerprint, p.path, p.files, undefined, p.mateOf)
+  connect(p.asset, p.fingerprint, p.path, p.files, undefined, p.mateOf, p.replace)
 }
 
 // 首次连接时改选路径：按新路径重新取一次指纹，不发送凭据。
 function choosePath(path: string) {
   const p = hostKeyPrompt.value
   if (!p || path === p.path) return
-  connect(p.asset, undefined, path, p.files, undefined, p.mateOf)
+  connect(p.asset, undefined, path, p.files, undefined, p.mateOf, p.replace)
 }
 
 function retry() {
   const f = failure.value
-  if (f) connect(f.asset, undefined, undefined, f.files, undefined, f.mateOf)
+  if (f) connect(f.asset, undefined, undefined, f.files, undefined, f.mateOf, f.replace)
 }
 
 async function closeTab(tab: Tab) {
@@ -898,12 +1023,67 @@ async function closeTab(tab: Tab) {
     } catch {
       /* 会话已不存在 */
     }
-    const i = tabs.value.indexOf(t)
-    if (i >= 0) tabs.value.splice(i, 1)
+    if (isTerm(t)) dropTerm(t)
+    else {
+      const i = tabs.value.indexOf(t)
+      if (i >= 0) tabs.value.splice(i, 1)
+    }
     panes.delete(t.id)
     filePanes.delete(tabKey(t))
   }
-  if (activeTab.value === tab.id) activeTab.value = shownTabs.value[Math.min(at, shownTabs.value.length - 1)]?.id ?? ''
+  // at 是关之前量的：那时它还是并排里的依附者（不在标签栏上）的话是 -1，按 0 算。
+  if (activeTab.value === tab.id) activeTab.value = shownTabs.value[Math.max(0, Math.min(at, shownTabs.value.length - 1))]?.id ?? ''
+}
+
+// 从界面上拿掉一个终端面板。并排时其余面板留在原标签里：拿掉的是主，下一个面板接替它；
+// 拿掉的面板有焦点，焦点交给相邻的面板。
+function dropTerm(t: Tab) {
+  const host = hostOf(tabs.value, t)
+  const members = termsOf(host)
+  const i = members.indexOf(t)
+  const next = members[i + 1] ?? members[i - 1]
+  const hadFocus = focusedOf(host) === t
+  const heir = detach(tabs.value, t, tabKey)
+  if (heir) {
+    heir.layer = layerKey(t)
+    heir.split = t.split
+    heir.focus = hadFocus ? heir.id : t.focus
+    if (activeTab.value === t.id) activeTab.value = heir.id
+  } else if (host !== t && hadFocus) host.focus = next?.id
+}
+
+// 关闭标签栏上的一个标签。里面并排着几个终端时一起关，只问一次。
+async function closeGroup(t: Tab) {
+  const members = isTerm(t) ? termsOf(t) : [t]
+  if (members.length < 2) return closeTab(t)
+  const key = layerKey(t)
+  const live = members.filter((p) => p.state === 'open').length
+  if (
+    live &&
+    !(await confirm({
+      title: `关闭这 ${members.length} 个终端？`,
+      content: live === members.length ? `这会结束这个标签里的 ${live} 个会话。` : `这会结束这个标签里还在运行的 ${live} 个会话。`,
+      confirmText: '全部关闭',
+      danger: true,
+    }))
+  )
+    return
+  // 等确认的时候标签里可能变了（新面板连上了、有面板自动重连换了会话、主换了人）：按现在的算。
+  const host = shownTabs.value.find((x) => layerKey(x) === key)
+  if (!host) return
+  const now = termsOf(host)
+  const at = shownTabs.value.indexOf(host)
+  const wasActive = activeTab.value === host.id
+  // 先一次从界面上拿掉，再去结束会话：中间不留"主没了、依附者还挂着"的状态。
+  // 这之后才连上的面板找不到这个标签，会各自成为新标签，不会看不见。
+  for (const p of now) {
+    cancelAuto(p)
+    const i = tabs.value.indexOf(p)
+    if (i >= 0) tabs.value.splice(i, 1)
+    panes.delete(p.id)
+  }
+  if (wasActive) activeTab.value = shownTabs.value[Math.max(0, Math.min(at, shownTabs.value.length - 1))]?.id ?? ''
+  await Promise.all(now.map((p) => api.closeSession(p.id).catch(() => {})))
 }
 
 function reconnect(tab: Tab) {
@@ -914,6 +1094,14 @@ function reconnect(tab: Tab) {
     // 文件标签原地换一个会话：面板留着，没传完的任务接着传。
     tab.retries = 0
     return void autoReconnect(tab)
+  }
+  if (tab.mateOf || termsOf(tab).length > 1) {
+    // 并排着的面板：先连上再原位替换，位置不变，别的面板不受影响。
+    // 单独一个面板的标签还是下面的老办法（先关掉再连），不改它的行为。
+    if (asset) connect(asset, undefined, undefined, false, undefined, undefined, tab)
+    else if (tab.kind === 'remote') connectRemote(tab.path, undefined, tab)
+    else connectLocal(undefined, tab)
+    return
   }
   const i = tabs.value.indexOf(tab)
   tabs.value.splice(i, 1)
@@ -1014,10 +1202,7 @@ async function autoReconnect(tab: Tab) {
       detail: '',
       retries: tab.retries,
     }
-    tabs.value.splice(at, 1, fresh)
-    panes.delete(tab.id)
-    if (activeTab.value === tab.id) activeTab.value = fresh.id
-    api.closeSession(tab.id).catch(() => {})
+    swapTerm(tab, fresh)
     message.info(`"${fresh.title}" 的连接中断过，已重新连接。这是一个新的终端。`, { duration: 6000 })
   } catch (e) {
     const err = e as ApiError
@@ -1175,13 +1360,13 @@ const liveAssets = computed(() => new Set(tabs.value.filter((t) => t.state === '
 
 // 当前终端标签对应的资产：顶栏上的"文件"按钮打开它的文件，走和终端相同的路径。
 const activeAsset = computed(() => {
-  const t = tabs.value.find((t) => t.id === activeTab.value)
+  const t = activePane.value
   if (!t || t.kind || !t.assetId) return null
   const asset = assets.value.find((a) => a.id === t.assetId)
   return asset ? { asset, path: t.path } : null
 })
 // 当前标签是不是终端（SSH、本机或远程终端）：是的话顶栏显示复制按钮。文件标签没有终端。
-const activeTerminal = computed(() => tabs.value.some((t) => t.id === activeTab.value && t.kind !== FILES))
+const activeTerminal = computed(() => !!activeHost.value && isTerm(activeHost.value))
 const liveRemotes = computed(() => new Set(tabs.value.filter((t) => t.state === 'open' && t.kind === 'remote').map((t) => t.path)))
 const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.path === LOCAL && t.kind !== FILES))
 </script>
@@ -1344,7 +1529,7 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
         <div class="tabs" role="tablist">
           <div
             v-for="t in shownTabs"
-            :key="tabKey(t)"
+            :key="layerKey(t)"
             class="tab"
             role="tab"
             tabindex="0"
@@ -1353,23 +1538,24 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
             :title="t.detail"
             @click="activeTab = t.id"
             @keydown.enter.self="activeTab = t.id"
-            @auxclick.middle="closeTab(t)"
+            @auxclick.middle="closeGroup(t)"
           >
             <span class="dot" :class="{ ok: t.state === 'open', warn: t.state === 'connecting', bad: t.state === 'exited' || t.state === 'lost' }" />
             <FolderOpen v-if="t.kind === FILES" :size="13" class="kind" aria-label="文件" />
-            <span class="title">{{ t.title }}<template v-if="t.split && mateFor(t)"> ⇄ {{ mateFor(t)!.title }}</template></span>
+            <span class="title">{{ t.title }}<template v-if="t.kind === FILES && t.split && mateFor(t)"> ⇄ {{ mateFor(t)!.title }}</template><template v-else-if="isTerm(t) && termsOf(t).length > 1"> +{{ termsOf(t).length - 1 }}</template></span>
             <span class="path" :class="{ relay: t.path !== 'direct' }" :title="pathTitle(t)">{{ pathLabel(t) }}</span>
-            <button class="icon-btn small close" aria-label="关闭会话" title="关闭会话" @click.stop="closeTab(t)"><X :size="13" /></button>
+            <button class="icon-btn small close" aria-label="关闭会话" title="关闭会话" @click.stop="closeGroup(t)"><X :size="13" /></button>
           </div>
         </div>
         <IconBtn v-if="activeTerminal" label="复制选中内容" @click="copyTermSelection"><Copy :size="16" /></IconBtn>
+        <IconBtn v-if="activeTerminal" label="分屏：在右边再开一个终端" :accent="!!activeHost?.split" @click="splitTerm"><Columns2 :size="16" /></IconBtn>
         <IconBtn v-if="activeAsset" label="打开这台主机的文件" :disabled="!!connecting" @click="connect(activeAsset.asset, undefined, activeAsset.path, true)">
           <LoaderCircle v-if="connecting === activeAsset.asset.id" :size="16" class="spin" />
           <FolderOpen v-else :size="16" />
         </IconBtn>
       </div>
       <div ref="stage" class="stage">
-        <div v-for="t in shownTabs" v-show="t.id === activeTab" :key="tabKey(t)" class="layer">
+        <div v-for="t in shownTabs" v-show="t.id === activeTab" :key="layerKey(t)" class="layer">
           <div v-if="t.kind === FILES" class="duo" :class="{ split: t.split }">
             <div v-for="p in panesOf(t)" :key="tabKey(p)" class="half">
               <FilePane
@@ -1408,23 +1594,40 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
               <EndpointPicker :assets="sshAssets" :local="!!status.localShell" :remotes="remotes.filter((r) => r.files)" :busy="connecting" @pick="(x) => openMate(t, x)" @close="t.split = false" />
             </div>
           </div>
-          <TerminalPane
-            v-else
-            :ref="(el) => el && panes.set(t.id, el as InstanceType<typeof TerminalPane>)"
-            :session-id="t.id"
-            :active="t.id === activeTab"
-            @state="(s, d, abnormal) => onPaneState(t, s, d, abnormal)"
-            @net="(s) => onNet(t, s)"
-          >
-            <template #banner-actions>
-              <template v-if="t.state === 'exited' || t.state === 'lost'">
-                <span v-if="t.autoNote" class="auto-note">{{ t.autoNote }}</span>
-                <NButton v-if="t.retryTimer" size="small" quaternary @click="cancelAuto(t)">取消自动重连</NButton>
-                <NButton size="small" type="primary" @click="reconnect(t)">{{ t.retryTimer ? '立即重连' : '重新连接' }}</NButton>
-                <NButton size="small" quaternary @click="closeTab(t)">关闭标签</NButton>
-              </template>
-            </template>
-          </TerminalPane>
+          <div v-else class="term-row">
+            <div v-for="p in termsOf(t)" :key="tabKey(p)" class="cell" :class="{ focused: termsOf(t).length > 1 && focusedOf(t) === p }">
+              <!-- 标题行不抢键盘焦点：点它只是把焦点交给这个终端。 -->
+              <div v-if="termsOf(t).length > 1" class="cell-head" @mousedown.prevent="focusPane(t, p)">
+                <span class="dot" :class="{ ok: p.state === 'open', warn: p.state === 'connecting', bad: p.state === 'exited' || p.state === 'lost' }" />
+                <span class="title" :title="p.detail">{{ p.title }}</span>
+                <span class="path" :class="{ relay: p.path !== 'direct' }" :title="pathTitle(p)">{{ pathLabel(p) }}</span>
+                <button class="icon-btn small" aria-label="关闭这个终端" title="关闭这个终端" @click.stop="closeTab(p)"><X :size="13" /></button>
+              </div>
+              <div class="cell-body">
+                <TerminalPane
+                  :ref="(el) => el && panes.set(p.id, el as InstanceType<typeof TerminalPane>)"
+                  :session-id="p.id"
+                  :active="t.id === activeTab"
+                  :focused="t.id === activeTab && focusedOf(t) === p"
+                  @focus="t.focus = p.id"
+                  @state="(s, d, abnormal) => onPaneState(p, s, d, abnormal)"
+                  @net="(s) => onNet(p, s)"
+                >
+                  <template #banner-actions>
+                    <template v-if="p.state === 'exited' || p.state === 'lost'">
+                      <span v-if="p.autoNote" class="auto-note">{{ p.autoNote }}</span>
+                      <NButton v-if="p.retryTimer" size="small" quaternary @click="cancelAuto(p)">取消自动重连</NButton>
+                      <NButton size="small" type="primary" @click="reconnect(p)">{{ p.retryTimer ? '立即重连' : '重新连接' }}</NButton>
+                      <NButton size="small" quaternary @click="closeTab(p)">{{ termsOf(t).length > 1 ? '关闭这个终端' : '关闭标签' }}</NButton>
+                    </template>
+                  </template>
+                </TerminalPane>
+              </div>
+            </div>
+            <div v-if="t.split" class="cell">
+              <EndpointPicker mode="terminal" :assets="sshAssets" :local="!!status.localShell" :remotes="remotes" :opened="adoptable(t)" :busy="connecting" @pick="(x) => openPane(t, x)" @close="closePicker(t)" />
+            </div>
+          </div>
         </div>
         <div v-if="!tabs.length" class="welcome">
           <span class="art"><SquareTerminal :size="34" :stroke-width="1.5" /></span>
@@ -1785,6 +1988,21 @@ li.empty:hover { background: none; }
 .duo .half { position: relative; flex: 1 1 0; min-width: 0; min-height: 0; }
 .duo .half + .half { border-left: 1px solid var(--line); }
 .narrow .duo { flex-direction: column; }
+/* 终端并排：等宽的几格，每格上面一行标题（只有一格时没有）。 */
+.term-row { position: absolute; inset: 0; display: flex; }
+.term-row .cell { position: relative; flex: 1 1 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.term-row .cell + .cell { border-left: 1px solid var(--line); }
+.term-row .cell-body { position: relative; flex: 1; min-height: 0; }
+.cell-head {
+  flex: none; display: flex; align-items: center; gap: 6px;
+  height: 28px; padding: 0 6px 0 12px;
+  border-bottom: 1px solid var(--line); background: var(--panel);
+  color: var(--muted); font-size: 12px; cursor: default; user-select: none;
+}
+.cell-head .title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.cell-head .path { flex: none; font-size: 11px; line-height: 17px; padding: 0 7px; border-radius: 999px; background: var(--hover); color: var(--muted); }
+.cell-head .path.relay { background: var(--accent-soft); color: var(--accent); }
+.cell.focused .cell-head { color: var(--text); box-shadow: inset 0 -2px 0 var(--accent); }
 .narrow .duo .half + .half { border-left: 0; border-top: 1px solid var(--line); }
 .auto-note { flex: 1 1 16em; font-size: 12px; opacity: 0.85; margin-right: 4px; }
 .welcome { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 24px; text-align: center; color: var(--muted); }
