@@ -3,6 +3,7 @@ import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { streamURL, type ConnStats } from '../api'
+import { copyOutcome, type CopyOutcome } from '../clipboard'
 import { MONO, terminalTheme } from '../theme'
 
 // 一个终端标签页：把 xterm.js 附着到 Agent 里的会话。
@@ -143,19 +144,12 @@ function reattach() {
   attach()
 }
 
-// HTTP 页面下浏览器的新剪贴板接口不可用，复制用旧式接口。
-function copySelection() {
-  const text = term.getSelection()
-  if (!text) return
-  const ta = document.createElement('textarea')
-  ta.value = text
-  ta.style.position = 'fixed'
-  ta.style.opacity = '0'
-  document.body.appendChild(ta)
-  ta.select()
-  document.execCommand('copy')
-  ta.remove()
+// 复制终端里选中的文字。快捷键和标签栏上的复制按钮都走这里。
+// 不管结果如何都把焦点还给终端：按钮在终端外面，点它会把焦点带走。选区不动。
+function copySelection(): CopyOutcome {
+  const outcome = copyOutcome(term.getSelection())
   term.focus()
+  return outcome
 }
 
 onMounted(() => {
@@ -220,7 +214,7 @@ onBeforeUnmount(() => {
   term.dispose()
 })
 
-defineExpose({ reattach, focus: () => term.focus() })
+defineExpose({ reattach, copySelection, focus: () => term.focus() })
 </script>
 
 <template>

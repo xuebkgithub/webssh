@@ -25,7 +25,7 @@ relay-image:
 test:
 	go vet ./...
 	go test -race ./...
-	cd web && pnpm typecheck
+	cd web && pnpm typecheck && pnpm test
 
 # 加上要连 Vaultwarden 的集成测试（internal/vault 的 TestIntegrationLifecycle、internal/webapi
 # 和 cmd/agent 的全部），要几分钟。需要本机的临时 Vaultwarden 容器，地址在 dev.env 的
@@ -34,7 +34,7 @@ test:
 test-all:
 	go vet ./...
 	WEBSSH_INTEGRATION=1 go test ./...
-	cd web && pnpm typecheck
+	cd web && pnpm typecheck && pnpm test
 
 # 六个平台的 Agent，纯 Go，不用 cgo。
 cross:

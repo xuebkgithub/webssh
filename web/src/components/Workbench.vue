@@ -419,6 +419,14 @@ function openForward(a: Asset) {
   const url = forwardURL(a)
   if (url) window.open(url, '_blank', 'noopener')
 }
+// 标签栏上的复制按钮：复制当前终端里选中的文字。
+function copyTermSelection() {
+  const outcome = panes.get(activeTab.value)?.copySelection()
+  if (outcome === 'copied') message.success('已复制')
+  else if (outcome === 'empty') message.info('先在终端里选中要复制的文字')
+  else if (outcome === 'failed') message.warning('复制失败，浏览器拒绝了写入剪贴板')
+}
+
 function copyForward(a: Asset) {
   const text = forwardAddr(a)
   // HTTP 页面下没有新的剪贴板接口，用旧式的办法。
@@ -1172,6 +1180,8 @@ const activeAsset = computed(() => {
   const asset = assets.value.find((a) => a.id === t.assetId)
   return asset ? { asset, path: t.path } : null
 })
+// 当前标签是不是终端（SSH、本机或远程终端）：是的话顶栏显示复制按钮。文件标签没有终端。
+const activeTerminal = computed(() => tabs.value.some((t) => t.id === activeTab.value && t.kind !== FILES))
 const liveRemotes = computed(() => new Set(tabs.value.filter((t) => t.state === 'open' && t.kind === 'remote').map((t) => t.path)))
 const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.path === LOCAL && t.kind !== FILES))
 </script>
@@ -1352,6 +1362,7 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
             <button class="icon-btn small close" aria-label="关闭会话" title="关闭会话" @click.stop="closeTab(t)"><X :size="13" /></button>
           </div>
         </div>
+        <IconBtn v-if="activeTerminal" label="复制选中内容" @click="copyTermSelection"><Copy :size="16" /></IconBtn>
         <IconBtn v-if="activeAsset" label="打开这台主机的文件" :disabled="!!connecting" @click="connect(activeAsset.asset, undefined, activeAsset.path, true)">
           <LoaderCircle v-if="connecting === activeAsset.asset.id" :size="16" class="spin" />
           <FolderOpen v-else :size="16" />
