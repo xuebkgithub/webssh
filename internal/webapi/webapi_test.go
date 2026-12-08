@@ -10,6 +10,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -374,4 +375,152 @@ func TestRequestGuards(t *testing.T) {
 	if err == nil || resp == nil || resp.StatusCode != 403 {
 		t.Errorf("跨站 WebSocket 应被拒绝: %v", err)
 	}
+}
+
+// ---- 控制端与旁观端 ----
+
+func (h *harness) streamAs(id, client string) *websocket.Conn {
+	h.t.Helper()
+	u := strings.Replace(h.ts.URL, "http", "ws", 1) + "/api/v1/sessions/" + id + "/stream"
+	if client != "" {
+		u += "?client=" + url.QueryEscape(client)
+	}
+	c, _, err := websocket.Dial(context.Background(), u, &websocket.DialOptions{HTTPHeader: h.cookieHeader()})
+	if err != nil {
+		h.t.Fatalf("附着失败: %v", err)
+	}
+	return c
+}
+
+// readMsg 读到下一条类型为 typ 的 JSON 消息为止，中间的输出和其他消息丢掉。
+func readMsg(t *testing.T, c *websocket.Conn, typ string) map[string]any {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for {
+		kind, data, err := c.Read(ctx)
+		if err != nil {
+			t.Fatalf("等待 %q 消息时连接结束: %v", typ, err)
+		}
+		if kind != websocket.MessageText {
+			continue
+		}
+		var m map[string]any
+		_ = json.Unmarshal(data, &m)
+		if m["t"] == typ {
+			return m
+		}
+	}
+}
+
+func sendText(t *testing.T, c *websocket.Conn, text string) {
+	t.Helper()
+	if err := c.Write(context.Background(), websocket.MessageText, []byte(text)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (h *harness) controlled(sid string) any {
+	h.t.Helper()
+	for _, s := range h.must("GET", "/sessions", nil)["sessions"].([]any) {
+		if m := s.(map[string]any); m["id"] == sid {
+			return m["controlled"]
+		}
+	}
+	h.t.Fatalf("会话列表里没有 %s", sid)
+	return nil
+}
+
+// TestStreamControl：一个会话同一时刻只有一个控制端，旁观端的输入和尺寸不生效，可以接管。
+// 规则本身在 internal/session 里有单元测试，这里核对数据流的接线。
+func TestStreamControl(t *testing.T) {
+	base := vaulttest.LocalServer(t)
+	const password = "master password 主密码"
+	email := vaulttest.Register(t, base, password)
+	sshd := sshtest.Start(t, "host-pw", nil)
+	host, port, _ := strings.Cut(sshd.Addr, ":")
+	p, _ := strconv.Atoi(port)
+	h := newHarness(t)
+	h.must("POST", "/setup", map[string]any{"serverUrl": base, "email": email})
+	h.must("POST", "/login", map[string]any{"password": password})
+	asset := h.must("POST", "/assets", map[string]any{"name": "控制权", "host": host, "port": p, "username": "u", "password": "host-pw"})
+	fp := ssh.FingerprintSHA256(sshd.HostKey.PublicKey())
+	res := h.must("POST", "/sessions", map[string]any{"assetId": asset["id"], "cols": 120, "rows": 30, "acceptHostKey": fp})
+	sid := res["session"].(map[string]any)["id"].(string)
+	if h.controlled(sid) != false {
+		t.Fatal("没有连接附着时不该有控制端")
+	}
+
+	// 第一个附着的是控制端，第二个是旁观端，并得知终端的尺寸。
+	a := h.streamAs(sid, "tab-a")
+	defer func() { _ = a.CloseNow() }()
+	if st := readMsg(t, a, "status"); st["control"] != true {
+		t.Fatalf("第一个附着的应是控制端: %v", st)
+	}
+	sendText(t, a, `{"t":"resize","cols":100,"rows":40}`)
+	readUntil(t, a, "size:100x40")
+	b := h.streamAs(sid, "tab-b")
+	defer func() { _ = b.CloseNow() }()
+	st := readMsg(t, b, "status")
+	if st["control"] != false || st["controlled"] != true || st["cols"] != float64(100) || st["rows"] != float64(40) {
+		t.Fatalf("第二个附着的应是旁观端，并带终端尺寸: %v", st)
+	}
+	if h.controlled(sid) != true {
+		t.Fatal("会话列表应显示有控制端")
+	}
+
+	// 旁观端的输入和尺寸不生效；控制端的生效，旁观端看得到输出和新尺寸。
+	send(t, b, "viewer\n")
+	sendText(t, b, `{"t":"resize","cols":80,"rows":24}`)
+	send(t, a, "one\n")
+	out, _ := readUntil(t, a, "echo:one")
+	if strings.Contains(out, "viewer") || strings.Contains(out, "size:80x24") {
+		t.Fatalf("旁观端的输入或尺寸作用到了终端: %q", out)
+	}
+	readUntil(t, b, "echo:one")
+	sendText(t, a, `{"t":"resize","cols":90,"rows":20}`)
+	if sz := readMsg(t, b, "size"); sz["cols"] != float64(90) || sz["rows"] != float64(20) {
+		t.Fatalf("旁观端应收到新尺寸: %v", sz)
+	}
+
+	// 接管：双方各收到一条 control，输入换了一边。
+	sendText(t, b, `{"t":"take"}`)
+	if c := readMsg(t, b, "control"); c["you"] != true || c["held"] != true {
+		t.Fatalf("%v", c)
+	}
+	if c := readMsg(t, a, "control"); c["you"] != false || c["held"] != true {
+		t.Fatalf("%v", c)
+	}
+	send(t, a, "stale\n")
+	send(t, b, "two\n")
+	out, _ = readUntil(t, b, "echo:two")
+	if strings.Contains(out, "stale") {
+		t.Fatalf("原控制端的输入不该再生效: %q", out)
+	}
+
+	// 控制端断开：没有控制端，旁观端得到通知；它接管后恢复。
+	_ = b.CloseNow()
+	if c := readMsg(t, a, "control"); c["you"] != false || c["held"] != false {
+		t.Fatalf("%v", c)
+	}
+	if h.controlled(sid) != false {
+		t.Fatal("控制端断开后会话列表应显示没有控制端")
+	}
+	sendText(t, a, `{"t":"take"}`)
+	if c := readMsg(t, a, "control"); c["you"] != true {
+		t.Fatalf("%v", c)
+	}
+
+	// 同一个标签页重新附着，沿用控制权；别的标签页不行。
+	a2 := h.streamAs(sid, "tab-a")
+	defer func() { _ = a2.CloseNow() }()
+	if st := readMsg(t, a2, "status"); st["control"] != true {
+		t.Fatalf("同一个标签页重新附着应是控制端: %v", st)
+	}
+	c := h.streamAs(sid, "tab-c")
+	defer func() { _ = c.CloseNow() }()
+	if st := readMsg(t, c, "status"); st["control"] != false {
+		t.Fatalf("别的标签页应是旁观端: %v", st)
+	}
+	h.must("DELETE", "/sessions/"+sid, nil)
 }

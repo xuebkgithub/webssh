@@ -106,7 +106,7 @@ func TestAttachReplayAndLive(t *testing.T) {
 		t.Fatalf("%q", got)
 	}
 
-	// 第二个浏览器同时附着，输入都生效。
+	// 第二个浏览器同时附着。Session.Write 不看角色；按角色放行的是 Subscriber.Write。
 	sub2, replay2, _, _ := s.Attach()
 	if string(replay2) != "before-attach live" {
 		t.Fatalf("%q", replay2)
@@ -354,4 +354,408 @@ func TestShutdownDetaches(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("普通终端没有被结束")
 	}
+}
+
+// ---- 控制端与旁观端 ----
+
+func nextEvent(t *testing.T, sub *Subscriber) Event {
+	t.Helper()
+	select {
+	case ev := <-sub.C:
+		return ev
+	case <-time.After(3 * time.Second):
+		t.Fatal("没有等到事件")
+		return Event{}
+	}
+}
+
+func noEvent(t *testing.T, sub *Subscriber) {
+	t.Helper()
+	select {
+	case ev := <-sub.C:
+		t.Fatalf("不该有事件: %+v", ev)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func (f *fakeTerm) input() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.in.String()
+}
+
+func (f *fakeTerm) lastSize() [2]int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.sizes) == 0 {
+		return [2]int{}
+	}
+	return f.sizes[len(f.sizes)-1]
+}
+
+func attachAs(t *testing.T, s *Session, client string) *Subscriber {
+	t.Helper()
+	sub, _, _, err := s.AttachAs(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sub
+}
+
+func TestFirstAttachControls(t *testing.T) {
+	m := newMgr()
+	defer m.Shutdown()
+	s := m.Add(newFake(), Meta{Cols: 120, Rows: 30})
+	if s.Info().Controlled {
+		t.Fatal("没人附着时不该有控制端")
+	}
+	a := attachAs(t, s, "")
+	if !a.Controls() || !s.Info().Controlled {
+		t.Fatal("第一个附着的应是控制端")
+	}
+	b := attachAs(t, s, "")
+	if b.Controls() {
+		t.Fatal("第二个附着的应是旁观端")
+	}
+	if !a.Controls() {
+		t.Fatal("有人旁观不该影响控制端")
+	}
+	noEvent(t, a)
+	noEvent(t, b)
+}
+
+func TestOnlyControllerInputReachesTerminal(t *testing.T) {
+	m := newMgr()
+	defer m.Shutdown()
+	f := newFake()
+	s := m.Add(f, Meta{Cols: 80, Rows: 24})
+	a := attachAs(t, s, "")
+	b := attachAs(t, s, "")
+	if err := b.Write([]byte("echo viewer\r")); err != nil {
+		t.Fatalf("旁观端的输入应被丢弃而不是报错: %v", err)
+	}
+	if got := f.input(); got != "" {
+		t.Fatalf("旁观端的输入到了终端: %q", got)
+	}
+	if err := a.Write([]byte("ls\r")); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.input(); got != "ls\r" {
+		t.Fatalf("控制端的输入没有送达: %q", got)
+	}
+	// 旁观端照常收到输出。
+	_, _ = f.pw.Write([]byte("out"))
+	collect(t, a, 3)
+	collect(t, b, 3)
+}
+
+func TestOnlyControllerResizes(t *testing.T) {
+	m := newMgr()
+	defer m.Shutdown()
+	f := newFake()
+	s := m.Add(f, Meta{Cols: 120, Rows: 30})
+	a := attachAs(t, s, "")
+	b := attachAs(t, s, "")
+	if err := b.Resize(80, 24); err != nil {
+		t.Fatalf("旁观端的尺寸应被忽略而不是报错: %v", err)
+	}
+	if got := f.lastSize(); got != ([2]int{}) {
+		t.Fatalf("旁观端改了终端尺寸: %v", got)
+	}
+	if i := s.Info(); i.Cols != 120 || i.Rows != 30 {
+		t.Fatalf("会话记的尺寸变了: %dx%d", i.Cols, i.Rows)
+	}
+	if err := a.Resize(100, 40); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.lastSize(); got != ([2]int{100, 40}) {
+		t.Fatalf("控制端的尺寸没有生效: %v", got)
+	}
+	ev := nextEvent(t, b)
+	if ev.Size == nil || ev.Size.Cols != 100 || ev.Size.Rows != 40 {
+		t.Fatalf("旁观端应收到新尺寸: %+v", ev)
+	}
+	noEvent(t, a)
+}
+
+func wantControl(t *testing.T, sub *Subscriber, you, held bool) {
+	t.Helper()
+	ev := nextEvent(t, sub)
+	if ev.Control == nil || ev.Control.You != you || ev.Control.Held != held {
+		t.Fatalf("应收到角色变化 you=%v held=%v，实际 %+v（%+v）", you, held, ev, ev.Control)
+	}
+}
+
+func TestTakeControl(t *testing.T) {
+	m := newMgr()
+	defer m.Shutdown()
+	f := newFake()
+	s := m.Add(f, Meta{Cols: 80, Rows: 24})
+	a := attachAs(t, s, "")
+	b := attachAs(t, s, "")
+	c := attachAs(t, s, "")
+
+	if !b.Take() {
+		t.Fatal("旁观端接管应该有变化")
+	}
+	if !b.Controls() || a.Controls() {
+		t.Fatal("接管后角色不对")
+	}
+	wantControl(t, b, true, true)
+	wantControl(t, a, false, true)
+	// 第三个本来就是旁观端，会话也一直有控制端：它没有什么变化。
+	noEvent(t, c)
+
+	// 输入换了一边。
+	_ = a.Write([]byte("a"))
+	_ = b.Write([]byte("b"))
+	if got := f.input(); got != "b" {
+		t.Fatalf("接管后只有新的控制端的输入该到达终端: %q", got)
+	}
+	// 原控制端没有被断开，照常收到输出。
+	_, _ = f.pw.Write([]byte("x"))
+	collect(t, a, 1)
+}
+
+func TestTakeByControllerIsNoop(t *testing.T) {
+	m := newMgr()
+	defer m.Shutdown()
+	s := m.Add(newFake(), Meta{Cols: 80, Rows: 24})
+	a := attachAs(t, s, "")
+	b := attachAs(t, s, "")
+	if a.Take() {
+		t.Fatal("控制端自己接管不该有变化")
+	}
+	noEvent(t, a)
+	noEvent(t, b)
+}
+
+func TestControllerLeaves(t *testing.T) {
+	m := newMgr()
+	defer m.Shutdown()
+	f := newFake()
+	s := m.Add(f, Meta{Cols: 80, Rows: 24})
+	a := attachAs(t, s, "")
+	b := attachAs(t, s, "")
+	c := attachAs(t, s, "")
+
+	a.Detach()
+	if s.Info().Controlled {
+		t.Fatal("控制端离开后不该还有控制端")
+	}
+	if b.Controls() || c.Controls() {
+		t.Fatal("不该自动指定新的控制端")
+	}
+	wantControl(t, b, false, false)
+	wantControl(t, c, false, false)
+	_ = b.Write([]byte("nobody"))
+	if got := f.input(); got != "" {
+		t.Fatalf("没有控制端时谁的输入都不该到达终端: %q", got)
+	}
+
+	// 第一个接管的成为控制端，另一个旁观端得知又有控制端了。
+	if !c.Take() {
+		t.Fatal("没有控制端时接管应该有变化")
+	}
+	wantControl(t, c, true, true)
+	wantControl(t, b, false, true)
+}
+
+func TestNextAttachControlsWhenVacant(t *testing.T) {
+	m := newMgr()
+	defer m.Shutdown()
+	s := m.Add(newFake(), Meta{Cols: 80, Rows: 24})
+	a := attachAs(t, s, "")
+	b := attachAs(t, s, "")
+	a.Detach()
+	wantControl(t, b, false, false)
+
+	c := attachAs(t, s, "")
+	if !c.Controls() || b.Controls() {
+		t.Fatal("没有控制端时，下一个附着的应是控制端")
+	}
+	wantControl(t, b, false, true)
+	// 新附着的从附着结果里知道自己的角色，不另发事件。
+	noEvent(t, c)
+}
+
+func TestDetachedViewerDoesNotAffectControl(t *testing.T) {
+	m := newMgr()
+	defer m.Shutdown()
+	s := m.Add(newFake(), Meta{Cols: 80, Rows: 24})
+	a := attachAs(t, s, "")
+	b := attachAs(t, s, "")
+	b.Detach()
+	if !a.Controls() {
+		t.Fatal("旁观端离开不该影响控制端")
+	}
+	noEvent(t, a)
+	if b.Take() || b.Controls() {
+		t.Fatal("已经分离的订阅者不能接管")
+	}
+}
+
+func TestKickedControllerLeaves(t *testing.T) {
+	m := newMgr()
+	defer m.Shutdown()
+	f := newFake()
+	s := m.Add(f, Meta{Cols: 80, Rows: 24})
+	a := attachAs(t, s, "") // 控制端，从不读取
+	b := attachAs(t, s, "")
+	// b 一直在读并确认，所以流量控制不会停住；a 的队列会被塞满而被断开。
+	go func() {
+		var n int64
+		for ev := range b.C {
+			if ev.Data != nil {
+				n += int64(len(ev.Data))
+				b.Ack(n)
+			}
+			if ev.Kicked || (ev.Control != nil && !ev.Control.Held) {
+				return
+			}
+		}
+	}()
+	chunk := bytes.Repeat([]byte("x"), 16)
+	for i := 0; i < subscriberQueue+50; i++ {
+		_, _ = f.pw.Write(chunk)
+	}
+	waitFor(t, func() bool { return !s.Info().Controlled })
+	if a.Controls() {
+		t.Fatal("被断开的订阅者不该还是控制端")
+	}
+}
+
+func TestSameClientInheritsControl(t *testing.T) {
+	m := newMgr()
+	defer m.Shutdown()
+	f := newFake()
+	s := m.Add(f, Meta{Cols: 80, Rows: 24})
+	old := attachAs(t, s, "tab-1")
+	viewer := attachAs(t, s, "tab-2")
+	if viewer.Controls() {
+		t.Fatal("不同标签页不能靠标识拿到控制权")
+	}
+
+	// 同一个标签页断线后重新附着，旧的那条连接还没被发现已断。
+	again := attachAs(t, s, "tab-1")
+	if !again.Controls() || old.Controls() {
+		t.Fatal("同一个标签页重新附着应接过控制权")
+	}
+	wantControl(t, old, false, true)
+	noEvent(t, again)
+	noEvent(t, viewer)
+	_ = again.Write([]byte("k"))
+	_ = old.Write([]byte("stale"))
+	if got := f.input(); got != "k" {
+		t.Fatalf("只有新连接的输入该到达终端: %q", got)
+	}
+}
+
+func TestEmptyClientNeverInherits(t *testing.T) {
+	m := newMgr()
+	defer m.Shutdown()
+	s := m.Add(newFake(), Meta{Cols: 80, Rows: 24})
+	a := attachAs(t, s, "")
+	b := attachAs(t, s, "")
+	if b.Controls() || !a.Controls() {
+		t.Fatal("没带标识的连接不该互相接过控制权")
+	}
+}
+
+func TestSameClientAsViewerStaysViewer(t *testing.T) {
+	m := newMgr()
+	defer m.Shutdown()
+	s := m.Add(newFake(), Meta{Cols: 80, Rows: 24})
+	a := attachAs(t, s, "tab-1")
+	attachAs(t, s, "tab-2")
+	again := attachAs(t, s, "tab-2")
+	if again.Controls() || !a.Controls() {
+		t.Fatal("旁观端的标签页重新附着仍是旁观端")
+	}
+}
+
+func TestClientIrrelevantWhenVacant(t *testing.T) {
+	m := newMgr()
+	defer m.Shutdown()
+	s := m.Add(newFake(), Meta{Cols: 80, Rows: 24})
+	a := attachAs(t, s, "tab-1")
+	a.Detach()
+	b := attachAs(t, s, "tab-9")
+	if !b.Controls() {
+		t.Fatal("没有控制端时，附着的就是控制端，和标识无关")
+	}
+}
+
+// 接管的一方自己的队列是满的：通知它"你是控制端了"时它被断开，等于刚接管就离开。
+// 其余订阅者最后得知的必须是"没有控制端"，Take 也要如实返回没有接管成。
+func TestTakeByStuckSubscriber(t *testing.T) {
+	for round := 0; round < 20; round++ {
+		m := newMgr()
+		f := newFake()
+		s := m.Add(f, Meta{Cols: 80, Rows: 24})
+		a := attachAs(t, s, "")
+		x := attachAs(t, s, "") // 从不读取
+		b := attachAs(t, s, "")
+		// a、b 边读边确认，记下各自最后一条角色变化；x 的队列被塞满，但还没有溢出。
+		last := make(chan *ControlState, 2)
+		for _, sub := range []*Subscriber{a, b} {
+			go func() {
+				var seen *ControlState
+				var n int64
+				for {
+					select {
+					case ev := <-sub.C:
+						if ev.Data != nil {
+							n += int64(len(ev.Data))
+							sub.Ack(n)
+						}
+						if ev.Control != nil {
+							seen = ev.Control
+						}
+					case <-time.After(80 * time.Millisecond):
+						last <- seen
+						return
+					}
+				}
+			}()
+		}
+		for i := 0; i < subscriberQueue; i++ {
+			_, _ = f.pw.Write([]byte("x"))
+		}
+		waitFor(t, func() bool { return len(x.C) == subscriberQueue })
+
+		if x.Take() {
+			t.Fatalf("第 %d 轮：接管的一方当场被断开，不该算接管成功", round)
+		}
+		if s.Info().Controlled || x.Controls() {
+			t.Fatalf("第 %d 轮：不该有控制端", round)
+		}
+		for i := 0; i < 2; i++ {
+			if c := <-last; c == nil || c.You || c.Held {
+				t.Fatalf("第 %d 轮：其余订阅者最后应得知没有控制端，实际 %+v", round, c)
+			}
+		}
+		m.Shutdown()
+	}
+}
+
+// 控制端改尺寸的同时被接管：旁观端不该收到已经不是控制端的那一方广播的尺寸。
+func TestResizeBroadcastsCurrentSize(t *testing.T) {
+	m := newMgr()
+	defer m.Shutdown()
+	s := m.Add(newFake(), Meta{Cols: 80, Rows: 24})
+	a := attachAs(t, s, "")
+	b := attachAs(t, s, "")
+	if err := a.Resize(100, 40); err != nil {
+		t.Fatal(err)
+	}
+	ev := nextEvent(t, b)
+	if ev.Size == nil || *ev.Size != (Size{Cols: 100, Rows: 40}) {
+		t.Fatalf("%+v", ev)
+	}
+	// 尺寸不合理：不调整，也不广播。
+	if err := a.Resize(1, 0); err == nil {
+		t.Fatal("不合理的尺寸应报错")
+	}
+	noEvent(t, b)
 }

@@ -185,6 +185,22 @@ type streamMsg struct {
 	Bytes int64  `json:"bytes,omitempty"`
 }
 
+// clientID 取数据流地址里的标签页标识：1 到 64 个字母、数字、"-"、"_"。不合格的当作没带。
+// 它不是凭据，只用来让同一个浏览器标签页重新连上来时沿用原来的角色（见 session.AttachAs）。
+func clientID(r *http.Request) string {
+	id := r.URL.Query().Get("client")
+	if len(id) == 0 || len(id) > 64 {
+		return ""
+	}
+	for _, c := range id {
+		ok := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_'
+		if !ok {
+			return ""
+		}
+	}
+	return id
+}
+
 // handleStream 是终端数据流，帧格式见 docs/接口与协议.md 第 4 节。
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) error {
 	sess, err := s.sessionFor(r)
@@ -214,7 +230,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) error {
 		s.mu.Unlock()
 	}()
 
-	sub, replay, truncated, err := sess.Attach()
+	sub, replay, truncated, err := sess.AttachAs(clientID(r))
 	if err != nil {
 		conn.Close(websocket.StatusCode(4404), "SESSION_GONE")
 		return nil
@@ -243,8 +259,10 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) error {
 	}
 
 	info := sess.Info()
+	// 角色和尺寸：之后再变化的话，订阅者的队列里会有 control、size 事件跟上来。
 	if err := sendJSON(map[string]any{"t": "status", "path": info.Path, "title": info.Title,
-		"truncated": truncated, "replay": len(replay)}); err != nil {
+		"truncated": truncated, "replay": len(replay),
+		"control": sub.Controls(), "controlled": info.Controlled, "cols": info.Cols, "rows": info.Rows}); err != nil {
 		return nil
 	}
 
@@ -299,6 +317,14 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) error {
 					if err := sendData(ev.Data); err != nil {
 						return
 					}
+				case ev.Control != nil:
+					if err := sendJSON(map[string]any{"t": "control", "you": ev.Control.You, "held": ev.Control.Held}); err != nil {
+						return
+					}
+				case ev.Size != nil:
+					if err := sendJSON(map[string]any{"t": "size", "cols": ev.Size.Cols, "rows": ev.Size.Rows}); err != nil {
+						return
+					}
 				case ev.Notice != nil:
 					if err := sendJSON(map[string]any{"t": "notice", "text": *ev.Notice}); err != nil {
 						return
@@ -316,7 +342,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) error {
 		}
 	}()
 
-	// 读：键盘输入、窗口尺寸、渲染确认。
+	// 读：键盘输入、窗口尺寸、渲染确认、接管。输入和尺寸只有控制端的生效，由 sub 判断。
 	for {
 		typ, data, err := conn.Read(ctx)
 		if err != nil {
@@ -324,7 +350,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) error {
 		}
 		if typ == websocket.MessageBinary {
 			if len(data) > 1 && data[0] == 0x01 {
-				if err := sess.Write(data[1:]); err != nil {
+				if err := sub.Write(data[1:]); err != nil {
 					break
 				}
 			}
@@ -336,7 +362,13 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) error {
 		}
 		switch m.T {
 		case "resize":
-			sess.Resize(m.Cols, m.Rows)
+			// 尺寸不合理、或者不是控制端：不调整，也不用告诉浏览器。
+			_ = sub.Resize(m.Cols, m.Rows)
+		case "take":
+			if sub.Take() {
+				mid, mname := info.Machine()
+				logx.Machine(s.connLog, mid, mname).Info("已接管终端的控制", "session", info.ID, "title", info.Title, "from", r.RemoteAddr)
+			}
 		case "ack":
 			sub.Ack(m.Bytes)
 		}

@@ -368,6 +368,8 @@ export interface SessionInfo {
   exited: boolean
   exitCode: number
   exitError?: string
+  // 会话当前有没有控制端（终端会话同一时刻至多一个连接能输入）。
+  controlled?: boolean
 }
 
 // 目录里的一项。mode 是权限位（例如 0o644），mtime 是毫秒。
@@ -592,9 +594,10 @@ export const api = {
   cancelUpdate: () => call<UpdateInfo>('POST', '/update/cancel'),
 }
 
-export function streamURL(sessionId: string): string {
+// client 是这个浏览器标签页的标识（见 control.ts），Agent 用它让重新连上来的页面沿用原来的角色。
+export function streamURL(sessionId: string, client = ''): string {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
-  return `${proto}//${location.host}/api/v1/sessions/${sessionId}/stream`
+  return `${proto}//${location.host}/api/v1/sessions/${sessionId}/stream${client ? `?client=${encodeURIComponent(client)}` : ''}`
 }
 
 // 一个文件会话上的操作。slot 是哪一栏：现在只有 0（那条资产）。接口见 docs/接口与协议.md 第 10 节。

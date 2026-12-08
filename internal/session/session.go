@@ -78,6 +78,13 @@ type Info struct {
 	ExitError string    `json:"exitError,omitempty"`
 	// Notice 是会话当前的提示（例如"到出口节点的连接中断，正在重新接上"），没有时为空。
 	Notice string `json:"notice,omitempty"`
+	// Controlled 表示会话当前有没有控制端。
+	Controlled bool `json:"controlled"`
+}
+
+// Size 是终端的尺寸。
+type Size struct {
+	Cols, Rows int
 }
 
 // Event 是发给订阅者的一条消息。几个字段只有一个有效。
@@ -87,15 +94,31 @@ type Event struct {
 	Notice *string
 	Exit   *Info // 远端进程结束或连接中断
 	Kicked bool  // 订阅者处理太慢，已被断开，可重新附着
+	// Size 是控制端改了终端尺寸，发给其余订阅者。
+	Size *Size
+	// Control 是这个订阅者的角色，或者会话有没有控制端，发生了变化。
+	Control *ControlState
+}
+
+// ControlState 是从一个订阅者看过去的控制权状态。
+type ControlState struct {
+	You  bool // 这个订阅者是控制端
+	Held bool // 会话有控制端（可能是别人）
 }
 
 // Subscriber 是一个附着上来的浏览器连接。
+//
+// 一个会话同一时刻至多有一个订阅者是控制端，其余是旁观端。只有控制端经 Subscriber 的
+// Write、Resize 送来的键盘输入和尺寸才作用于终端。Session 自己的 Write、Resize 不看角色，
+// 留给不分角色的调用者（会话进程里那一份会话只有主进程一个订阅者）。
 type Subscriber struct {
-	C     chan Event
-	s     *Session
-	base  int64 // 附着时重放内容的起始偏移
-	acked int64 // 该浏览器已渲染到的绝对偏移
-	gone  bool
+	C chan Event
+	s *Session
+	// client 是附着时带的浏览器标签页标识，可以为空。
+	client string
+	base   int64 // 附着时重放内容的起始偏移
+	acked  int64 // 该浏览器已渲染到的绝对偏移
+	gone   bool
 }
 
 // Session 是一个存活的终端会话。
@@ -116,11 +139,13 @@ type Session struct {
 	// interruptions 是提示出现过几次，也就是连接中断过几次。
 	interruptions int
 	subs          map[*Subscriber]struct{}
-	exited        bool
-	exitCode      int
-	exitErr       string
-	notice        string
-	closed        bool
+	// controller 是当前的控制端，没有时为 nil。它一定在 subs 里。
+	controller *Subscriber
+	exited     bool
+	exitCode   int
+	exitErr    string
+	notice     string
+	closed     bool
 	// released 为真表示已经用 Detach 放下了终端：终端归别的进程，此后不得再 Close 它。
 	released   bool
 	detachedAt time.Time
@@ -173,7 +198,7 @@ func (s *Session) Info() Info {
 
 func (s *Session) infoLocked() Info {
 	return Info{ID: s.id, Meta: s.meta, CreatedAt: s.created, Attached: len(s.subs),
-		Exited: s.exited, ExitCode: s.exitCode, ExitError: s.exitErr, Notice: s.notice}
+		Exited: s.exited, ExitCode: s.exitCode, ExitError: s.exitErr, Notice: s.notice, Controlled: s.controller != nil}
 }
 
 // SetNotice 设置或消除会话的提示，并通知所有附着者。会话本身不受影响。
@@ -300,6 +325,10 @@ func (s *Session) removeLocked(sub *Subscriber) {
 	}
 	sub.gone = true
 	delete(s.subs, sub)
+	if s.controller == sub {
+		// 控制端离开：会话没有控制端了，不自动指定别人。
+		s.setControllerLocked(nil, nil)
+	}
 	if len(s.subs) == 0 {
 		s.detachedAt = time.Now()
 	}
@@ -327,6 +356,17 @@ func (s *Session) Attach() (sub *Subscriber, replay []byte, truncated bool, err 
 // 的部分，base 是重放内容实际的起始偏移。base 大于 offset 说明中间有输出已被覆盖。
 // 会话进程和主进程之间断线重连时用它续上，不重复也不多丢。
 func (s *Session) AttachFrom(offset int64) (sub *Subscriber, replay []byte, base int64, err error) {
+	return s.attach(offset, "")
+}
+
+// AttachAs 和 Attach 一样附着，另外决定这个订阅者的角色：会话没有控制端时它成为控制端，
+// 否则是旁观端。client 是浏览器标签页的标识，可以为空。
+func (s *Session) AttachAs(client string) (sub *Subscriber, replay []byte, truncated bool, err error) {
+	sub, replay, base, err := s.attach(0, client)
+	return sub, replay, base > 0, err
+}
+
+func (s *Session) attach(offset int64, client string) (sub *Subscriber, replay []byte, base int64, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -341,10 +381,16 @@ func (s *Session) AttachFrom(offset int64) (sub *Subscriber, replay []byte, base
 		replay = replay[offset-base:]
 		base = offset
 	}
-	sub = &Subscriber{C: make(chan Event, subscriberQueue), s: s}
+	sub = &Subscriber{C: make(chan Event, subscriberQueue), s: s, client: client}
 	sub.base = base
 	sub.acked = base
 	s.subs[sub] = struct{}{}
+	// 没有控制端：新来的就是。有控制端，而新来的和它是同一个浏览器标签页：多半是那个页面断线后
+	// 重新连上来，旧的那条连接还没被发现已断，控制权跟着页面走。其余情况是旁观端。
+	// 新来的从附着结果里知道自己的角色，不用另发事件。
+	if c := s.controller; c == nil || (client != "" && c.client == client) {
+		s.setControllerLocked(sub, sub)
+	}
 	if s.notice != "" {
 		notice := s.notice
 		sub.C <- Event{Notice: &notice}
@@ -373,6 +419,83 @@ func (sub *Subscriber) Ack(bytes int64) {
 		sub.acked = v
 		s.cond.Broadcast()
 	}
+}
+
+// setControllerLocked 把控制端换成 next（nil 表示没有控制端），并通知状态变了的订阅者：
+// 自己的角色变了，或者会话从有控制端变成没有、从没有变成有。quiet 不通知（可为 nil）。
+// 返回有没有变化。
+func (s *Session) setControllerLocked(next, quiet *Subscriber) bool {
+	prev := s.controller
+	if prev == next {
+		return false
+	}
+	s.controller = next
+	for sub := range s.subs {
+		if sub == quiet {
+			continue
+		}
+		if (sub == prev) != (sub == next) || (prev != nil) != (next != nil) {
+			s.sendLocked(sub, Event{Control: &ControlState{You: sub == next, Held: next != nil}})
+			// 发送时队列满的订阅者会被断开。被断开的恰好是 next 的话，removeLocked 已经把会话
+			// 改成没有控制端，并把这个最新状态通知了所有人：这里不能再按过期的 next 往下发。
+			if s.controller != next {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Take 让这个订阅者成为控制端，原来的控制端变为旁观端（仍然附着）。返回有没有变化：
+// 它本来就是控制端，或者已经分离，都没有变化。
+func (sub *Subscriber) Take() bool {
+	s := sub.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sub.gone || s.closed {
+		return false
+	}
+	return s.setControllerLocked(sub, nil)
+}
+
+// Controls 报告这个订阅者现在是不是控制端。
+func (sub *Subscriber) Controls() bool {
+	sub.s.mu.Lock()
+	defer sub.s.mu.Unlock()
+	return sub.s.controller == sub
+}
+
+// Write 把这个订阅者的键盘输入送到终端。不是控制端时丢弃，不算出错。
+func (sub *Subscriber) Write(p []byte) error {
+	if !sub.Controls() {
+		return nil
+	}
+	return sub.s.Write(p)
+}
+
+// Resize 按这个订阅者的窗口调整终端尺寸，并把新尺寸告诉其余订阅者。不是控制端时忽略。
+func (sub *Subscriber) Resize(cols, rows int) error {
+	if !sub.Controls() {
+		return nil
+	}
+	s := sub.s
+	if err := s.Resize(cols, rows); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// 上面调整尺寸时没有拿着锁（那是一次到终端的写）。这期间控制权被接管了的话，新的控制端
+	// 会定自己的尺寸，这里就不广播了；广播的是会话现在记着的尺寸，不是这次的参数。
+	if s.controller != sub {
+		return nil
+	}
+	size := Size{Cols: s.meta.Cols, Rows: s.meta.Rows}
+	for other := range s.subs {
+		if other != sub {
+			s.sendLocked(other, Event{Size: &size})
+		}
+	}
+	return nil
 }
 
 // Detach 取消订阅。会话本身继续存活。

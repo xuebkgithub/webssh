@@ -12,6 +12,7 @@ import {
   ExternalLink,
   FolderOpen,
   FolderPlus,
+  List,
   LoaderCircle,
   Lock,
   PanelLeft,
@@ -39,6 +40,7 @@ import { adopt, applyStored, canAdd, detach, hostOf, keepUnseen, membersOf, swap
 import FilePane from './FilePane.vue'
 import IconBtn from './IconBtn.vue'
 import LoginForm from './LoginForm.vue'
+import SessionsPanel, { type LocalView } from './SessionsPanel.vue'
 import SettingsDialog, { type SettingsSection } from './SettingsDialog.vue'
 import TerminalPane, { type PaneState } from './TerminalPane.vue'
 
@@ -77,6 +79,8 @@ interface Tab {
   // 其余面板才不会跟着重新挂载。
   focus?: string
   layer?: number
+  // 这个终端面板在会话上的角色：控制端的键盘输入才生效，旁观端只看。还没附着上时为空。
+  role?: 'control' | 'view'
   // 自动重连：已经连续试了几次、正在等的定时器、显示在横幅上的说明、这个会话是何时连上的。
   retries?: number
   retryTimer?: number
@@ -915,6 +919,32 @@ function openMate(t: Tab, target: Asset | RemoteTerminal | 'local' | { tab: stri
   else connect(target, undefined, undefined, true, undefined, tabKey(t))
 }
 
+// ---- 会话列表 ----
+
+const sessionsOpen = ref(false)
+// 列表里每个会话在这个浏览器里的情况：角色和路径文字。
+const localViews = computed(() => {
+  const out: Record<string, LocalView> = {}
+  for (const t of tabs.value) if (isTerm(t)) out[t.id] = { role: t.role, path: pathLabel(t) }
+  return out
+})
+const termTab = (id: string) => tabs.value.find((t) => t.id === id && isTerm(t))
+function gotoSession(id: string) {
+  const t = termTab(id)
+  if (!t) return void message.info('这个会话还没有在这个浏览器里打开，稍等一下再试')
+  const host = hostOf(tabs.value, t)
+  activeTab.value = host.id
+  focusPane(host, t)
+  sessionsOpen.value = false
+}
+function takeSession(id: string) {
+  panes.get(id)?.take()
+}
+function closeSession(id: string) {
+  const t = termTab(id)
+  if (t) closeTab(t)
+}
+
 // ---- 终端分屏 ----
 
 // 顶栏上的分屏按钮：在当前终端标签的右边开一栏，先让用户选要打开什么。
@@ -1548,6 +1578,13 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
           </div>
         </div>
         <IconBtn v-if="activeTerminal" label="复制选中内容" @click="copyTermSelection"><Copy :size="16" /></IconBtn>
+        <NPopover v-if="status.unlocked" v-model:show="sessionsOpen" trigger="click" placement="bottom-end" :show-arrow="false" style="padding: 0">
+          <template #trigger>
+            <!-- 弹出层要直接挂在一个元素上，所以这里不用带悬停说明的 IconBtn。 -->
+            <button type="button" class="icon-btn" :class="{ accent: sessionsOpen }" aria-label="会话列表" title="会话列表"><List :size="16" /></button>
+          </template>
+          <SessionsPanel :local="localViews" @goto="gotoSession" @take="takeSession" @close="closeSession" />
+        </NPopover>
         <IconBtn v-if="activeTerminal" label="分屏：在右边再开一个终端" :accent="!!activeHost?.split" @click="splitTerm"><Columns2 :size="16" /></IconBtn>
         <IconBtn v-if="activeAsset" label="打开这台主机的文件" :disabled="!!connecting" @click="connect(activeAsset.asset, undefined, activeAsset.path, true)">
           <LoaderCircle v-if="connecting === activeAsset.asset.id" :size="16" class="spin" />
@@ -1600,6 +1637,7 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
               <div v-if="termsOf(t).length > 1" class="cell-head" @mousedown.prevent="focusPane(t, p)">
                 <span class="dot" :class="{ ok: p.state === 'open', warn: p.state === 'connecting', bad: p.state === 'exited' || p.state === 'lost' }" />
                 <span class="title" :title="p.detail">{{ p.title }}</span>
+                <span v-if="p.role === 'view'" class="viewing" title="这个终端正由另一处控制，这里只能看">旁观</span>
                 <span class="path" :class="{ relay: p.path !== 'direct' }" :title="pathTitle(p)">{{ pathLabel(p) }}</span>
                 <button class="icon-btn small" aria-label="关闭这个终端" title="关闭这个终端" @click.stop="closeTab(p)"><X :size="13" /></button>
               </div>
@@ -1610,6 +1648,7 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
                   :active="t.id === activeTab"
                   :focused="t.id === activeTab && focusedOf(t) === p"
                   @focus="t.focus = p.id"
+                  @role="(control) => (p.role = control ? 'control' : 'view')"
                   @state="(s, d, abnormal) => onPaneState(p, s, d, abnormal)"
                   @net="(s) => onNet(p, s)"
                 >
@@ -2003,6 +2042,7 @@ li.empty:hover { background: none; }
 .cell-head .path { flex: none; font-size: 11px; line-height: 17px; padding: 0 7px; border-radius: 999px; background: var(--hover); color: var(--muted); }
 .cell-head .path.relay { background: var(--accent-soft); color: var(--accent); }
 .cell.focused .cell-head { color: var(--text); box-shadow: inset 0 -2px 0 var(--accent); }
+.cell-head .viewing { flex: none; font-size: 11px; line-height: 17px; padding: 0 7px; border-radius: 999px; background: color-mix(in srgb, var(--warn) 16%, var(--panel)); color: var(--warn); }
 .narrow .duo .half + .half { border-left: 0; border-top: 1px solid var(--line); }
 .auto-note { flex: 1 1 16em; font-size: 12px; opacity: 0.85; margin-right: 4px; }
 .welcome { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 24px; text-align: center; color: var(--muted); }
