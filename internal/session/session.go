@@ -121,7 +121,9 @@ type Session struct {
 	exitErr       string
 	notice        string
 	closed        bool
-	detachedAt    time.Time
+	// released 为真表示已经用 Detach 放下了终端：终端归别的进程，此后不得再 Close 它。
+	released   bool
+	detachedAt time.Time
 }
 
 var discard = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -218,7 +220,7 @@ func (s *Session) readLoop() {
 	if len(s.subs) == 0 {
 		s.detachedAt = time.Now()
 	}
-	closed, total := s.closed, s.total
+	closed, released, total := s.closed, s.released, s.total
 	s.mu.Unlock()
 	switch {
 	case closed:
@@ -227,6 +229,10 @@ func (s *Session) readLoop() {
 		s.log.Warn("会话中断", "err", err, "lasted", time.Since(s.created), "bytes", total)
 	default:
 		s.log.Info("会话结束", "exitCode", code, "lasted", time.Since(s.created), "bytes", total)
+	}
+	if released {
+		// 终端已经交还给持有它的进程，这里再 Close 会把它结束掉。
+		return
 	}
 	s.term.Close()
 }
@@ -456,11 +462,15 @@ func (s *Session) close(reason string, detach bool) {
 		s.mu.Unlock()
 		return
 	}
+	d, ok := s.term.(Detacher)
+	ok = ok && detach
 	s.closed = true
+	// 和 closed 在同一次加锁里记下：读循环一看到 closed 就会收尾，那时必须已经知道不能 Close。
+	s.released = ok
 	exited, total := s.exited, s.total
 	s.cond.Broadcast()
 	s.mu.Unlock()
-	if d, ok := s.term.(Detacher); ok && detach {
+	if ok {
 		s.log.Info("已与会话进程断开，会话继续运行", "reason", reason, "bytes", total)
 		d.Detach()
 		return
