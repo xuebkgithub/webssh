@@ -104,14 +104,18 @@ type Server struct {
 	// fromThisMachine 判断请求是否来自本机的浏览器，测试里替换它来模拟局域网访问。
 	fromThisMachine func(r *http.Request) bool
 
-	mu           sync.Mutex
-	vault        *vault.Vault
-	webSessions  map[string]time.Time // 令牌 -> 过期时间
-	streams      map[*stream]struct{}
+	mu          sync.Mutex
+	vault       *vault.Vault
+	webSessions map[string]time.Time // 令牌 -> 过期时间
+	streams     map[*stream]struct{}
+	// peerBridges 是其他 Agent 正接入着的本机会话，每次接入一条。见 peersessions.go。
+	peerBridges  map[*peerBridge]struct{}
 	loginFails   int
 	loginBlocked time.Time
 	lastActivity time.Time
 	stop         chan struct{}
+	// born 是这个主进程启动的时间。
+	born time.Time
 }
 
 // New 创建接口服务。static 是编译进程序的前端文件，可为 nil。
@@ -121,8 +125,8 @@ func New(cfg *config.Store, static fs.FS, log *slog.Logger) *Server {
 		authLog: logx.Component(log, "auth"), vaultLog: logx.Component(log, "vault"), connLog: logx.Component(log, "connect"),
 		sessLog:     logx.Component(log, "session"),
 		filesLog:    logx.Component(log, "files"),
-		webSessions: map[string]time.Time{}, streams: map[*stream]struct{}{},
-		lastActivity: time.Now(), stop: make(chan struct{}),
+		webSessions: map[string]time.Time{}, streams: map[*stream]struct{}{}, peerBridges: map[*peerBridge]struct{}{},
+		lastActivity: time.Now(), stop: make(chan struct{}), born: time.Now(),
 		hostKeys: newPendingHostKeys(cfg.Path("pending-hostkeys.json")),
 	}
 	s.sessions = session.NewManager(func() time.Duration {
@@ -147,6 +151,7 @@ func New(cfg *config.Store, static fs.FS, log *slog.Logger) *Server {
 	s.node.Busy = func() bool { return s.Busy != nil && s.Busy() }
 	s.node.Proxy = s.exitProxy
 	s.node.Shell = func() bool { return s.cfg.Get().RemoteShell }
+	s.node.Peer = s.peerHooks()
 	s.node.AgentPort = func() int { return s.cfg.Get().Port }
 	s.setTailnet(tsnode.Open(cfg.Path("tailscale"), logx.Component(log, "tailscale")))
 	s.dialer = &tunnel.Dialer{Transport: s.dialNode, TunnelKey: s.tunnelSigner, NodeKey: s.nodeHostKey, Log: logx.Component(log, "tunnel")}
@@ -405,6 +410,8 @@ func (s *Server) routes() *http.ServeMux {
 	api("GET /nodes", true, s.handleListNodes)
 	api("POST /nodes/enroll", true, s.handleEnrollNode)
 	api("DELETE /nodes/{id}", true, s.handleDeleteNode)
+	api("GET /nodes/{id}/sessions", true, s.handleNodeSessions)
+	api("DELETE /nodes/{id}/sessions/{sid}", true, s.handleEndNodeSession)
 	api("GET /tailnet", true, s.handleGetTailnet)
 	api("GET /diag", true, s.handleDiag)
 	api("POST /diag/vault", true, s.handleDiagVault)

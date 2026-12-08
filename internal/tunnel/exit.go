@@ -36,6 +36,8 @@ type Exit struct {
 	Proxy func(ctx context.Context, req ProxyRequest) (attach func(net.Conn), err error)
 	// Shell 报告本机现在是否允许其他 Agent 打开它的终端。为 nil 表示不允许。
 	Shell func() bool
+	// Peer 提供"其他 Agent 列出、接入、结束本机的终端会话"。为 nil 表示不提供。
+	Peer *PeerSessions
 	// Retire 在通过认证的对端告知"本节点已被移除"时调用。可为 nil。
 	Retire func()
 	// AgentPort 返回本机 Agent 界面监听的端口。出口节点不替别人拨这个端口：经转发进来的
@@ -289,8 +291,13 @@ func (e *Exit) serveConn(ctx context.Context, nc net.Conn) {
 				continue
 			}
 			if r.Type == capsRequest && proto >= 3 {
-				b, _ := json.Marshal(Caps{Shell: e.shellAllowed(), Files: proto >= 4 && e.shellAllowed(), UDP: proto >= 5})
+				b, _ := json.Marshal(Caps{Shell: e.shellAllowed(), Files: proto >= 4 && e.shellAllowed(), UDP: proto >= 5,
+					Sessions: proto >= 6 && e.sessionsAllowed()})
 				r.Reply(true, b)
+				continue
+			}
+			if (r.Type == sessionsRequest || r.Type == endSessionRequest) && proto >= 6 {
+				_ = r.Reply(true, e.sessionsRequest(r.Type, r.Payload))
 				continue
 			}
 			r.Reply(r.Type == "keepalive@webssh", nil)
@@ -308,6 +315,8 @@ func (e *Exit) serveConn(ctx context.Context, nc net.Conn) {
 			go e.files(ctx, nc)
 		case nc.ChannelType() == udpChannel && proto >= 5:
 			go e.udp(nc)
+		case nc.ChannelType() == attachChannel && proto >= 6:
+			go e.attach(nc)
 		default:
 			nc.Reject(ssh.Prohibited, "不支持的通道类型")
 		}
@@ -385,6 +394,88 @@ func (e *Exit) shell(ctx context.Context, nc ssh.NewChannel) {
 		return
 	}
 	e.handOver(ctx, nc, ProxyRequest{Shell: true, Cols: int(open.Cols), Rows: int(open.Rows), Keep: time.Duration(open.KeepSeconds) * time.Second})
+}
+
+func (e *Exit) sessionsAllowed() bool {
+	return e.Proxy != nil && e.Peer != nil && e.Peer.Allowed != nil && e.Peer.Allowed()
+}
+
+// sessionsDenied 记下一次因为没有允许而拒绝的请求。
+func (e *Exit) sessionsDenied(what, id, from string) {
+	// id 和 from 是对方给的，可能很长：进日志之前截短。
+	e.Log.Warn("拒绝了其他 Agent 查看或接入本机会话的请求：本机没有允许", "what", what, "session", clip(id), "from", clip(from))
+	if e.Peer != nil && e.Peer.Denied != nil {
+		e.Peer.Denied(what, id, from)
+	}
+}
+
+// clip 把对方给的字符串截到 64 个字节以内。
+func clip(s string) string {
+	if len(s) > 64 {
+		return s[:64] + "…"
+	}
+	return s
+}
+
+// sessionsRequest 处理 sessions@webssh 和 endsession@webssh 请求，返回应答的内容。
+func (e *Exit) sessionsRequest(typ string, payload []byte) []byte {
+	reply := func(r sessionsReply) []byte {
+		b, _ := json.Marshal(r)
+		return b
+	}
+	var q sessionsQuery
+	if err := ssh.Unmarshal(payload, &q); err != nil {
+		return reply(sessionsReply{Error: "BAD_REQUEST"})
+	}
+	end := typ == endSessionRequest
+	if !e.sessionsAllowed() {
+		what := "list"
+		if end {
+			what = "end"
+		}
+		e.sessionsDenied(what, q.ID, q.From)
+		return reply(sessionsReply{Error: sessionsDisabled})
+	}
+	if end {
+		if err := e.Peer.End(q.ID, q.From); err != nil {
+			return reply(sessionsReply{Error: sessionGone})
+		}
+		return reply(sessionsReply{})
+	}
+	list, err := e.Peer.List(q.From)
+	if err != nil {
+		return reply(sessionsReply{Error: "INTERNAL"})
+	}
+	return reply(sessionsReply{Sessions: list})
+}
+
+// attach 处理一个 attach@webssh 通道：对方要接入本机一个正在运行的终端会话。
+func (e *Exit) attach(nc ssh.NewChannel) {
+	var open attachOpen
+	if err := ssh.Unmarshal(nc.ExtraData(), &open); err != nil {
+		_ = nc.Reject(ssh.ConnectionFailed, "请求格式错误")
+		return
+	}
+	if !e.sessionsAllowed() {
+		e.sessionsDenied("attach", open.ID, open.From)
+		_ = nc.Reject(ssh.Prohibited, sessionsDisabled)
+		return
+	}
+	serve, err := e.Peer.Attach(AttachRequest{ID: open.ID, Offset: int64(open.Offset), Client: open.Client, From: open.From})
+	if err != nil {
+		reason := sessionNotReady
+		if errors.Is(err, ErrSessionGone) {
+			reason = sessionGone
+		}
+		_ = nc.Reject(ssh.ConnectionFailed, reason)
+		return
+	}
+	ch, reqs, err := nc.Accept()
+	if err != nil {
+		return
+	}
+	go ssh.DiscardRequests(reqs)
+	serve(chanConn{ch})
 }
 
 // files 处理一个 files@webssh 通道：对方要读写本机的磁盘。和终端是同一个开关。

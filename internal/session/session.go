@@ -46,11 +46,14 @@ type Meta struct {
 	Cols      int    `json:"cols"`
 	Rows      int    `json:"rows"`
 	// Kind 是终端的种类：空是 SSH 资产，"local" 是本机终端，"remote" 是另一台 Agent 的终端
-	// （这时 Path 是那台 Agent 的节点 ID）。
+	// （这时 Path 是那台 Agent 的节点 ID），"peer" 是接入着另一台 Agent 上正在运行的会话
+	// （Path 是那台 Agent，Peer 是它那边的会话 ID）。
 	Kind string `json:"kind,omitempty"`
 	// Node 只用于文件会话：打开的是另一台 Agent 的磁盘时，是那台 Agent 的节点 ID
 	// （Path 也是它）。
 	Node string `json:"node,omitempty"`
+	// Peer 只用于种类为 "peer" 的会话：它接入的是另一台 Agent（Path）上的哪个会话。
+	Peer string `json:"peer,omitempty"`
 	// By 是谁打开的：空是浏览器，"cli" 是命令行（ls、cp）。命令行打开的不给浏览器看。
 	By string `json:"by,omitempty"`
 }
@@ -59,7 +62,7 @@ type Meta struct {
 // 那台 Agent（节点 ID），本机终端是 logx.MachineLocal。
 func (m Meta) Machine() (id, name string) {
 	switch {
-	case m.Kind == "remote" || m.Node != "":
+	case m.Kind == "remote" || m.Kind == "peer" || m.Node != "":
 		return m.Path, m.PathName
 	case m.Kind == "local" || m.Path == "local":
 		return logx.MachineLocal, "本机"
@@ -116,9 +119,11 @@ type Subscriber struct {
 	s *Session
 	// client 是附着时带的浏览器标签页标识，可以为空。
 	client string
-	base   int64 // 附着时重放内容的起始偏移
-	acked  int64 // 该浏览器已渲染到的绝对偏移
-	gone   bool
+	// told 是这个订阅者最近一次得知的控制权状态，状态变了才再通知它。
+	told  ControlState
+	base  int64 // 附着时重放内容的起始偏移
+	acked int64 // 该浏览器已渲染到的绝对偏移
+	gone  bool
 }
 
 // Session 是一个存活的终端会话。
@@ -135,17 +140,22 @@ type Session struct {
 	ring    []byte
 	ringPos int   // 下一次写入的位置
 	total   int64 // 累计输出字节数
+	// floor 之前的输出不在缓冲里了（见 Skip）。平时是 0。
+	floor   int64
 	written int64 // 累计输入字节数
 	// interruptions 是提示出现过几次，也就是连接中断过几次。
 	interruptions int
 	subs          map[*Subscriber]struct{}
 	// controller 是当前的控制端，没有时为 nil。它一定在 subs 里。
 	controller *Subscriber
-	exited     bool
-	exitCode   int
-	exitErr    string
-	notice     string
-	closed     bool
+	// upstream 只用于"终端其实是另一台 Agent 上的会话"的情形：本机在对方那里的控制权状态。
+	// 这时本机的订阅者要能输入，得既是本机的控制端，本机在对方那里又是控制端。普通会话为 nil。
+	upstream *ControlState
+	exited   bool
+	exitCode int
+	exitErr  string
+	notice   string
+	closed   bool
 	// released 为真表示已经用 Detach 放下了终端：终端归别的进程，此后不得再 Close 它。
 	released   bool
 	detachedAt time.Time
@@ -198,7 +208,7 @@ func (s *Session) Info() Info {
 
 func (s *Session) infoLocked() Info {
 	return Info{ID: s.id, Meta: s.meta, CreatedAt: s.created, Attached: len(s.subs),
-		Exited: s.exited, ExitCode: s.exitCode, ExitError: s.exitErr, Notice: s.notice, Controlled: s.controller != nil}
+		Exited: s.exited, ExitCode: s.exitCode, ExitError: s.exitErr, Notice: s.notice, Controlled: s.controlledLocked()}
 }
 
 // SetNotice 设置或消除会话的提示，并通知所有附着者。会话本身不受影响。
@@ -337,8 +347,9 @@ func (s *Session) removeLocked(sub *Subscriber) {
 
 // snapshotLocked 返回环形缓冲里现有的输出（按时间顺序）。
 func (s *Session) snapshotLocked() []byte {
-	if s.total <= int64(len(s.ring)) {
-		return append([]byte(nil), s.ring[:s.total]...)
+	// floor 之后写进来的还没绕过一圈时，它们从缓冲的开头顺着排。
+	if n := s.total - s.floor; n <= int64(len(s.ring)) {
+		return append([]byte(nil), s.ring[:n]...)
 	}
 	out := make([]byte, 0, len(s.ring))
 	out = append(out, s.ring[s.ringPos:]...)
@@ -366,6 +377,50 @@ func (s *Session) AttachAs(client string) (sub *Subscriber, replay []byte, trunc
 	return sub, replay, base > 0, err
 }
 
+// Skip 记下输出里有 n 个字节再也拿不到了（终端在别的进程里，和它断开得太久，它的缓冲已经
+// 越过了我们收到的位置）。这些字节仍然占着偏移，之后的输出接着往后数；缓冲里它之前的内容
+// 不再重放：缺口两边接在一起没有意义。已经附着的订阅者的进度一起往后挪，不然这段没有人能
+// 确认的输出会让流量控制一直停着。
+func (s *Session) Skip(n int64) {
+	if n <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.total += n
+	s.floor = s.total
+	s.ringPos = 0
+	for sub := range s.subs {
+		sub.base += n
+		sub.acked += n
+	}
+	s.cond.Broadcast()
+}
+
+// Originer 由"前面一段输出不在本进程里"的 Terminal 实现：Origin 是它交出来的第 0 个字节
+// 在整个会话输出里的偏移。主进程重启后接回的会话是这样：会话进程一直在数，主进程从头数起。
+type Originer interface {
+	Origin() int64
+}
+
+// origin 返回本进程里的偏移和会话绝对偏移之间的差。
+func (s *Session) origin() int64 {
+	if o, ok := s.term.(Originer); ok {
+		return o.Origin()
+	}
+	return 0
+}
+
+// AttachAsFrom 和 AttachAs 一样决定角色，但从会话输出的绝对偏移 offset 开始：重放的是 offset
+// 之后仍在缓冲里的部分，base 是重放内容实际的绝对偏移。base 大于 offset 说明中间有输出
+// 已经不在了（被覆盖，或者在本进程接回会话之前）。另一台 Agent 接入、断开后重新接上时用它：
+// 绝对偏移跨主进程重启不变。
+func (s *Session) AttachAsFrom(client string, offset int64) (sub *Subscriber, replay []byte, base int64, err error) {
+	origin := s.origin()
+	sub, replay, base, err = s.attach(max(offset-origin, 0), client)
+	return sub, replay, base + origin, err
+}
+
 func (s *Session) attach(offset int64, client string) (sub *Subscriber, replay []byte, base int64, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -391,6 +446,7 @@ func (s *Session) attach(offset int64, client string) (sub *Subscriber, replay [
 	if c := s.controller; c == nil || (client != "" && c.client == client) {
 		s.setControllerLocked(sub, sub)
 	}
+	sub.told = s.stateLocked(sub)
 	if s.notice != "" {
 		notice := s.notice
 		sub.C <- Event{Notice: &notice}
@@ -421,48 +477,117 @@ func (sub *Subscriber) Ack(bytes int64) {
 	}
 }
 
-// setControllerLocked 把控制端换成 next（nil 表示没有控制端），并通知状态变了的订阅者：
-// 自己的角色变了，或者会话从有控制端变成没有、从没有变成有。quiet 不通知（可为 nil）。
-// 返回有没有变化。
+// controlledLocked 报告会话有没有控制端。终端在另一台 Agent 上时，看的是对方那里有没有。
+func (s *Session) controlledLocked() bool {
+	if s.upstream != nil {
+		return s.upstream.Held
+	}
+	return s.controller != nil
+}
+
+// stateLocked 是从一个订阅者看过去的控制权状态。
+func (s *Session) stateLocked(sub *Subscriber) ControlState {
+	local := s.controller == sub
+	if s.upstream == nil {
+		return ControlState{You: local, Held: s.controller != nil}
+	}
+	// 本机在对方那里是控制端、但本机没有哪个订阅者是控制端时，实际上没有人能输入。
+	up := *s.upstream
+	return ControlState{You: local && up.You, Held: up.Held && (!up.You || s.controller != nil)}
+}
+
+// syncLocked 把控制权状态通知给状态变了的订阅者。quiet 只记下不通知（可为 nil）。
+// 通知时队列满的订阅者会被断开，那可能又改变控制权并递归到这里：每个订阅者的状态都是
+// 轮到它时现算的，并和它最近得知的比较，所以不会有人最后拿到的是过期的状态。
+func (s *Session) syncLocked(quiet *Subscriber) {
+	for sub := range s.subs {
+		st := s.stateLocked(sub)
+		if st == sub.told {
+			continue
+		}
+		sub.told = st
+		if sub != quiet {
+			s.sendLocked(sub, Event{Control: &st})
+		}
+	}
+}
+
+// setControllerLocked 把控制端换成 next（nil 表示没有控制端），并通知状态变了的订阅者。
+// quiet 不通知（可为 nil）。返回 next 最后是不是成了控制端：它本来就是，或者通知它时
+// 它的队列满了被当场断开，都不算。
 func (s *Session) setControllerLocked(next, quiet *Subscriber) bool {
-	prev := s.controller
-	if prev == next {
+	if s.controller == next {
 		return false
 	}
 	s.controller = next
-	for sub := range s.subs {
-		if sub == quiet {
-			continue
-		}
-		if (sub == prev) != (sub == next) || (prev != nil) != (next != nil) {
-			s.sendLocked(sub, Event{Control: &ControlState{You: sub == next, Held: next != nil}})
-			// 发送时队列满的订阅者会被断开。被断开的恰好是 next 的话，removeLocked 已经把会话
-			// 改成没有控制端，并把这个最新状态通知了所有人：这里不能再按过期的 next 往下发。
-			if s.controller != next {
-				return false
-			}
-		}
+	s.syncLocked(quiet)
+	return s.controller == next
+}
+
+// Taker 由"终端其实是另一台 Agent 上的会话"的 Terminal 实现：向对方要控制权。
+type Taker interface {
+	TakeControl()
+}
+
+// SetUpstream 设置本机在对方那里的控制权状态（见 Session.upstream），并通知状态变了的订阅者。
+func (s *Session) SetUpstream(st ControlState) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.upstream != nil && *s.upstream == st {
+		return
 	}
-	return true
+	s.upstream = &st
+	s.syncLocked(nil)
+}
+
+// SetUpstreamSize 记下对方告知的终端尺寸并通知所有订阅者。它不调整终端：尺寸是对方定的。
+func (s *Session) SetUpstreamSize(cols, rows int) {
+	if cols < 2 || rows < 1 || cols > 1000 || rows > 1000 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.meta.Cols == cols && s.meta.Rows == rows {
+		return
+	}
+	s.meta.Cols, s.meta.Rows = cols, rows
+	for sub := range s.subs {
+		s.sendLocked(sub, Event{Size: &Size{Cols: cols, Rows: rows}})
+	}
 }
 
 // Take 让这个订阅者成为控制端，原来的控制端变为旁观端（仍然附着）。返回有没有变化：
-// 它本来就是控制端，或者已经分离，都没有变化。
+// 它本来就是控制端，或者已经分离，都没有变化。终端在另一台 Agent 上、本机在对方那里还不是
+// 控制端时，另外向对方要控制权（也算有变化）；对方给了之后经 SetUpstream 生效。
 func (sub *Subscriber) Take() bool {
 	s := sub.s
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if sub.gone || s.closed {
+		s.mu.Unlock()
 		return false
 	}
-	return s.setControllerLocked(sub, nil)
+	changed := s.setControllerLocked(sub, nil)
+	ask := s.controller == sub && s.upstream != nil && !s.upstream.You
+	s.mu.Unlock()
+	if ask {
+		if t, ok := s.term.(Taker); ok {
+			t.TakeControl()
+			changed = true
+		}
+	}
+	return changed
 }
 
-// Controls 报告这个订阅者现在是不是控制端。
+// Controls 报告这个订阅者现在是不是控制端（它的键盘输入和尺寸生效）。
 func (sub *Subscriber) Controls() bool {
+	return sub.State().You
+}
+
+// State 返回从这个订阅者看过去的控制权状态。
+func (sub *Subscriber) State() ControlState {
 	sub.s.mu.Lock()
 	defer sub.s.mu.Unlock()
-	return sub.s.controller == sub
+	return sub.s.stateLocked(sub)
 }
 
 // Write 把这个订阅者的键盘输入送到终端。不是控制端时丢弃，不算出错。

@@ -62,7 +62,17 @@ func TestNodeFiles(t *testing.T) {
 		list := away.must("GET", "/nodes", nil)["nodes"].([]any)
 		return len(list) == 1 && list[0].(map[string]any)["online"] == true
 	})
-	remotes := func() []any { return away.must("GET", "/terminals?refresh=1", nil)["remotes"].([]any) }
+	// 只数允许打开终端和文件的（shell 为真）。在线的 Agent 默认允许查看和接入它的会话，
+	// 所以它本来就在列表里，那是另一项功能，见 TestPeerSessions。
+	remotes := func() []any {
+		var out []any
+		for _, r := range away.must("GET", "/terminals?refresh=1", nil)["remotes"].([]any) {
+			if r.(map[string]any)["shell"] == true {
+				out = append(out, r)
+			}
+		}
+		return out
+	}
 	sidOf := func(res map[string]any) string { return res["session"].(map[string]any)["id"].(string) }
 	open := map[string]any{"node": nodeID}
 

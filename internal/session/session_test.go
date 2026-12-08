@@ -759,3 +759,329 @@ func TestResizeBroadcastsCurrentSize(t *testing.T) {
 	}
 	noEvent(t, b)
 }
+
+// ---- 绝对偏移 ----
+
+// originTerm 是带起点的终端：它的第 0 个字节在整个会话的输出里是第 origin 个
+// （主进程重启后接回的会话，前面那些输出不在这个进程里）。
+type originTerm struct {
+	*fakeTerm
+	origin int64
+}
+
+func (o *originTerm) Origin() int64 { return o.origin }
+
+func TestAttachAsFromWithoutOrigin(t *testing.T) {
+	m := newMgr()
+	defer m.Shutdown()
+	f := newFake()
+	s := m.Add(f, Meta{Cols: 80, Rows: 24})
+	_, _ = f.pw.Write([]byte("0123456789"))
+	waitFor(t, func() bool { return s.Total() == 10 })
+
+	sub, replay, base, err := s.AttachAsFrom("", 4)
+	if err != nil || base != 4 || string(replay) != "456789" {
+		t.Fatalf("%q base=%d %v", replay, base, err)
+	}
+	if !sub.Controls() {
+		t.Fatal("没有控制端时附着的应是控制端")
+	}
+	// 偏移超过当前位置：从当前位置开始，没有重放。
+	_, replay, base, _ = s.AttachAsFrom("", 99)
+	if base != 10 || len(replay) != 0 {
+		t.Fatalf("%q base=%d", replay, base)
+	}
+}
+
+func TestAttachAsFromWithOrigin(t *testing.T) {
+	m := newMgr()
+	defer m.Shutdown()
+	f := &originTerm{fakeTerm: newFake(), origin: 1000}
+	s := m.Add(f, Meta{Cols: 80, Rows: 24})
+	_, _ = f.pw.Write([]byte("0123456789"))
+	waitFor(t, func() bool { return s.Total() == 10 })
+
+	// 绝对偏移 1004 是这个进程里的第 4 个字节。
+	_, replay, base, err := s.AttachAsFrom("", 1004)
+	if err != nil || base != 1004 || string(replay) != "456789" {
+		t.Fatalf("%q base=%d %v", replay, base, err)
+	}
+	// 早于起点：那些输出不在这里了，从起点开始，base 大于请求的偏移。
+	_, replay, base, _ = s.AttachAsFrom("", 500)
+	if base != 1000 || string(replay) != "0123456789" {
+		t.Fatalf("%q base=%d", replay, base)
+	}
+	// 从头附着（偏移 0）也一样。
+	_, replay, base, _ = s.AttachAsFrom("", 0)
+	if base != 1000 || string(replay) != "0123456789" {
+		t.Fatalf("%q base=%d", replay, base)
+	}
+}
+
+func TestAttachAsFromBehindRing(t *testing.T) {
+	m := newMgr()
+	m.RingSize = 8
+	defer m.Shutdown()
+	f := &originTerm{fakeTerm: newFake(), origin: 100}
+	s := m.Add(f, Meta{Cols: 80, Rows: 24})
+	_, _ = f.pw.Write([]byte("0123456789ab"))
+	waitFor(t, func() bool { return s.Total() == 12 })
+	// 缓冲只留得住最后 8 个字节：绝对偏移 104 起。要求 102 的拿到的是 104 起的。
+	_, replay, base, _ := s.AttachAsFrom("", 102)
+	if base != 104 || string(replay) != "456789ab" {
+		t.Fatalf("%q base=%d", replay, base)
+	}
+}
+
+func TestAttachAsFromKeepsClientRule(t *testing.T) {
+	m := newMgr()
+	defer m.Shutdown()
+	s := m.Add(newFake(), Meta{Cols: 80, Rows: 24})
+	old, _, _, _ := s.AttachAsFrom("peer-1", 0)
+	again, _, _, _ := s.AttachAsFrom("peer-1", 0)
+	if !again.Controls() || old.Controls() {
+		t.Fatal("同一个标识重新附着应接过控制权")
+	}
+}
+
+// ---- 上游的控制权 ----
+// 接入另一台 Agent 上的会话时，本机在对方那里是不是控制端（上游），和本机的几个浏览器之间
+// 谁是控制端（本机），是两件事。能输入的条件是两边都是。
+
+// takerTerm 记下被要求向上游接管了几次。
+type takerTerm struct {
+	*fakeTerm
+	takes int
+}
+
+func (k *takerTerm) TakeControl() {
+	k.mu.Lock()
+	k.takes++
+	k.mu.Unlock()
+}
+func (k *takerTerm) taken() int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.takes
+}
+
+func TestUpstreamViewerBlocksInput(t *testing.T) {
+	m := newMgr()
+	defer m.Shutdown()
+	f := &takerTerm{fakeTerm: newFake()}
+	s := m.Add(f, Meta{Cols: 80, Rows: 24})
+	s.SetUpstream(ControlState{You: false, Held: true})
+	a := attachAs(t, s, "")
+	if a.Controls() {
+		t.Fatal("本机在对方那里是旁观端时，本机的浏览器都不是控制端")
+	}
+	if st := a.State(); st.You || !st.Held {
+		t.Fatalf("应显示为别处在控制: %+v", st)
+	}
+	if !s.Info().Controlled {
+		t.Fatal("会话在对方那里有控制端")
+	}
+	_ = a.Write([]byte("x"))
+	_ = a.Resize(100, 40)
+	if f.input() != "" || f.lastSize() != ([2]int{}) {
+		t.Fatal("旁观时输入和尺寸都不该送往上游")
+	}
+}
+
+func TestUpstreamGrantAndRevoke(t *testing.T) {
+	m := newMgr()
+	defer m.Shutdown()
+	f := &takerTerm{fakeTerm: newFake()}
+	s := m.Add(f, Meta{Cols: 80, Rows: 24})
+	s.SetUpstream(ControlState{You: false, Held: true})
+	a := attachAs(t, s, "") // 本机的控制端
+	b := attachAs(t, s, "") // 本机的旁观端
+	noEvent(t, a)
+	noEvent(t, b)
+
+	// 上游把控制权给了本机：本机的控制端能输入了，本机的旁观端没有变化。
+	s.SetUpstream(ControlState{You: true, Held: true})
+	wantControl(t, a, true, true)
+	noEvent(t, b)
+	_ = a.Write([]byte("k"))
+	_ = b.Write([]byte("no"))
+	if f.input() != "k" {
+		t.Fatalf("%q", f.input())
+	}
+
+	// 上游的控制权被别处接管。
+	s.SetUpstream(ControlState{You: false, Held: true})
+	wantControl(t, a, false, true)
+	noEvent(t, b)
+
+	// 上游没有控制端了。
+	s.SetUpstream(ControlState{You: false, Held: false})
+	wantControl(t, a, false, false)
+	wantControl(t, b, false, false)
+	if s.Info().Controlled {
+		t.Fatal("上游没有控制端")
+	}
+	// 相同的状态再来一次：不重复通知。
+	s.SetUpstream(ControlState{You: false, Held: false})
+	noEvent(t, a)
+	noEvent(t, b)
+}
+
+func TestTakeAsksUpstream(t *testing.T) {
+	m := newMgr()
+	defer m.Shutdown()
+	f := &takerTerm{fakeTerm: newFake()}
+	s := m.Add(f, Meta{Cols: 80, Rows: 24})
+	s.SetUpstream(ControlState{You: false, Held: true})
+	a := attachAs(t, s, "")
+	b := attachAs(t, s, "")
+
+	// 本机的控制端接管：本机这一层没有变化，但要向上游要控制权。
+	if !a.Take() {
+		t.Fatal("向上游要控制权也算有变化")
+	}
+	if f.taken() != 1 {
+		t.Fatalf("应向上游接管一次，实际 %d 次", f.taken())
+	}
+	noEvent(t, a)
+
+	// 本机的旁观端接管：本机这一层换人，同样向上游要。上游还没给，所以谁都不是控制端。
+	if !b.Take() || f.taken() != 2 {
+		t.Fatalf("takes=%d", f.taken())
+	}
+	if a.Controls() || b.Controls() {
+		t.Fatal("上游还没给控制权")
+	}
+	s.SetUpstream(ControlState{You: true, Held: true})
+	wantControl(t, b, true, true)
+	if a.Controls() {
+		t.Fatal("本机这一层的控制端已经换成 b")
+	}
+
+	// 上游已经是本机：再接管只是本机换人，不再向上游要。
+	if !a.Take() || f.taken() != 2 {
+		t.Fatalf("takes=%d", f.taken())
+	}
+	wantControl(t, a, true, true)
+	wantControl(t, b, false, true)
+}
+
+func TestUpstreamHeldByUsButNoLocalController(t *testing.T) {
+	m := newMgr()
+	defer m.Shutdown()
+	f := &takerTerm{fakeTerm: newFake()}
+	s := m.Add(f, Meta{Cols: 80, Rows: 24})
+	s.SetUpstream(ControlState{You: true, Held: true})
+	a := attachAs(t, s, "")
+	b := attachAs(t, s, "")
+	a.Detach()
+	// 本机在上游是控制端，但本机没有哪个浏览器是控制端：对 b 来说现在没有人能输入。
+	wantControl(t, b, false, false)
+}
+
+func TestUpstreamSize(t *testing.T) {
+	m := newMgr()
+	defer m.Shutdown()
+	f := &takerTerm{fakeTerm: newFake()}
+	s := m.Add(f, Meta{Cols: 80, Rows: 24})
+	s.SetUpstream(ControlState{You: false, Held: true})
+	a := attachAs(t, s, "")
+	s.SetUpstreamSize(132, 43)
+	ev := nextEvent(t, a)
+	if ev.Size == nil || *ev.Size != (Size{Cols: 132, Rows: 43}) {
+		t.Fatalf("%+v", ev)
+	}
+	if i := s.Info(); i.Cols != 132 || i.Rows != 43 {
+		t.Fatalf("%dx%d", i.Cols, i.Rows)
+	}
+	if f.lastSize() != ([2]int{}) {
+		t.Fatal("上游告知的尺寸不该再发回上游")
+	}
+	// 尺寸没变、或者不合理：不通知。
+	s.SetUpstreamSize(132, 43)
+	s.SetUpstreamSize(0, 0)
+	noEvent(t, a)
+}
+
+// ---- 输出中间有一段丢了 ----
+// 主进程和会话进程之间断开得太久，会话进程的缓冲已经越过了主进程收到的位置：中间那段
+// 输出再也拿不到。丢掉的字节仍然占着偏移，缓冲里它之前的内容也不能再重放。
+
+func TestSkipKeepsOffsetsAndDropsOldReplay(t *testing.T) {
+	m := newMgr()
+	defer m.Shutdown()
+	f := newFake()
+	s := m.Add(f, Meta{Cols: 80, Rows: 24})
+	_, _ = f.pw.Write([]byte("0123456789"))
+	waitFor(t, func() bool { return s.Total() == 10 })
+	a := attachAs(t, s, "")
+	a.Ack(10)
+
+	s.Skip(100)
+	if s.Total() != 110 {
+		t.Fatalf("丢掉的字节仍然占着偏移: %d", s.Total())
+	}
+	_, _ = f.pw.Write([]byte("abc"))
+	collect(t, a, 3)
+
+	// 从缺口之前的位置附着：缺口之前的内容不再重放，从缺口之后开始，base 说明了这一点。
+	_, replay, base, _ := s.AttachAsFrom("", 4)
+	if base != 110 || string(replay) != "abc" {
+		t.Fatalf("%q base=%d", replay, base)
+	}
+	// 从缺口之后的位置附着：照常。
+	_, replay, base, _ = s.AttachAsFrom("", 111)
+	if base != 111 || string(replay) != "bc" {
+		t.Fatalf("%q base=%d", replay, base)
+	}
+}
+
+func TestSkipDoesNotStallFlowControl(t *testing.T) {
+	m := newMgr()
+	m.FlowWindow = 64
+	defer m.Shutdown()
+	f := newFake()
+	s := m.Add(f, Meta{Cols: 80, Rows: 24})
+	a := attachAs(t, s, "")
+	// 丢掉的那段比流量控制的窗口大得多：它没有人能确认，不该因此停住读取。
+	s.Skip(10000)
+	_, _ = f.pw.Write([]byte("after"))
+	if got := collect(t, a, 5); string(got) != "after" {
+		t.Fatalf("%q", got)
+	}
+	a.Ack(5)
+	done := make(chan struct{})
+	go func() {
+		_, _ = f.pw.Write([]byte("more"))
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("跳过一段之后读取停住了")
+	}
+	collect(t, a, 4)
+}
+
+func TestSkipWrapsRingCorrectly(t *testing.T) {
+	m := newMgr()
+	m.RingSize = 8
+	defer m.Shutdown()
+	f := newFake()
+	s := m.Add(f, Meta{Cols: 80, Rows: 24})
+	_, _ = f.pw.Write([]byte("0123456789ab"))
+	waitFor(t, func() bool { return s.Total() == 12 })
+	s.Skip(5) // 偏移到 17
+	_, _ = f.pw.Write([]byte("xy"))
+	waitFor(t, func() bool { return s.Total() == 19 })
+	_, replay, base, _ := s.AttachAsFrom("", 0)
+	if base != 17 || string(replay) != "xy" {
+		t.Fatalf("缺口之后还没写满一圈: %q base=%d", replay, base)
+	}
+	_, _ = f.pw.Write([]byte("ABCDEFGHIJ")) // 再写 10 个，绕过一圈
+	waitFor(t, func() bool { return s.Total() == 29 })
+	_, replay, base, _ = s.AttachAsFrom("", 0)
+	if base != 21 || string(replay) != "CDEFGHIJ" {
+		t.Fatalf("绕过一圈之后: %q base=%d", replay, base)
+	}
+}

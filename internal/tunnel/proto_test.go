@@ -274,3 +274,132 @@ func TestFilesChannel(t *testing.T) {
 		t.Fatalf("应为 ErrFilesUnsupported，实际 %v", err)
 	}
 }
+
+// 版本 6：列出、接入、结束对端的终端会话。对端自己有一个开关；版本 5 的对端没有这项功能。
+func TestPeerSessions(t *testing.T) {
+	e := setup(t)
+	e.exit.Proxy = func(ctx context.Context, req ProxyRequest) (func(net.Conn), error) {
+		return nil, errors.New("用不到")
+	}
+	ctx := context.Background()
+
+	// 对端是新版本，但没有接上这项功能：当作没有允许。
+	if caps, err := e.dialer.Caps(ctx, "office"); err != nil || caps.Sessions {
+		t.Fatalf("caps=%+v err=%v", caps, err)
+	}
+	if _, err := e.dialer.Sessions(ctx, "office", "n-me"); !errors.Is(err, ErrSessionsDisabled) {
+		t.Fatalf("应为 ErrSessionsDisabled，实际 %v", err)
+	}
+
+	var allowed atomic.Bool
+	var mu sync.Mutex
+	var denied, ended []string
+	var attached []AttachRequest
+	e.exit.Peer = &PeerSessions{
+		Allowed: allowed.Load,
+		Denied: func(what, id, from string) {
+			mu.Lock()
+			denied = append(denied, what+":"+id+":"+from)
+			mu.Unlock()
+		},
+		List: func(from string) ([]byte, error) {
+			return json.Marshal([]map[string]string{{"id": "s1", "from": from}})
+		},
+		End: func(id, from string) error {
+			if id != "s1" {
+				return ErrSessionGone
+			}
+			mu.Lock()
+			ended = append(ended, id+":"+from)
+			mu.Unlock()
+			return nil
+		},
+		Attach: func(req AttachRequest) (func(net.Conn), error) {
+			if req.ID == "soon" {
+				return nil, ErrSessionNotReady
+			}
+			if req.ID != "s1" {
+				return nil, ErrSessionGone
+			}
+			mu.Lock()
+			attached = append(attached, req)
+			mu.Unlock()
+			return func(ch net.Conn) { go func() { _, _ = io.Copy(ch, ch) }() }, nil
+		},
+	}
+
+	// 开关关着：三个入口都拒绝，各记一次。
+	if caps, _ := e.dialer.Caps(ctx, "office"); caps.Sessions {
+		t.Fatal("开关关着时不该报告允许")
+	}
+	if _, err := e.dialer.Sessions(ctx, "office", "n-me"); !errors.Is(err, ErrSessionsDisabled) {
+		t.Fatalf("%v", err)
+	}
+	if err := e.dialer.EndSession(ctx, "office", "s1", "n-me"); !errors.Is(err, ErrSessionsDisabled) {
+		t.Fatalf("%v", err)
+	}
+	if _, err := e.dialer.DialAttach(ctx, "office", AttachRequest{ID: "s1", From: "n-me"}); !errors.Is(err, ErrSessionsDisabled) {
+		t.Fatalf("%v", err)
+	}
+	mu.Lock()
+	if len(denied) != 3 || denied[0] != "list::n-me" || denied[1] != "end:s1:n-me" || denied[2] != "attach:s1:n-me" {
+		t.Fatalf("被拒绝的请求应各记一次: %v", denied)
+	}
+	mu.Unlock()
+
+	allowed.Store(true)
+	if caps, err := e.dialer.Caps(ctx, "office"); err != nil || !caps.Sessions {
+		t.Fatalf("caps=%+v err=%v", caps, err)
+	}
+	list, err := e.dialer.Sessions(ctx, "office", "n-me")
+	if err != nil || string(list) != `[{"from":"n-me","id":"s1"}]` {
+		t.Fatalf("%s %v", list, err)
+	}
+	if err := e.dialer.EndSession(ctx, "office", "nope", "n-me"); !errors.Is(err, ErrSessionGone) {
+		t.Fatalf("%v", err)
+	}
+	if err := e.dialer.EndSession(ctx, "office", "s1", "n-me"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.dialer.DialAttach(ctx, "office", AttachRequest{ID: "nope"}); !errors.Is(err, ErrSessionGone) {
+		t.Fatalf("%v", err)
+	}
+	// 对端刚重启、会话还没接回来：不是"没有这个会话"，发起端过一会儿再试。
+	if _, err := e.dialer.DialAttach(ctx, "office", AttachRequest{ID: "soon"}); err == nil || errors.Is(err, ErrSessionGone) || errors.Is(err, ErrSessionsDisabled) {
+		t.Fatalf("还没准备好应是可以重试的错误，实际 %v", err)
+	}
+	conn, err := e.dialer.DialAttach(ctx, "office", AttachRequest{ID: "s1", Offset: 1 << 40, Client: "c-1", From: "n-me"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundTrip(t, conn, "attached")
+	_ = conn.Close()
+	mu.Lock()
+	defer mu.Unlock()
+	if len(ended) != 1 || ended[0] != "s1:n-me" {
+		t.Fatalf("%v", ended)
+	}
+	if len(attached) != 1 || attached[0] != (AttachRequest{ID: "s1", Offset: 1 << 40, Client: "c-1", From: "n-me"}) {
+		t.Fatalf("%+v", attached)
+	}
+}
+
+// 对端协商下来的版本低于 6：三个方法都说明版本不支持，不去发它不认识的请求。
+func TestPeerSessionsUnsupportedByOldExit(t *testing.T) {
+	old := setup(t) // 没有会话进程能力的节点只提供版本 1
+	ctx := context.Background()
+	if _, err := old.dialer.Sessions(ctx, "office", "n-me"); !errors.Is(err, ErrSessionsUnsupported) {
+		t.Fatalf("%v", err)
+	}
+	if err := old.dialer.EndSession(ctx, "office", "s1", "n-me"); !errors.Is(err, ErrSessionsUnsupported) {
+		t.Fatalf("%v", err)
+	}
+	// 这两个只是问一句：为它们建的隧道问完就关掉。
+	if old.dialer.Active() != 0 {
+		t.Fatal("只为查询而建的隧道应当关掉")
+	}
+	// 接入是开通道，和打开远程终端一样：隧道留着，空闲后由发起端自己回收。
+	if _, err := old.dialer.DialAttach(ctx, "office", AttachRequest{ID: "s1"}); !errors.Is(err, ErrSessionsUnsupported) {
+		t.Fatalf("%v", err)
+	}
+}

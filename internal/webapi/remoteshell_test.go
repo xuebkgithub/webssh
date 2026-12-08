@@ -46,7 +46,17 @@ func TestRemoteShell(t *testing.T) {
 		return len(list) == 1 && list[0].(map[string]any)["online"] == true
 	})
 
-	remotes := func() []any { return away.must("GET", "/terminals?refresh=1", nil)["remotes"].([]any) }
+	// 只数能新开终端的（shell 为真）。在线的 Agent 默认允许查看和接入它的会话，所以它本来就在
+	// 列表里，只是 shell 为假：那是另一项功能，见 TestPeerSessions。
+	remotes := func() []any {
+		var out []any
+		for _, r := range away.must("GET", "/terminals?refresh=1", nil)["remotes"].([]any) {
+			if r.(map[string]any)["shell"] == true {
+				out = append(out, r)
+			}
+		}
+		return out
+	}
 	open := map[string]any{"kind": "remote", "node": nodeID, "cols": 100, "rows": 30}
 
 	// 默认关闭：列表里没有，硬要打开被拒绝。问完功能不留隧道。

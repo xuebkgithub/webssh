@@ -198,6 +198,110 @@ func (d *Dialer) DialFiles(ctx context.Context, nodeID string, keep time.Duratio
 	return conn, err
 }
 
+// DialAttach 接入指定节点上一个正在运行的终端会话，返回的流上跑 internal/peerwire 的帧。
+// 对端版本太旧返回 ErrSessionsUnsupported，没有允许返回 ErrSessionsDisabled，
+// 没有这个会话返回 ErrSessionGone。
+func (d *Dialer) DialAttach(ctx context.Context, nodeID string, req AttachRequest) (net.Conn, error) {
+	conn, _, err := d.open(ctx, nodeID, func(t *clientTunnel) (net.Conn, bool, error) {
+		if t.proto < 6 {
+			return nil, false, ErrSessionsUnsupported
+		}
+		ch, reqs, err := t.client.OpenChannel(attachChannel, ssh.Marshal(&attachOpen{ID: req.ID, Offset: uint64(max(req.Offset, 0)), Client: req.Client, From: req.From}))
+		if err != nil {
+			return nil, false, err
+		}
+		go ssh.DiscardRequests(reqs)
+		return chanConn{ch}, true, nil
+	})
+	var te *TargetError
+	if errors.As(err, &te) {
+		switch te.Reason {
+		case sessionsDisabled:
+			return nil, ErrSessionsDisabled
+		case sessionGone:
+			return nil, ErrSessionGone
+		}
+	}
+	return conn, err
+}
+
+// Sessions 列出指定节点上对其他 Agent 可见的终端会话，返回 JSON 数组。from 是本机自报的节点 ID。
+func (d *Dialer) Sessions(ctx context.Context, nodeID, from string) ([]byte, error) {
+	r, err := d.sessionsRequest(ctx, nodeID, sessionsRequest, sessionsQuery{From: from})
+	if err != nil {
+		return nil, err
+	}
+	if len(r.Sessions) == 0 {
+		return []byte("[]"), nil
+	}
+	return r.Sessions, nil
+}
+
+// EndSession 结束指定节点上的一个终端会话。
+func (d *Dialer) EndSession(ctx context.Context, nodeID, id, from string) error {
+	_, err := d.sessionsRequest(ctx, nodeID, endSessionRequest, sessionsQuery{ID: id, From: from})
+	return err
+}
+
+// sessionsRequest 向节点发一个会话相关的请求。只为这一问而建的隧道，问完就关掉。
+func (d *Dialer) sessionsRequest(ctx context.Context, nodeID, typ string, q sessionsQuery) (sessionsReply, error) {
+	var reply sessionsReply
+	d.mu.Lock()
+	existed := d.tunnels[nodeID] != nil
+	d.mu.Unlock()
+	t, err := d.tunnel(ctx, nodeID)
+	if err != nil {
+		return reply, err
+	}
+	d.mu.Lock()
+	if !existed {
+		t.probe = true
+	}
+	d.mu.Unlock()
+	defer func() {
+		d.release(t)
+		d.mu.Lock()
+		idleProbe := t.probe && t.open <= 0
+		d.mu.Unlock()
+		if idleProbe {
+			d.drop(nodeID, t)
+		}
+	}()
+	if t.proto < 6 {
+		return reply, ErrSessionsUnsupported
+	}
+	type result struct {
+		ok      bool
+		payload []byte
+		err     error
+	}
+	done := make(chan result, 1)
+	go func() {
+		ok, payload, err := t.client.SendRequest(typ, true, ssh.Marshal(&q))
+		done <- result{ok, payload, err}
+	}()
+	select {
+	case r := <-done:
+		if r.err != nil {
+			return reply, r.err
+		}
+		if !r.ok || json.Unmarshal(r.payload, &reply) != nil {
+			return reply, ErrSessionsUnsupported
+		}
+	case <-ctx.Done():
+		return reply, ctx.Err()
+	}
+	switch reply.Error {
+	case "":
+		return reply, nil
+	case sessionsDisabled:
+		return reply, ErrSessionsDisabled
+	case sessionGone:
+		return reply, ErrSessionGone
+	}
+	return reply, fmt.Errorf("tunnel: 对端拒绝了请求（%s）", reply.Error)
+}
+
 // Caps 问指定的节点现在允许哪些可选功能。旧版本的节点什么都不允许。
 // 只为了问这一句而建的隧道，问完就关掉。
 func (d *Dialer) Caps(ctx context.Context, nodeID string) (Caps, error) {
@@ -395,7 +499,7 @@ func (d *Dialer) open(ctx context.Context, nodeID string, dial func(*clientTunne
 		if errors.As(err, &oce) {
 			return nil, false, &TargetError{Reason: oce.Message}
 		}
-		if errors.Is(err, ErrResumeGone) || errors.Is(err, ErrShellUnsupported) || errors.Is(err, ErrFilesUnsupported) || errors.Is(err, ErrUDPUnsupported) || ctx.Err() != nil {
+		if errors.Is(err, ErrResumeGone) || errors.Is(err, ErrShellUnsupported) || errors.Is(err, ErrFilesUnsupported) || errors.Is(err, ErrUDPUnsupported) || errors.Is(err, ErrSessionsUnsupported) || ctx.Err() != nil {
 			return nil, false, err
 		}
 		// 隧道本身断了（Relay 重启、网络切换等）：丢掉重建一次。

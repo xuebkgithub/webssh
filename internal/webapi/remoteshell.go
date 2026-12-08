@@ -58,14 +58,19 @@ func (s *Server) forgetCaps(nodeID string) {
 	s.caps.mu.Unlock()
 }
 
-// handleListTerminals 列出这个浏览器能打开的终端：本机的，以及在线并且允许了的其他 Agent。
+// handleListTerminals 列出这个浏览器能打开的终端：本机的，以及在线的其他 Agent——它允许打开
+// 终端的（shell），或者允许查看和接入它的会话的（sessions）。两样都不允许的不列。
 // 带 refresh=1 时不用记住的结果，重新问一遍各节点。
 func (s *Server) handleListTerminals(w http.ResponseWriter, r *http.Request) error {
 	type remote struct {
 		Node string `json:"node"`
 		Name string `json:"name"`
+		// Shell 表示能在它上面新开一个终端。
+		Shell bool `json:"shell"`
 		// Files 表示还能打开它的磁盘（它的版本够新）。
 		Files bool `json:"files"`
+		// Sessions 表示能查看和接入它正在运行的终端会话。
+		Sessions bool `json:"sessions"`
 	}
 	out := map[string]any{"local": s.localShellAllowed(r), "remotes": []remote{}}
 	acc, err := s.account()
@@ -92,8 +97,8 @@ func (s *Server) handleListTerminals(w http.ResponseWriter, r *http.Request) err
 	wg.Wait()
 	remotes := []remote{}
 	for i, id := range ids {
-		if n, ok := acc.Node(id); ok && allowed[i].Shell {
-			remotes = append(remotes, remote{Node: id, Name: n.Name, Files: allowed[i].Files})
+		if n, ok := acc.Node(id); ok && (allowed[i].Shell || allowed[i].Sessions) {
+			remotes = append(remotes, remote{Node: id, Name: n.Name, Shell: allowed[i].Shell, Files: allowed[i].Files, Sessions: allowed[i].Sessions})
 		}
 	}
 	out["remotes"] = remotes

@@ -36,8 +36,11 @@ import (
 //	   连好的连接用 peer 登记成传输任务的来源；log 可以自带机器；文件会话和任务的来源
 //	   可以是另一台 Agent 的磁盘（start 或 peer 带 Remote、Ticket、Node）；出口端的会话
 //	   进程可以提供本机磁盘（connect 带 Files）
+//	5  接入另一台 Agent 上正在运行的终端会话（start 带 Attach、Node，不需要先 connect）。
+//	   这种会话进程向主进程要流时带 attach、from、client，并多发两种消息 control、size；
+//	   主进程多发一种 take。别的会话进程用不到这些
 const (
-	Proto    = 4
+	Proto    = 5
 	MinProto = 1
 )
 
@@ -68,6 +71,10 @@ const (
 	PathSession = "/internal/v1/session" // 会话进程的控制与终端流
 	// 取一条流。带 ticket：主进程已经拨好的那条。带 node 和 resume：让主进程重新拨到
 	// 出口节点，接回名为 resume 的连接（出口端已经没有时返回 410）。
+	//
+	// 带 node 和 attach：让主进程拨到那台 Agent，接入它上面名为 attach 的终端会话，
+	// from 是从会话输出的哪个绝对偏移开始要，client 标识这一次接入。应答 410 表示那个会话
+	// 已经不存在，403 表示对方没有允许，426 表示对方的版本不支持：这三种都不必再试。
 	PathDial = "/internal/v1/dial"
 	// 管理接口：命令行用。后面接本地接口的路径（不带 /api/v1），例如 /internal/v1/admin/status。
 	PathAdmin = "/internal/v1/admin"
@@ -169,6 +176,8 @@ const (
 //	exit    终端结束：Code、Error
 //	log     一条日志：Level、Component、Text、Time
 //	notice  会话的提示变了：Text，空表示提示已消除
+//	control 只有接入另一台 Agent 会话的会话进程发：本机在对方那里的角色变了，You、Held
+//	size    同上：对方告知的终端尺寸，Cols、Rows
 //
 // 出口端的会话进程（Kind 为 proxy）只用 hello、result、log，以及主进程发来的
 // connect（只有 Addr、TimeoutMs）、carrier 和 close：
@@ -182,6 +191,7 @@ const (
 //	        开的是本机的 shell；Remote 为 true 时也不需要，终端在另一台 Agent 上
 //	resume  从累计输出的第 From 个字节开始发
 //	resize  窗口尺寸：Cols、Rows
+//	take    只发给接入另一台 Agent 会话的会话进程：向对方要控制权
 //	carrier 文件会话用：有一条新的流可取（Ticket），会话进程取来后在上面提供文件接口
 //
 // 文件会话的会话进程另外会发 busy（OK 表示有不靠浏览器也在跑的传输任务）：为真时主进程
@@ -247,6 +257,12 @@ type Msg struct {
 	// Remote 用在 start 里：终端在另一台 Agent 上，Ticket 是到那边会话进程的载体，
 	// Node 是那台 Agent。不需要先 connect。
 	Remote bool `json:"remote,omitempty"`
+	// Attach 用在 start 里：终端是另一台 Agent（Node）上正在运行的会话，Attach 是它在那边的
+	// 会话 ID。不需要先 connect。
+	Attach string `json:"attach,omitempty"`
+	// You 和 Held 用在 control 里：本机在对方那里是不是控制端，对方的会话有没有控制端。
+	You  bool `json:"you,omitempty"`
+	Held bool `json:"held,omitempty"`
 	// Files 用在 start 里：不开终端，在刚连好的连接上打开 SFTP，会话是一个文件会话。
 	Files bool `json:"files,omitempty"`
 	// 文件会话的传输任务：JobsDir 是任务落盘的目录，JobKey 是端点的标识（资产 ID），

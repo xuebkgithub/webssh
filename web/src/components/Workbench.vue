@@ -79,6 +79,8 @@ interface Tab {
   // 其余面板才不会跟着重新挂载。
   focus?: string
   layer?: number
+  // kind 为 peer 的标签：它接入的是另一台 Agent（path）上的哪个会话。
+  peer?: string
   // 这个终端面板在会话上的角色：控制端的键盘输入才生效，旁观端只看。还没附着上时为空。
   role?: 'control' | 'view'
   // 自动重连：已经连续试了几次、正在等的定时器、显示在横幅上的说明、这个会话是何时连上的。
@@ -488,6 +490,7 @@ async function loadSessions() {
           assetId: s.assetId ?? '',
           kind: s.kind ?? '',
           node: s.node,
+          peer: s.peer,
           title: s.title,
           path: s.path,
           pathName: s.pathName ?? '',
@@ -661,7 +664,7 @@ const activeNet = computed(() => {
   let route = '本机'
   if (!local) {
     const hop = viaNode ? ` → ${nodeName}${t.transport === 'relay' ? '（经 Relay）' : s.via ? `（${viaText(s.via)}）` : ''}` : ''
-    route = t.kind === 'remote' ? `本机${hop}` : `本机${hop} → ${t.title}`
+    route = t.kind === 'remote' || t.kind === PEER ? `本机${hop}` : `本机${hop} → ${t.title}`
   }
   return { tab: t, n, s, local, viaNode, stale, level, far, nodeName, route, label: pathLabel(t), elapsed: fmtDuration(nowTick.value - new Date(s.since).getTime()) }
 })
@@ -919,6 +922,52 @@ function openMate(t: Tab, target: Asset | RemoteTerminal | 'local' | { tab: stri
   else connect(target, undefined, undefined, true, undefined, tabKey(t))
 }
 
+// ---- 另一台 Agent 上的会话 ----
+// 列出本账号另一台 Agent 上正在运行的终端会话，接入其中一个（成为本机的一个 peer 标签），或者结束它。
+// 接入之后的断线重连在 Agent 里做（对方重启、网络中断都自己接上），这里不用管。
+
+const PEER = 'peer'
+// 正在看哪一台 Agent 的会话列表；null 是没在看。
+const peerNode = ref<RemoteTerminal | null>(null)
+const peerView = sticky(peerNode)
+const peerPanel = ref<InstanceType<typeof SessionsPanel>>()
+async function attachPeer(node: string, sessionId: string) {
+  if (connecting.value) return
+  connecting.value = 'peer:' + sessionId
+  try {
+    const { cols, rows } = estimateSize()
+    const { session, existing } = await api.openPeerSession(node, sessionId, cols, rows)
+    if (existing || tabs.value.some((t) => t.id === session.id)) {
+      // 已经接入着：切过去。别的浏览器接入的，这里可能还没有它的标签。
+      if (!tabs.value.some((t) => t.id === session.id)) await loadSessions()
+      gotoSession(session.id)
+    } else {
+      tabs.value.push({ id: session.id, assetId: '', kind: PEER, peer: session.peer, title: session.title, path: session.path, pathName: session.pathName ?? '', transport: session.transport ?? '', via: '', state: 'connecting', detail: '' })
+      activeTab.value = session.id
+      if (session.transport === 'tailscale') window.setTimeout(refreshVia, 1500)
+    }
+    peerNode.value = null
+    if (narrow.value) drawerOpen.value = false
+  } catch (e) {
+    const err = e as ApiError
+    if (err.code === 'UNAUTHORIZED' || err.code === 'VAULT_LOCKED') emit('refresh')
+    else message.error(err.message, { duration: 8000, closable: true })
+    peerPanel.value?.load()
+  } finally {
+    connecting.value = ''
+  }
+}
+async function endPeer(node: string, sessionId: string, title: string) {
+  if (!(await confirm({ title: `结束"${title}"？`, content: '这会结束那台 Agent 上的这个会话，里面正在运行的程序会中断。只是不想再接入的话，关闭本机的标签就行。', confirmText: '结束会话', danger: true })))
+    return
+  try {
+    await api.endNodeSession(node, sessionId)
+  } catch (e) {
+    message.error((e as ApiError).message, { duration: 8000, closable: true })
+  }
+  peerPanel.value?.load()
+}
+
 // ---- 会话列表 ----
 
 const sessionsOpen = ref(false)
@@ -936,6 +985,7 @@ function gotoSession(id: string) {
   activeTab.value = host.id
   focusPane(host, t)
   sessionsOpen.value = false
+  peerNode.value = null
 }
 function takeSession(id: string) {
   panes.get(id)?.take()
@@ -1041,6 +1091,8 @@ async function closeTab(tab: Tab) {
     )
       return
   } else if (
+    // 接入着另一台 Agent 上的会话：关掉只是不再接入，那边的会话继续，不用问。
+    tab.kind !== PEER &&
     tab.state === 'open' &&
     !(await confirm({ title: `关闭"${tab.title}"？`, content: '这会结束这个 SSH 会话。', confirmText: '关闭会话', danger: true }))
   )
@@ -1125,6 +1177,15 @@ function reconnect(tab: Tab) {
     tab.retries = 0
     return void autoReconnect(tab)
   }
+  if (tab.kind === PEER) {
+    // 接入的会话：重新接入对方的同一个会话，不是新开一个 shell。旧的那次接入先收掉。
+    const i = tabs.value.indexOf(tab)
+    if (i >= 0) dropTerm(tab)
+    panes.delete(tab.id)
+    api.closeSession(tab.id).catch(() => {})
+    if (tab.peer) attachPeer(tab.path, tab.peer)
+    return
+  }
   if (tab.mateOf || termsOf(tab).length > 1) {
     // 并排着的面板：先连上再原位替换，位置不变，别的面板不受影响。
     // 单独一个面板的标签还是下面的老办法（先关掉再连），不改它的行为。
@@ -1164,6 +1225,9 @@ function onPaneState(tab: Tab, state: PaneState, detail: string, abnormal?: bool
 
 function scheduleAuto(tab: Tab) {
   if (tab.retryTimer) return
+  // 接入着另一台 Agent 上的会话：断线后的重新接上在 Agent 里做。到了这里说明它确实结束了
+  // （对方的会话没了、对方不再允许），不能替用户新开一个 shell。
+  if (tab.kind === PEER) return
   // 连上超过一分钟才断的，算一次新的中断，重新计数。
   if (tab.openedAt && Date.now() - tab.openedAt > 60_000) tab.retries = 0
   const n = (tab.retries ?? 0) + 1
@@ -1254,7 +1318,7 @@ async function autoReconnect(tab: Tab) {
 
 function pathLabel(t: Tab) {
   if (t.path === LOCAL) return '本机'
-  const far = t.kind === 'remote' || !!t.node
+  const far = t.kind === 'remote' || t.kind === PEER || !!t.node
   if (far && t.transport === 'relay') return '远程 · Relay'
   if (far && t.transport !== 'tailscale') return '远程'
   if (t.path === 'direct') return '直连'
@@ -1446,8 +1510,8 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
                   :key="r.node"
                   :class="{ busy: connecting === 'remote:' + r.node }"
                   tabindex="0"
-                  @dblclick="connectRemote(r.node)"
-                  @keydown.enter.self="connectRemote(r.node)"
+                  @dblclick="r.shell ? connectRemote(r.node) : (peerNode = r)"
+                  @keydown.enter.self="r.shell ? connectRemote(r.node) : (peerNode = r)"
                 >
                   <span class="avatar" :class="{ live: liveRemotes.has(r.node) }">
                     <LoaderCircle v-if="connecting === 'remote:' + r.node" :size="15" class="spin" />
@@ -1455,11 +1519,12 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
                   </span>
                   <div class="meta">
                     <div class="name">{{ r.name }}</div>
-                    <div class="addr">另一台 Agent 所在机器的 shell{{ r.files ? '和文件' : '' }}</div>
+                    <div class="addr">{{ r.shell ? `另一台 Agent 所在机器的 shell${r.files ? '和文件' : ''}` : '另一台 Agent，可以查看和接入它的会话' }}</div>
                   </div>
                   <span class="row-actions" @dblclick.stop>
-                    <IconBtn v-if="r.files" label="打开这台机器的文件" small :disabled="!!connecting" @click="connectNodeFiles(r.node)"><FolderOpen :size="13" /></IconBtn>
-                    <IconBtn label="打开" small :disabled="!!connecting" @click="connectRemote(r.node)"><Play :size="13" /></IconBtn>
+                    <IconBtn label="查看这台 Agent 的会话" small @click="peerNode = r"><List :size="13" /></IconBtn>
+                    <IconBtn v-if="r.shell && r.files" label="打开这台机器的文件" small :disabled="!!connecting" @click="connectNodeFiles(r.node)"><FolderOpen :size="13" /></IconBtn>
+                    <IconBtn v-if="r.shell" label="打开" small :disabled="!!connecting" @click="connectRemote(r.node)"><Play :size="13" /></IconBtn>
                   </span>
                 </li>
               </ul>
@@ -1628,7 +1693,7 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
               </FilePane>
             </div>
             <div v-if="t.split && !mateFor(t)" class="half">
-              <EndpointPicker :assets="sshAssets" :local="!!status.localShell" :remotes="remotes.filter((r) => r.files)" :busy="connecting" @pick="(x) => openMate(t, x)" @close="t.split = false" />
+              <EndpointPicker :assets="sshAssets" :local="!!status.localShell" :remotes="remotes.filter((r) => r.shell && r.files)" :busy="connecting" @pick="(x) => openMate(t, x)" @close="t.split = false" />
             </div>
           </div>
           <div v-else class="term-row">
@@ -1664,7 +1729,7 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
               </div>
             </div>
             <div v-if="t.split" class="cell">
-              <EndpointPicker mode="terminal" :assets="sshAssets" :local="!!status.localShell" :remotes="remotes" :opened="adoptable(t)" :busy="connecting" @pick="(x) => openPane(t, x)" @close="closePicker(t)" />
+              <EndpointPicker mode="terminal" :assets="sshAssets" :local="!!status.localShell" :remotes="remotes.filter((r) => r.shell)" :opened="adoptable(t)" :busy="connecting" @pick="(x) => openPane(t, x)" @close="closePicker(t)" />
             </div>
           </div>
         </div>
@@ -1810,6 +1875,25 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
       @close="((settingsSection = null), loadNodes())"
       @changed="emit('refresh')"
     />
+
+    <NModal :show="!!peerNode" :auto-focus="false" @update:show="(v: boolean) => v || (peerNode = null)">
+      <div class="dialog" role="dialog" aria-modal="true" :aria-label="`${peerView?.name ?? ''} 上的终端会话`">
+        <SessionsPanel
+          v-if="peerView"
+          ref="peerPanel"
+          :key="peerView.node"
+          :node="peerView.node"
+          :node-name="peerView.name"
+          :local="localViews"
+          @goto="gotoSession"
+          @attach="(sid) => attachPeer(peerView!.node, sid)"
+          @end="(sid, title) => endPeer(peerView!.node, sid, title)"
+        />
+        <footer>
+          <NButton @click="peerNode = null">关闭</NButton>
+        </footer>
+      </div>
+    </NModal>
 
     <NModal v-model:show="folderDlg.show" :auto-focus="false" @after-enter="focusFolderInput">
       <div class="dialog narrow" role="dialog" aria-modal="true"><form @submit.prevent="submitFolder">

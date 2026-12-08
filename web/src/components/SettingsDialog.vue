@@ -58,7 +58,7 @@ const note = ref('')
 const busy = ref(false)
 
 type VaultKey = 'vaultConnectSeconds' | 'vaultTimeoutSeconds' | 'vaultRetries' | 'vaultSyncMinutes' | 'vaultRetrySeconds'
-type Key = 'lan' | 'port' | 'autoLockMinutes' | 'sessionKeepMinutes' | 'autoUpdate' | 'localShell' | 'localShellLan' | 'remoteShell' | 'vaultRoute' | VaultKey
+type Key = 'lan' | 'port' | 'autoLockMinutes' | 'sessionKeepMinutes' | 'autoUpdate' | 'localShell' | 'localShellLan' | 'remoteShell' | 'peerSessions' | 'vaultRoute' | VaultKey
 
 // 保险库的几个参数。范围和 Agent 的校验一致（internal/config 的 VaultLimits）。
 const VAULT_FIELDS: { key: VaultKey; title: string; hint: string; min: number; max: number }[] = [
@@ -76,7 +76,7 @@ const ROUTES: { value: VaultRoute; label: string }[] = [
 ]
 const routeInfo = computed(() => saved.value?.vaultRouteInfo)
 const KEYS: Partial<Record<SettingsSection, Key[]>> = {
-  access: ['lan', 'port', 'localShell', 'localShellLan', 'remoteShell'],
+  access: ['lan', 'port', 'localShell', 'localShellLan', 'remoteShell', 'peerSessions'],
   session: ['autoLockMinutes', 'sessionKeepMinutes'],
   vault: ['vaultRoute', ...VAULT_FIELDS.map((f) => f.key)],
 }
@@ -296,6 +296,18 @@ async function setAutoUpdate(v: boolean) {
                   </p>
                 </div>
                 <NSwitch v-model:value="draft.remoteShell" :disabled="!draft.localShellEditable" />
+              </div>
+              <div class="setting">
+                <div>
+                  <div class="title">允许其他 Agent 查看和接入本机的终端会话</div>
+                  <p class="hint">
+                    打开时，登录了同一个账号的其他 Agent 能看到这台机器上正在运行的终端会话，接入进来旁观或接管，也能结束它们。
+                    本机终端的会话只在上面一项也打开时才对它们可见；文件会话不可见。这台机器要先登记为出口节点。
+                    每次被接入、被接管都记在日志的"登录与账号"里，但认不出是哪一台 Agent。关掉时已有的接入一并断开，会话本身不受影响。默认打开。
+                    <template v-if="!draft.localShellEditable">这一项只能在 Agent 所在机器自己的浏览器里修改。</template>
+                  </p>
+                </div>
+                <NSwitch v-model:value="draft.peerSessions" :disabled="!draft.localShellEditable" />
               </div>
             </template>
 

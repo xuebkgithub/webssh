@@ -32,8 +32,10 @@ import (
 //	3  增加 shell@webssh 通道（打开对端机器自己的终端）和 caps@webssh 请求（问对端允许什么）
 //	4  增加 files@webssh 通道（读写对端机器自己的磁盘），caps@webssh 的应答里多一项 files
 //	5  增加 udp@webssh 通道（替对方转发 UDP 数据报），caps@webssh 的应答里多一项 udp
+//	6  增加 attach@webssh 通道（接入对端正在运行的终端会话）、sessions@webssh 和
+//	   endsession@webssh 请求（列出、结束对端的会话），caps@webssh 的应答里多一项 sessions
 const (
-	ProtoVersion = 5
+	ProtoVersion = 6
 	MinProto     = 1
 )
 
@@ -49,7 +51,63 @@ const (
 	retireRequest = "retire@webssh"
 	resumeGone    = "RESUME_GONE"
 	shellDisabled = "SHELL_DISABLED"
+
+	// 版本 6：对端的终端会话。
+	attachChannel     = "attach@webssh"
+	sessionsRequest   = "sessions@webssh"
+	endSessionRequest = "endsession@webssh"
+	// 拒绝的原因，和 internal/peerwire 里的同名常量是同一组字符串。
+	sessionsDisabled = "PEER_SESSIONS_DISABLED"
+	sessionGone      = "SESSION_GONE"
+	sessionNotReady  = "SESSION_NOT_READY"
 )
+
+// AttachRequest 是接入对端一个终端会话的请求。
+type AttachRequest struct {
+	// ID 是对端的会话 ID。
+	ID string
+	// Offset 是从会话输出的哪个绝对偏移开始要：第一次接入是 0，断开后重新接上是已经收到的位置。
+	Offset int64
+	// Client 标识这一次接入，重新接上时不变：对端据此让它沿用原来的角色。
+	Client string
+	// From 是发起一方自报的节点 ID，只用来记日志。出口节点认不出对方是哪一台。
+	From string
+}
+
+// attachOpen 是 attach@webssh 通道的开通请求。
+type attachOpen struct {
+	ID     string
+	Offset uint64
+	Client string
+	From   string
+}
+
+// sessionsQuery 是 sessions@webssh 和 endsession@webssh 请求的内容。列出时 ID 为空。
+type sessionsQuery struct {
+	ID   string
+	From string
+}
+
+// sessionsReply 是这两个请求的应答（JSON）。
+type sessionsReply struct {
+	Error    string          `json:"error,omitempty"`
+	Sessions json.RawMessage `json:"sessions,omitempty"`
+}
+
+// PeerSessions 是出口节点提供"其他 Agent 列出、接入、结束本机的终端会话"所需的几个钩子。
+type PeerSessions struct {
+	// Allowed 报告本机现在是否允许。
+	Allowed func() bool
+	// List 返回本机对其他 Agent 可见的会话，JSON 数组。
+	List func(from string) ([]byte, error)
+	// End 结束一个会话。会话不存在或不可见时返回 ErrSessionGone。
+	End func(id, from string) error
+	// Attach 准备接入一个会话。成功时返回 serve，通道接受之后在上面调用，由它负责到通道关闭。
+	// 会话不存在或不可见时返回 ErrSessionGone；其余错误（例如 ErrSessionNotReady）对方会重试。
+	Attach func(req AttachRequest) (serve func(net.Conn), err error)
+	// Denied 在因为没有允许而拒绝一个请求时调用：what 是 list、end 或 attach。可为 nil。
+	Denied func(what, id, from string)
+}
 
 // Caps 是出口节点当前允许的可选功能。
 type Caps struct {
@@ -60,6 +118,8 @@ type Caps struct {
 	Files bool `json:"files"`
 	// UDP 表示它能替对方转发 UDP 数据报（版本 5 起）。
 	UDP bool `json:"udp"`
+	// Sessions 表示它允许本账号的其他 Agent 列出、接入、结束它的终端会话（版本 6 起）。
+	Sessions bool `json:"sessions"`
 }
 
 // filesOpen 是 files@webssh 通道的开通请求。接回用 proxy@webssh 的 Resume。
@@ -95,6 +155,15 @@ var (
 	ErrShellUnsupported = errors.New("tunnel: 对端的 Agent 版本不支持远程终端")
 	// ErrFilesUnsupported 表示对端的版本还不支持访问它的磁盘。
 	ErrFilesUnsupported = errors.New("tunnel: 对端的 Agent 版本不支持访问它的文件")
+	// ErrSessionsUnsupported 表示对端的版本还不支持查看和接入它的会话。
+	ErrSessionsUnsupported = errors.New("tunnel: 对端的 Agent 版本不支持查看和接入它的会话，请先更新它")
+	// ErrSessionsDisabled 表示对端没有允许其他 Agent 查看和接入它的会话。
+	ErrSessionsDisabled = errors.New("tunnel: 对端没有允许其他 Agent 查看和接入它的会话")
+	// ErrSessionGone 表示对端没有这个会话，或者它不对其他 Agent 可见。
+	ErrSessionGone = errors.New("tunnel: 对端没有这个会话")
+	// ErrSessionNotReady 由出口节点的 Attach 钩子返回：现在还说不准有没有这个会话（主进程刚
+	// 重启，上一次运行留下的会话还在陆续接回来）。发起端收到的是可以重试的错误。
+	ErrSessionNotReady = errors.New("tunnel: 对端还没准备好")
 	// ErrUDPUnsupported 表示对端的版本还不支持 UDP 转发。
 	ErrUDPUnsupported = errors.New("tunnel: 出口节点的 Agent 版本不支持 UDP 转发，请先更新它")
 	// ErrNotConfigured 表示还没有配置 Relay。

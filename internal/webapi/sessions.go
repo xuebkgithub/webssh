@@ -118,6 +118,8 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) err
 		// Kind 为 "local" 时打开本机终端；为 "remote" 时打开 Node 那台 Agent 的终端。都不需要 assetId。
 		Kind string `json:"kind"`
 		Node string `json:"node"`
+		// Session 只用于 kind 为 "peer"：要接入的、Node 那台 Agent 上的会话 ID。
+		Session string `json:"session"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		return err
@@ -130,6 +132,9 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) err
 	}
 	if in.Kind == "remote" {
 		return s.createRemoteSession(w, r, in.Node, in.Cols, in.Rows)
+	}
+	if in.Kind == kindPeer {
+		return s.createPeerSession(w, r, in.Node, in.Session, in.Cols, in.Rows)
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
@@ -260,9 +265,10 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) error {
 
 	info := sess.Info()
 	// 角色和尺寸：之后再变化的话，订阅者的队列里会有 control、size 事件跟上来。
+	cs := sub.State()
 	if err := sendJSON(map[string]any{"t": "status", "path": info.Path, "title": info.Title,
 		"truncated": truncated, "replay": len(replay),
-		"control": sub.Controls(), "controlled": info.Controlled, "cols": info.Cols, "rows": info.Rows}); err != nil {
+		"control": cs.You, "controlled": cs.Held, "cols": info.Cols, "rows": info.Rows}); err != nil {
 		return nil
 	}
 

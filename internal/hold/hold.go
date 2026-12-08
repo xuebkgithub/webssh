@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -58,7 +59,7 @@ func Run(ctx context.Context, opt Options) error {
 	if keep <= 0 {
 		keep = defaultKeep
 	}
-	h := &holder{opt: opt, keep: keep, logq: make(chan ipc.Msg, 2048), busyCh: make(chan struct{}, 1)}
+	h := &holder{opt: opt, keep: keep, logq: make(chan ipc.Msg, 2048), busyCh: make(chan struct{}, 1), peerCh: make(chan struct{}, 1)}
 	store, _ := logx.Open("", nil)
 	store.Tap = func(e logx.Entry) {
 		select {
@@ -138,6 +139,58 @@ type holder struct {
 	// 经出口节点的连接：到出口端会话进程的续传流，和各自的出口节点。文件会话为了
 	// 跨主机复制再连别的主机时会有不止一条。
 	rcs []carried
+
+	// 接入另一台 Agent 上的会话时：终端，以及它最近报告的角色和尺寸。变化时往 peerCh 里放
+	// 一个信号，由到主进程的那条连接转告；主进程重启后连回来时再说一遍。
+	peer     *peerTerm
+	peerCtl  [2]bool // 本机在对方那里是不是控制端、对方的会话有没有控制端
+	peerSize [2]int
+	peerCh   chan struct{}
+}
+
+// peerChanged 记下对方告知的状态并通知主进程。
+func (h *holder) peerChanged(set func()) {
+	h.mu.Lock()
+	set()
+	h.mu.Unlock()
+	select {
+	case h.peerCh <- struct{}{}:
+	default:
+	}
+}
+
+// startPeer 接入另一台 Agent 上的会话 m.Attach。流由主进程现拨，断了再向它要。
+func (h *holder) startPeer(m ipc.Msg) (*peerTerm, error) {
+	l := h.opt.Launch
+	dial := func(ctx context.Context, from int64) (net.Conn, error) {
+		q := url.Values{"node": {m.Node}, "attach": {m.Attach}, "from": {strconv.FormatInt(from, 10)}, "client": {l.ID}}
+		ws, err := ipc.Dial(ctx, l.Socket, ipc.PathDial, q, l.ID, l.Token)
+		if err != nil {
+			var de *ipc.DialError
+			switch {
+			case errors.Is(err, ipc.ErrGone):
+				return nil, &peerFinal{reason: "对方的会话已不存在"}
+			case errors.As(err, &de) && (de.Status == http.StatusForbidden || de.Status == http.StatusUpgradeRequired):
+				return nil, &peerFinal{reason: de.Message}
+			}
+			return nil, err
+		}
+		ws.SetReadLimit(-1)
+		return websocket.NetConn(context.Background(), ws, websocket.MessageBinary), nil
+	}
+	ev := peerEvents{
+		control: func(you, held bool) { h.peerChanged(func() { h.peerCtl = [2]bool{you, held} }) },
+		size:    func(cols, rows int) { h.peerChanged(func() { h.peerSize = [2]int{cols, rows} }) },
+		notice:  h.setNotice,
+	}
+	term, err := newPeerTerm(dial, ev, h.keep)
+	if err != nil {
+		return nil, err
+	}
+	h.mu.Lock()
+	h.peer = term
+	h.mu.Unlock()
+	return term, nil
 }
 
 type carried struct {
@@ -292,6 +345,13 @@ func (h *holder) serve(ctx context.Context, conn *websocket.Conn) (done bool) {
 				if cur != nil {
 					cur.Resize(m.Cols, m.Rows)
 				}
+			case "take":
+				h.mu.Lock()
+				peer := h.peer
+				h.mu.Unlock()
+				if peer != nil {
+					go peer.TakeControl()
+				}
 			case "close":
 				// 主循环可能正阻塞在写数据上，所以在这里直接处理。
 				h.terminate("主进程要求关闭")
@@ -379,10 +439,30 @@ func (h *holder) serve(ctx context.Context, conn *websocket.Conn) (done bool) {
 	statsTick := time.NewTicker(2 * time.Second)
 	defer statsTick.Stop()
 	var lastRTT time.Duration
+	h.mu.Lock()
+	peering := h.peer != nil
+	h.mu.Unlock()
+	if peering {
+		// 这条到主进程的连接是新的（刚接入，或主进程重启后连回来）：把角色和尺寸说一遍。
+		select {
+		case h.peerCh <- struct{}{}:
+		default:
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return wasClosed()
+		case <-h.peerCh:
+			h.mu.Lock()
+			ctl, size := h.peerCtl, h.peerSize
+			h.mu.Unlock()
+			if l.send(ipc.Msg{T: "control", You: ctl[0], Held: ctl[1]}) != nil {
+				return wasClosed()
+			}
+			if size[0] > 0 && l.send(ipc.Msg{T: "size", Cols: size[0], Rows: size[1]}) != nil {
+				return wasClosed()
+			}
 		case m, ok := <-cmds:
 			if !ok {
 				return wasClosed()
@@ -598,7 +678,17 @@ func (h *holder) start(m ipc.Msg) (*session.Session, error) {
 			return nil, err
 		}
 	}
-	if m.Remote && !m.Files {
+	if m.Attach != "" {
+		if client != nil {
+			_ = client.Close()
+		}
+		// 终端是另一台 Agent 上正在运行的会话。
+		term, err := h.startPeer(m)
+		if err != nil {
+			return nil, err
+		}
+		shell = term
+	} else if m.Remote && !m.Files {
 		term := newRemoteTerm(rc)
 		term.Resize(m.Cols, m.Rows)
 		shell = term

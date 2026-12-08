@@ -316,7 +316,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) error
 		"lan": c.LAN, "port": c.Port, "autoLockMinutes": c.AutoLockMinutes,
 		"sessionKeepMinutes": c.SessionKeepMinutes, "autoUpdate": c.AutoUpdate,
 		"serverUrl": c.ServerURL, "email": c.Email, "dataDir": s.cfg.Dir(),
-		"localShell": c.LocalShell, "localShellLan": c.LocalShellLAN, "remoteShell": c.RemoteShell,
+		"localShell": c.LocalShell, "localShellLan": c.LocalShellLAN, "remoteShell": c.RemoteShell, "peerSessions": !c.NoPeerSessions,
 		"vaultConnectSeconds": vs.ConnectSeconds, "vaultTimeoutSeconds": vs.TimeoutSeconds, "vaultRetries": vs.Retries,
 		"vaultSyncMinutes": vs.SyncMinutes, "vaultRetrySeconds": vs.RetrySeconds,
 		// 线路的设置，以及此刻实际走的线路、本机知不知道 Relay 的地址。
@@ -341,6 +341,8 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) error
 		LocalShell         *bool `json:"localShell"`
 		LocalShellLAN      *bool `json:"localShellLan"`
 		RemoteShell        *bool `json:"remoteShell"`
+		// PeerSessions 为真表示允许其他 Agent 查看和接入本机的终端会话。
+		PeerSessions *bool `json:"peerSessions"`
 
 		VaultConnectSeconds *int `json:"vaultConnectSeconds"`
 		VaultTimeoutSeconds *int `json:"vaultTimeoutSeconds"`
@@ -359,10 +361,11 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) error
 	}
 	before := s.cfg.Get()
 	if (in.LocalShell != nil && *in.LocalShell != before.LocalShell) || (in.LocalShellLAN != nil && *in.LocalShellLAN != before.LocalShellLAN) ||
-		(in.RemoteShell != nil && *in.RemoteShell != before.RemoteShell) {
+		(in.RemoteShell != nil && *in.RemoteShell != before.RemoteShell) ||
+		(in.PeerSessions != nil && *in.PeerSessions == before.NoPeerSessions) {
 		// 否则局域网里拿到主密码的人可以自己把本机的 shell 打开。
 		if !s.fromThisMachine(r) {
-			return &apiError{Status: http.StatusForbidden, Code: "LOCAL_ONLY", Message: "本机终端和远程终端的开关只能在这台机器自己的浏览器里修改"}
+			return &apiError{Status: http.StatusForbidden, Code: "LOCAL_ONLY", Message: "本机终端、远程终端和会话接入的开关只能在这台机器自己的浏览器里修改"}
 		}
 	}
 	err := s.cfg.Update(func(c *config.Config) error {
@@ -398,6 +401,9 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) error
 		}
 		if in.RemoteShell != nil {
 			c.RemoteShell = *in.RemoteShell
+		}
+		if in.PeerSessions != nil {
+			c.NoPeerSessions = !*in.PeerSessions
 		}
 		if in.VaultRoute != nil {
 			if !vault.ValidRoute(*in.VaultRoute) {
@@ -473,6 +479,14 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) error
 		s.authLog.Warn("“允许其他 Agent 打开本机终端和文件”已修改", "remoteShell", after.RemoteShell)
 		if !after.RemoteShell {
 			s.closeRemoteShells()
+			// 本机终端的会话对其他 Agent 不再可见：已经接入着的也断开。
+			s.closePeerBridges(true)
+		}
+	}
+	if before.NoPeerSessions != after.NoPeerSessions {
+		s.authLog.Warn("“允许其他 Agent 查看和接入本机的终端会话”已修改", "peerSessions", !after.NoPeerSessions)
+		if after.NoPeerSessions {
+			s.closePeerBridges(false)
 		}
 	}
 	if before.LocalShell && !after.LocalShell {

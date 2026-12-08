@@ -368,6 +368,8 @@ export interface SessionInfo {
   exited: boolean
   exitCode: number
   exitError?: string
+  // 只有 kind 为 peer 的会话有：它接入的是另一台 Agent（path）上的哪个会话。
+  peer?: string
   // 会话当前有没有控制端（终端会话同一时刻至多一个连接能输入）。
   controlled?: boolean
 }
@@ -447,8 +449,25 @@ export interface JobAction {
 export interface RemoteTerminal {
   node: string
   name: string
+  // 能在它上面新开一个终端（它打开了"允许其他 Agent 打开本机终端"）。
+  shell?: boolean
   // 还能打开它的磁盘（它的版本够新）。
   files?: boolean
+  // 能查看和接入它正在运行的终端会话。
+  sessions?: boolean
+}
+
+// 另一台 Agent 上的一个终端会话。
+export interface PeerSession {
+  id: string
+  title: string
+  kind?: string
+  path: string
+  pathName?: string
+  createdAt: string
+  attached: number
+  controlled: boolean
+  exited: boolean
 }
 
 // auto：先直连，不通换 Relay；direct：只直连；relay：只经 Relay。
@@ -467,6 +486,8 @@ export interface Settings {
   localShellLan: boolean
   // 允许本账号的其他 Agent 打开这台机器的终端。
   remoteShell: boolean
+  // 允许本账号的其他 Agent 查看和接入这台机器上正在运行的终端会话。默认允许。
+  peerSessions: boolean
   // 更新的下载方式。updateProxy 里的密码是打过码的（***），原样交回去表示没改。
   updateUrl: string
   updateMirrors: string[]
@@ -577,6 +598,14 @@ export const api = {
   openLocalSession: (cols: number, rows: number) =>
     call<{ session: SessionInfo }>('POST', '/sessions', { kind: 'local', cols, rows }),
   closeSession: (id: string) => call('DELETE', `/sessions/${id}`),
+  // 另一台 Agent 上正在运行的终端会话。attachedAs 是其中已经在本机接入着的：对方的会话 ID 到本机的会话 ID。
+  nodeSessions: (node: string) =>
+    call<{ node: string; name: string; sessions: PeerSession[]; attachedAs: Record<string, string> }>('GET', `/nodes/${node}/sessions`),
+  // 接入其中一个。已经接入着时返回已有的那个，existing 为真。
+  openPeerSession: (node: string, session: string, cols: number, rows: number) =>
+    call<{ session: SessionInfo; existing?: boolean }>('POST', '/sessions', { kind: 'peer', node, session, cols, rows }),
+  // 结束对方的会话。和关闭本机接入的标签不是一回事。
+  endNodeSession: (node: string, session: string) => call('DELETE', `/nodes/${node}/sessions/${session}`),
   // 打开一条资产上的文件。连接过程和打开终端一样（选路、首次确认指纹），得到的是 kind 为 files 的会话。
   openFiles: (assetId: string, acceptHostKey?: string, path?: string) =>
     call<{ session: SessionInfo; warning?: string; steps?: ConnectStep[] }>('POST', '/files', { assetId, acceptHostKey, path }),

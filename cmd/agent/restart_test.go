@@ -427,3 +427,138 @@ func TestRelaySessionSurvivesRestarts(t *testing.T) {
 		t.Fatal("日志里出现了凭据")
 	}
 }
+
+// 接入另一台 Agent 上的会话，用真实的可执行文件验证：对端的主进程被杀掉再启动（不输入主密码），
+// 这边的接入不结束、不需要任何操作，期间有"正在重新接上"的提示，恢复后输出接着来，
+// 不缺也不重。
+func TestPeerAttachSurvivesRestart(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	base := vaulttest.LocalServer(t)
+	const password = "master password 接入不断"
+	email := vaulttest.Register(t, base, password)
+	const token = "relay-token-0123456789"
+	rs := relay.New(relay.Config{Token: token}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	rts := httptest.NewServer(rs.Handler())
+	defer rts.Close()
+
+	home, away := newAgentProc(t, "home"), newAgentProc(t, "away")
+	for _, a := range []*agentProc{home, away} {
+		a.start()
+		a.must("POST", "/setup", map[string]any{"serverUrl": base, "email": email})
+		a.must("POST", "/login", map[string]any{"password": password})
+	}
+	home.must("PUT", "/transport", map[string]any{"transport": "relay"})
+	home.must("PUT", "/relay", map[string]any{"url": rts.URL, "token": token})
+	nodeID := home.must("POST", "/nodes/enroll", map[string]any{"name": "家里"})["node"].(map[string]any)["id"].(string)
+	// 用本机终端当被接入的会话：它要对别的 Agent 可见，得同时允许远程终端。
+	home.must("PUT", "/settings", map[string]any{"localShell": true, "remoteShell": true})
+	away.must("POST", "/sync", nil)
+	away.waitFor("节点上线", 20*time.Second, func() bool {
+		list := away.must("GET", "/nodes", nil)["nodes"].([]any)
+		return len(list) == 1 && list[0].(map[string]any)["online"] == true
+	})
+
+	// home 上的会话每 0.2 秒输出一个递增的数字。home 自己的浏览器发完命令就离开。
+	sid := home.must("POST", "/sessions", map[string]any{"kind": "local", "cols": 80, "rows": 24})["session"].(map[string]any)["id"].(string)
+	hb := home.stream(sid)
+	typeIn(t, hb, "i=0; while :; do i=$((i+1)); echo \"n-$i-\"; sleep 0.2; done\n")
+	readUntil(t, hb, "n-2-")
+	_ = hb.CloseNow()
+
+	pid := away.must("POST", "/sessions", map[string]any{"kind": "peer", "node": nodeID, "session": sid, "cols": 80, "rows": 24})["session"].(map[string]any)["id"].(string)
+	aw := away.stream(pid)
+	defer func() { _ = aw.CloseNow() }()
+
+	// 读 away 的数据流：输出攒起来，记下出现过的提示。连接不该结束。
+	var out strings.Builder
+	var notices []string
+	readTo := func(want string, limit time.Duration) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), limit)
+		defer cancel()
+		for !strings.Contains(out.String(), want) {
+			typ, data, err := aw.Read(ctx)
+			if err != nil {
+				t.Fatalf("等待 %q 时 away 的数据流结束了: %v\n提示: %v\naway 日志:\n%s", want, err, notices, away.log())
+			}
+			if typ == websocket.MessageBinary && len(data) > 0 {
+				out.Write(data[1:])
+				continue
+			}
+			var m map[string]any
+			_ = json.Unmarshal(data, &m)
+			if m["t"] == "notice" {
+				notices = append(notices, fmt.Sprint(m["text"]))
+			}
+			if m["t"] == "exit" {
+				t.Fatalf("接入不该结束: %v\naway 日志:\n%s", m, away.log())
+			}
+		}
+	}
+	readTo("n-6-", 20*time.Second)
+
+	// 对端的主进程被杀掉，过一会儿再启动，不登录。
+	home.kill()
+	time.Sleep(2 * time.Second)
+	home.start()
+
+	// 找出重启前收到的最后一个数字，再等它往后走 20 个。
+	last := 0
+	for _, f := range strings.Split(out.String(), "n-") {
+		if n, err := strconv.Atoi(strings.SplitN(f, "-", 2)[0]); err == nil && n > last {
+			last = n
+		}
+	}
+	readTo(fmt.Sprintf("n-%d-", last+20), 90*time.Second)
+
+	// 再来一次，这回让对端的主进程正常退出（自动更新、手动重启是这样）：它退出时会放下会话、
+	// 清空会话表，这不等于会话没了，away 不能因此结束接入。
+	last = 0
+	for _, f := range strings.Split(out.String(), "n-") {
+		if n, err := strconv.Atoi(strings.SplitN(f, "-", 2)[0]); err == nil && n > last {
+			last = n
+		}
+	}
+	home.stop()
+	time.Sleep(2 * time.Second)
+	home.start()
+	readTo(fmt.Sprintf("n-%d-", last+20), 90*time.Second)
+
+	// 数字从第一个到最后一个连续：没有缺的，也没有重复的。
+	var seq []int
+	for _, line := range strings.Split(out.String(), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "n-") && strings.HasSuffix(line, "-") {
+			if n, err := strconv.Atoi(strings.Trim(line, "n-")); err == nil {
+				seq = append(seq, n)
+			}
+		}
+	}
+	if len(seq) < 20 {
+		t.Fatalf("收到的数字太少: %v", seq)
+	}
+	for i := 1; i < len(seq); i++ {
+		if seq[i] != seq[i-1]+1 {
+			t.Fatalf("输出在 %d 之后不连续（接着是 %d）。全部: %v\n提示: %v", seq[i-1], seq[i], seq, notices)
+		}
+	}
+	sawRejoin := false
+	for _, n := range notices {
+		if strings.Contains(n, "正在重新接上") {
+			sawRejoin = true
+		}
+	}
+	if !sawRejoin {
+		t.Fatalf("重启期间应有“正在重新接上”的提示: %v", notices)
+	}
+	if len(notices) == 0 || notices[len(notices)-1] != "" {
+		t.Fatalf("恢复后提示应消除: %v", notices)
+	}
+	// away 这边的会话一直在，没有标为结束。
+	for _, s := range away.must("GET", "/sessions", nil)["sessions"].([]any) {
+		if m := s.(map[string]any); m["id"] == pid && m["exited"] != false {
+			t.Fatalf("接入的会话不该结束: %v", m)
+		}
+	}
+	away.must("DELETE", "/sessions/"+pid, nil)
+}

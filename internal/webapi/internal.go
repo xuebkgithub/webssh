@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -178,7 +179,11 @@ func (s *Server) handleInternalSession(w http.ResponseWriter, r *http.Request) {
 		if created.IsZero() {
 			created = time.Now()
 		}
-		s.sessions.AddWithID(id, created, link, *hello.Meta)
+		sess := s.sessions.AddWithID(id, created, link, *hello.Meta)
+		if hello.Meta.Kind == kindPeer {
+			// 接入着另一台 Agent 上的会话：本机在对方那里的角色由会话进程随后再说一遍。
+			sess.SetUpstream(session.ControlState{})
+		}
 		s.sessLog.Info("已接回上次运行留下的会话", "session", id, "title", hello.Meta.Title, "pid", hello.PID, "bytes", hello.Total, "state", hello.State)
 	}
 	if hello.State != ipc.StateNew {
@@ -196,7 +201,15 @@ func (s *Server) handleInternalDial(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var target net.Conn
-	if resumeID := r.URL.Query().Get("resume"); resumeID != "" {
+	if attachID := r.URL.Query().Get("attach"); attachID != "" {
+		from, _ := strconv.ParseInt(r.URL.Query().Get("from"), 10, 64)
+		var status int
+		var msg string
+		if target, status, msg = s.attachDial(r.Context(), id, r.URL.Query().Get("node"), attachID, max(from, 0), r.URL.Query().Get("client")); target == nil {
+			http.Error(w, msg, status)
+			return
+		}
+	} else if resumeID := r.URL.Query().Get("resume"); resumeID != "" {
 		var status int
 		var msg string
 		if target, status, msg = s.resumeDial(r.Context(), id, r.URL.Query().Get("node"), resumeID); target == nil {
@@ -306,6 +319,18 @@ type holderLink struct {
 	started bool // 终端已经开起来
 	buf     []byte
 	fed     int64 // 累计收到的输出字节数
+	// origin 是这条链交出来的第 0 个字节在整个会话输出里的偏移：主进程重启后接回的会话，
+	// 前面那些输出不在本进程里。见 session.Originer。第一次重放时定下来，之后不变。
+	origin int64
+	// replayed 表示已经收到过会话进程的第一次重放应答：在那之前 origin 还没定，
+	// 按绝对偏移附着（其他 Agent 的接入）要等一等。
+	replayed bool
+	// 运行中和会话进程断开得太久、有一段输出丢了时，丢掉的字节数要在输出流里原来的位置上
+	// 告诉会话（session.Skip）。local 是累计交进 buf 的字节数，taken 是已经被读走的，
+	// gaps 是还没轮到的缺口：at 是它在 local 这个计数里的位置。
+	local   int64
+	taken   int64
+	gaps    []linkGap
 	exited  bool
 	code    int
 	exitErr error
@@ -322,6 +347,12 @@ type holderLink struct {
 	proto atomic.Int32
 	// peerMu 让"再连一台主机、登记成任务的来源"这一串消息一次只走一趟。
 	peerMu sync.Mutex
+}
+
+// linkGap 是输出流里的一处缺口。
+type linkGap struct {
+	at int64
+	n  int64
 }
 
 func newHolderLink(s *Server, id string) *holderLink {
@@ -449,8 +480,17 @@ func (l *holderLink) readLoop(ctx context.Context, conn *websocket.Conn) {
 			if m.Base > l.fed {
 				// 断开期间的一部分输出已经被会话进程的缓冲覆盖。
 				l.s.sessLog.Warn("接回会话时有一段输出已丢失", "session", l.id, "bytes", m.Base-l.fed)
+				if !l.replayed && l.local == 0 {
+					// 主进程重启后第一次接回：前面的输出本来就不在这个进程里，定下起点。
+					l.origin = m.Base - l.fed
+				} else {
+					// 运行中丢的：等读到这个位置时告诉会话。
+					l.gaps = append(l.gaps, linkGap{at: l.local, n: m.Base - l.fed})
+				}
 				l.fed = m.Base
 			}
+			l.replayed = true
+			l.cond.Broadcast()
 			l.mu.Unlock()
 		case "exit":
 			l.mu.Lock()
@@ -460,6 +500,15 @@ func (l *holderLink) readLoop(ctx context.Context, conn *websocket.Conn) {
 			}
 			l.cond.Broadcast()
 			l.mu.Unlock()
+		case "control":
+			// 接入另一台 Agent 会话的会话进程报告：本机在对方那里的角色变了。
+			if sess, err := l.s.sessions.Get(l.id); err == nil {
+				sess.SetUpstream(session.ControlState{You: m.You, Held: m.Held})
+			}
+		case "size":
+			if sess, err := l.s.sessions.Get(l.id); err == nil {
+				sess.SetUpstreamSize(m.Cols, m.Rows)
+			}
 		case "busy":
 			l.busy.Store(m.OK)
 		case "stats":
@@ -530,21 +579,50 @@ func (l *holderLink) feed(p []byte) {
 	}
 	l.buf = append(l.buf, p...)
 	l.fed += int64(len(p))
+	l.local += int64(len(p))
 	l.cond.Broadcast()
+}
+
+// ready 报告起点是否已经定下来。
+func (l *holderLink) ready() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.replayed
 }
 
 // Read 实现 session.Terminal。
 func (l *holderLink) Read(p []byte) (int, error) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	for len(l.buf) == 0 {
+	for {
+		if len(l.gaps) > 0 && l.gaps[0].at == l.taken {
+			// 读到了缺口的位置：先告诉会话丢了多少，再接着交后面的输出。不拿着锁调会话。
+			g := l.gaps[0]
+			l.gaps = l.gaps[1:]
+			l.mu.Unlock()
+			if sess, err := l.s.sessions.Get(l.id); err == nil {
+				sess.Skip(g.n)
+			}
+			l.mu.Lock()
+			continue
+		}
+		if len(l.buf) > 0 {
+			break
+		}
 		if l.exited || l.closed {
+			l.mu.Unlock()
 			return 0, io.EOF
 		}
 		l.cond.Wait()
 	}
-	n := copy(p, l.buf)
+	defer l.mu.Unlock()
+	limit := len(l.buf)
+	if len(l.gaps) > 0 {
+		// 不越过下一处缺口。
+		limit = int(min(int64(limit), l.gaps[0].at-l.taken))
+	}
+	n := copy(p, l.buf[:limit])
 	l.buf = l.buf[n:]
+	l.taken += int64(n)
 	if len(l.buf) == 0 {
 		l.buf = nil
 	}
@@ -569,6 +647,13 @@ func (l *holderLink) Write(p []byte) (int, error) {
 // Resize 实现 session.Terminal。
 // RTT 是会话进程量到的、到目标主机的往返时间。实现 session.RTTer。
 func (l *holderLink) RTT() time.Duration { return time.Duration(l.rtt.Load()) }
+
+// Origin 实现 session.Originer。
+func (l *holderLink) Origin() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.origin
+}
 
 func (l *holderLink) Resize(cols, rows int) error {
 	return l.send(ipc.Msg{T: "resize", Cols: cols, Rows: rows})
