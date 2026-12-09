@@ -1,5 +1,7 @@
 // Agent 本地接口的封装。接口约定见 docs/接口与协议.md 第 3 节。
 
+import type { StartupCommand } from './startupCommands'
+
 export interface UpdateInfo {
   current: string
   latest?: string
@@ -283,6 +285,8 @@ export interface Asset {
   web: '' | 'http' | 'https'
   // 监听节点：节点 ID 到它上面的设置。
   listen?: Record<string, ListenNode>
+  // SSH 资产的启动命令：新建终端会话后由 Agent 依次写入终端。没有时省略。
+  commands?: StartupCommand[]
 }
 
 export type ForwardKind = 'tcp' | 'udp' | 'socks5'
@@ -341,6 +345,8 @@ export interface AssetInput {
   listenPort?: number
   web?: string
   listen?: Record<string, ListenNode>
+  // 启动命令：不带表示不改，空数组表示清空。
+  commands?: StartupCommand[]
 }
 
 export interface Folder {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -171,6 +172,22 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) err
 	sess := s.sessions.AddWithID(link.id, time.Now(), link, meta)
 	// 让会话进程从头开始发输出。
 	link.send(ipc.Msg{T: "resume"})
+	if len(a.Commands) > 0 {
+		// 启动命令只在这里执行：新建的 SSH 终端会话，每个会话一遍。附着到已有的会话、
+		// 文件会话、本机终端、远程终端、接入的会话都不经过这里。
+		// 只带走命令和用来记日志的名字：这个协程可能活几分钟，不让它拿着资产里的密码和私钥。
+		go func(cmds []asset.Command, clog *slog.Logger) {
+			n, err := runStartup(sess.Write, cmds, time.Sleep)
+			switch {
+			case err == nil:
+				clog.Info("启动命令已全部发出", "session", sess.ID(), "sent", n)
+			case errors.Is(err, session.ErrGone):
+				clog.Info("会话已结束，剩下的启动命令不再执行", "session", sess.ID(), "sent", n, "total", len(cmds))
+			default:
+				clog.Warn("启动命令没有发完", "session", sess.ID(), "sent", n, "total", len(cmds), "err", err)
+			}
+		}(a.Commands, logx.Machine(s.connLog, a.ID, a.Name))
+	}
 	out := map[string]any{"session": sess.Info(), "steps": res.steps}
 	if warning != "" {
 		out["warning"] = warning

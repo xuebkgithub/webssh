@@ -68,6 +68,8 @@ type assetInput struct {
 	ListenPort *int                         `json:"listenPort"`
 	Web        *string                      `json:"web"`
 	Listen     *map[string]asset.ListenNode `json:"listen"`
+	// Commands 是 SSH 资产的启动命令：缺省或 null 表示不改，空数组表示清空。
+	Commands *[]asset.Command `json:"commands"`
 }
 
 func (in assetInput) apply(a *asset.Asset) {
@@ -97,6 +99,9 @@ func (in assetInput) apply(a *asset.Asset) {
 	if in.Listen != nil {
 		a.Listen = *in.Listen
 	}
+	if in.Commands != nil {
+		a.Commands = *in.Commands
+	}
 	a.ExitNode = strings.TrimSpace(a.ExitNode)
 	a.HostKey = strings.TrimSpace(a.HostKey)
 	a.Host = strings.TrimSpace(a.Host)
@@ -104,6 +109,8 @@ func (in assetInput) apply(a *asset.Asset) {
 
 func (s *Server) saveAsset(ctx context.Context, v *vault.Vault, it vault.Item, a asset.Asset) (asset.Asset, error) {
 	if a.IsForward() {
+		// 端口转发没有终端，不保存启动命令。
+		a.Commands = nil
 		// 出口节点和监听节点都得是登记过的节点；已经被移除的监听节点顺手清掉。
 		acc, err := node.LoadAccount(v)
 		if err != nil {

@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, type Component } from 'vue'
 import { NButton, NCheckbox, NInput, NInputNumber, NModal, NSelect, type InputInst } from 'naive-ui'
-import { TriangleExclamationPoint, X } from '@lucide/vue'
+import { ArrowDown, ArrowUp, Globe, Info, KeyRound, Network, Plus, SquareTerminal, Trash2, TriangleExclamationPoint, X } from '@lucide/vue'
 import { useConfirm } from '../ui'
+import { addRow, findError, MAX_COMMANDS, moveRow, removeRow, toCommands, toRows } from '../startupCommands'
+import IconBtn from './IconBtn.vue'
 import { api, ApiError, type Asset, type AssetInput, type Folder, type ForwardKind, type ListenNode, type NodeInfo } from '../api'
 
 const props = defineProps<{ asset: Asset | null; folders: Folder[]; online: boolean; offlineReason?: string; nodes: NodeInfo[] }>()
@@ -43,6 +45,49 @@ const form = reactive({
   web: props.asset?.web ?? '',
 })
 const isForward = computed(() => form.kind !== '')
+// 启动命令：一行一条，等待时间按秒填。只有 SSH 主机有。
+const cmdRows = ref(toRows(props.asset?.commands))
+
+// 左侧按分区导航，右侧只显示选中的那一区。保存仍是整张表单一次提交。
+type Section = 'basic' | 'auth' | 'conn' | 'commands' | 'listen'
+const sections = computed<{ id: Section; label: string; icon: Component }[]>(() =>
+  isForward.value
+    ? [
+        { id: 'basic', label: '基本', icon: Info },
+        ...(form.kind === 'socks5' ? [{ id: 'auth' as const, label: '客户端认证', icon: KeyRound }] : []),
+        { id: 'listen', label: '监听节点', icon: Globe },
+      ]
+    : [
+        { id: 'basic', label: '基本', icon: Info },
+        { id: 'auth', label: '认证', icon: KeyRound },
+        { id: 'conn', label: '连接', icon: Network },
+        { id: 'commands', label: '命令', icon: SquareTerminal },
+      ],
+)
+const current = ref<Section>('basic')
+const heading = computed(() => (editing.value ? (isForward.value ? '编辑端口转发' : '编辑资产') : '新建资产'))
+const currentLabel = computed(() => sections.value.find((s) => s.id === current.value)?.label)
+// 上下方向键在导航项之间移动，和设置里的一样。
+function onNavKey(ev: KeyboardEvent) {
+  const step = ev.key === 'ArrowDown' ? 1 : ev.key === 'ArrowUp' ? -1 : 0
+  if (!step) return
+  ev.preventDefault()
+  const all = sections.value
+  const i = all.findIndex((s) => s.id === current.value)
+  go(all[(i + step + all.length) % all.length].id)
+  const nav = ev.currentTarget as HTMLElement
+  requestAnimationFrame(() => nav.querySelector<HTMLElement>('[aria-selected="true"]')?.focus())
+}
+// 用户自己换分区时，上一次的错误提示不跟过去。
+function go(id: Section) {
+  current.value = id
+  error.value = ''
+}
+// 某个字段不合要求：跳到它所在的分区再显示。
+function fail(section: Section, message: string) {
+  current.value = section
+  error.value = message
+}
 // 新建时在"SSH 主机"和"端口转发"之间选。
 function pickType(forward: boolean) {
   if (forward === isForward.value) return
@@ -50,6 +95,7 @@ function pickType(forward: boolean) {
   form.port = forward ? 80 : 22
   form.username = forward ? '' : 'root'
   form.exitNode = ''
+  current.value = 'basic'
 }
 function pickKind(k: ForwardKind) {
   form.kind = k
@@ -121,10 +167,10 @@ const nodeOptions = computed(() => {
 })
 
 async function saveForward() {
-  if (!form.name.trim()) return void (error.value = '请填写名称。')
-  if (form.kind !== 'socks5' && !form.host.trim()) return void (error.value = '请填写目标地址。')
-  if (!form.exitNode) return void (error.value = '请选择出口节点：转发的流量从它所在的网络出去。')
-  if (lanBlocked.value && anyLan.value) return void (error.value = 'SOCKS5 转发要先设置用户名和密码，才能允许局域网设备连接。')
+  if (!form.name.trim()) return fail('basic', '请填写名称。')
+  if (form.kind !== 'socks5' && !form.host.trim()) return fail('basic', '请填写目标地址。')
+  if (!form.exitNode) return fail('basic', '请选择出口节点：转发的流量从它所在的网络出去。')
+  if (lanBlocked.value && anyLan.value) return fail('listen', 'SOCKS5 转发要先设置用户名和密码，才能允许局域网设备连接。')
   const listen: Record<string, ListenNode> = {}
   for (const r of listenRows) {
     if (r.on) listen[r.id] = { auto: r.auto, port: r.port || 0, lan: !!r.lan }
@@ -160,10 +206,8 @@ async function saveForward() {
 async function save() {
   if (busy.value) return
   if (isForward.value) return saveForward()
-  if (!form.name.trim() || !form.host.trim() || !form.username.trim()) {
-    error.value = '请填写名称、主机地址和用户名。'
-    return
-  }
+  const bad = findError({ name: form.name, host: form.host, username: form.username, rows: cmdRows.value })
+  if (bad) return fail(bad.section, bad.message)
   busy.value = true
   error.value = ''
   const input: AssetInput = {
@@ -178,6 +222,7 @@ async function save() {
     password: secret('password'),
     privateKey: secret('privateKey'),
     passphrase: secret('passphrase'),
+    commands: toCommands(cmdRows.value),
   }
   if (forgetHostKey.value) input.hostKey = ''
   try {
@@ -208,20 +253,44 @@ async function remove() {
 
 <template>
   <NModal v-model:show="show" :auto-focus="false" @after-leave="afterLeave">
-    <div class="dialog" role="dialog" aria-modal="true"><form @submit.prevent="save">
-      <header>
-        <h2>{{ editing ? (isForward ? '编辑端口转发' : '编辑资产') : '新建资产' }}</h2>
-        <button type="button" class="icon-btn" aria-label="关闭" @click="dismiss('close')"><X :size="16" /></button>
-      </header>
-      <div class="body">
+    <div class="dialog dlg-split asset" role="dialog" aria-modal="true" :aria-label="heading"><form @submit.prevent="save">
+      <nav class="dlg-nav" aria-label="资产分区">
+        <h2>{{ heading }}</h2>
+        <div role="tablist" aria-orientation="vertical" class="dlg-tabs" @keydown="onNavKey">
+          <button
+            v-for="s in sections"
+            :id="`asset-tab-${s.id}`"
+            :key="s.id"
+            type="button"
+            role="tab"
+            :aria-selected="current === s.id"
+            :tabindex="current === s.id ? 0 : -1"
+            aria-controls="asset-pane"
+            :class="{ on: current === s.id }"
+            @click="go(s.id)"
+          >
+            <component :is="s.icon" :size="15" />
+            <span class="label">{{ s.label }}</span>
+          </button>
+        </div>
+      </nav>
+
+      <section id="asset-pane" class="dlg-pane" role="tabpanel" :aria-labelledby="`asset-tab-${current}`">
+        <header>
+          <h2>{{ currentLabel }}</h2>
+          <button type="button" class="icon-btn" aria-label="关闭" @click="dismiss('close')"><X :size="16" /></button>
+        </header>
+        <div class="dlg-content">
         <p v-if="!online" class="callout warn"><TriangleExclamationPoint :size="15" />本机连不上 Vaultwarden，不能保存修改{{ offlineReason ? `（${offlineReason}）` : '' }}。恢复后这里会自动可用。</p>
 
+
+        <!-- 各分区用 v-show 切换：切走的分区留在页面里，已填的内容和输入框的状态都不动。 -->
+        <div v-show="current === 'basic'">
         <div v-if="!editing" class="seg" role="tablist" aria-label="资产类型">
           <button type="button" role="tab" :aria-selected="!isForward" :class="{ on: !isForward }" @click="pickType(false)">SSH 主机</button>
           <button type="button" role="tab" :aria-selected="isForward" :class="{ on: isForward }" @click="pickType(true)">端口转发</button>
         </div>
 
-        <h3>基本</h3>
         <label class="field">
           <span class="label">名称</span>
           <NInput ref="nameInput" v-model:value="form.name" placeholder="" />
@@ -270,48 +339,6 @@ async function remove() {
             <NInput v-model:value="form.notes" placeholder="" />
           </label>
 
-          <template v-if="form.kind === 'socks5'">
-            <h3>客户端认证</h3>
-            <p class="hint">用户名和密码都填了，SOCKS5 客户端就必须用它们认证。都不填则不认证，这时不能开给局域网。</p>
-            <div class="row">
-              <label class="field">
-                <span class="label">用户名</span>
-                <NInput v-model:value="form.username" placeholder="" :input-props="{ autocomplete: 'off', spellcheck: false, autocapitalize: 'off' }" />
-              </label>
-              <div class="field">
-                <span class="label">
-                  密码
-                  <template v-if="asset?.hasPassword && !cleared.password">
-                    · 已设置 <button type="button" class="link" @click="cleared.password = true">清除</button>
-                  </template>
-                  <template v-else-if="cleared.password"> · 保存后清除</template>
-                </span>
-                <NInput v-model:value="form.password" type="password" placeholder="" show-password-on="click" :input-props="{ autocomplete: 'new-password' }" />
-              </div>
-            </div>
-          </template>
-
-          <h3>监听节点</h3>
-          <p class="hint">
-            选中的机器才会按下面的设置监听。没选中的机器仍然可以手动启动这条转发：只开给它自己，用默认端口。别的机器上的改动要等它下一次同步才生效。
-          </p>
-          <p v-if="!hasSelfNode && nodes.length" class="hint">这台机器还没有登记为节点，所以不在下面。要让它自动启动或开给局域网，先在"设置 → 节点与中继"里登记本机。</p>
-          <ul class="listen">
-            <li v-for="r in listenRows" :key="r.id" :class="{ on: r.on }">
-              <NCheckbox v-model:checked="r.on" class="who">{{ r.name }}{{ r.self ? '（本机）' : '' }}<span v-if="!r.online" class="muted"> · 离线</span></NCheckbox>
-              <template v-if="r.on">
-                <NCheckbox v-model:checked="r.auto">解锁后自动启动</NCheckbox>
-                <span class="port">
-                  端口
-                  <NInputNumber v-model:value="r.port" size="small" :min="1" :max="65535" :show-button="false" :placeholder="String(defaultListenPort)" clearable style="width: 92px" />
-                </span>
-                <NCheckbox v-model:checked="r.lan" :disabled="lanBlocked && !r.lan" :title="lanBlocked ? '先设置用户名和密码' : ''">允许局域网设备连接</NCheckbox>
-              </template>
-            </li>
-          </ul>
-          <p v-if="anyLan" class="callout warn">
-            <TriangleExclamationPoint :size="15" />开给局域网的端口没有认证{{ form.kind === 'socks5' ? '以外的保护' : '' }}：那台机器所在网络里的任何设备都能连到{{ form.kind === 'socks5' ? '出口节点的整个内网' : '这个目标' }}。
-          </p>
         </template>
         <template v-else>
         <div class="row">
@@ -346,7 +373,52 @@ async function remove() {
           <NInput v-model:value="form.notes" placeholder="" />
         </label>
 
-        <h3>认证</h3>
+        </template>
+        </div>
+
+        <div v-if="isForward && form.kind === 'socks5'" v-show="current === 'auth'">
+            <p class="hint">用户名和密码都填了，SOCKS5 客户端就必须用它们认证。都不填则不认证，这时不能开给局域网。</p>
+            <div class="row">
+              <label class="field">
+                <span class="label">用户名</span>
+                <NInput v-model:value="form.username" placeholder="" :input-props="{ autocomplete: 'off', spellcheck: false, autocapitalize: 'off' }" />
+              </label>
+              <div class="field">
+                <span class="label">
+                  密码
+                  <template v-if="asset?.hasPassword && !cleared.password">
+                    · 已设置 <button type="button" class="link" @click="cleared.password = true">清除</button>
+                  </template>
+                  <template v-else-if="cleared.password"> · 保存后清除</template>
+                </span>
+                <NInput v-model:value="form.password" type="password" placeholder="" show-password-on="click" :input-props="{ autocomplete: 'new-password' }" />
+              </div>
+            </div>
+        </div>
+        <div v-if="isForward" v-show="current === 'listen'">
+          <p class="hint">
+            选中的机器才会按下面的设置监听。没选中的机器仍然可以手动启动这条转发：只开给它自己，用默认端口。别的机器上的改动要等它下一次同步才生效。
+          </p>
+          <p v-if="!hasSelfNode && nodes.length" class="hint">这台机器还没有登记为节点，所以不在下面。要让它自动启动或开给局域网，先在"设置 → 节点与中继"里登记本机。</p>
+          <ul class="listen">
+            <li v-for="r in listenRows" :key="r.id" :class="{ on: r.on }">
+              <NCheckbox v-model:checked="r.on" class="who">{{ r.name }}{{ r.self ? '（本机）' : '' }}<span v-if="!r.online" class="muted"> · 离线</span></NCheckbox>
+              <template v-if="r.on">
+                <NCheckbox v-model:checked="r.auto">解锁后自动启动</NCheckbox>
+                <span class="port">
+                  端口
+                  <NInputNumber v-model:value="r.port" size="small" :min="1" :max="65535" :show-button="false" :placeholder="String(defaultListenPort)" clearable style="width: 92px" />
+                </span>
+                <NCheckbox v-model:checked="r.lan" :disabled="lanBlocked && !r.lan" :title="lanBlocked ? '先设置用户名和密码' : ''">允许局域网设备连接</NCheckbox>
+              </template>
+            </li>
+          </ul>
+          <p v-if="anyLan" class="callout warn">
+            <TriangleExclamationPoint :size="15" />开给局域网的端口没有认证{{ form.kind === 'socks5' ? '以外的保护' : '' }}：那台机器所在网络里的任何设备都能连到{{ form.kind === 'socks5' ? '出口节点的整个内网' : '这个目标' }}。
+          </p>
+        </div>
+
+        <div v-if="!isForward" v-show="current === 'auth'">
         <div class="field">
           <span class="label">
             密码
@@ -385,7 +457,8 @@ async function remove() {
           <NInput v-model:value="form.passphrase" type="password" placeholder="" show-password-on="click" :input-props="{ autocomplete: 'new-password' }" />
         </div>
 
-        <h3>连接</h3>
+        </div>
+        <div v-if="!isForward" v-show="current === 'conn'">
         <div class="row">
           <div class="field">
             <span class="label">连接方式</span>
@@ -402,20 +475,75 @@ async function remove() {
           <div class="mono key">{{ asset.hostKey }}</div>
           <NCheckbox v-model:checked="forgetHostKey">不再信任，下次连接时重新确认指纹</NCheckbox>
         </div>
-        </template>
+        </div>
+        <div v-if="!isForward" v-show="current === 'commands'">
+          <p class="hint">每次新开这台主机的终端都会执行一遍，包括断线后的重新连接。</p>
+          <p class="hint">命令按等待时间发出，不等上一条执行完：会提示输入的命令（比如要密码的 sudo），下一条会被当成输入。</p>
+          <p class="hint">命令会原样显示给能编辑这条资产的人，执行时也会出现在终端的输出里，不要写密码。</p>
+          <ol v-if="cmdRows.length" class="cmds">
+            <li v-for="(r, i) in cmdRows" :key="i">
+              <span class="wait">
+                等
+                <NInputNumber
+                  :value="r.seconds"
+                  size="small"
+                  :min="0"
+                  :max="60"
+                  :step="0.5"
+                  :show-button="false"
+                  :input-props="{ 'aria-label': `第 ${i + 1} 条命令执行前等待的秒数` }"
+                  style="width: 60px"
+                  @update:value="(v: number | null) => (r.seconds = v ?? 0)"
+                />
+                秒
+              </span>
+              <NInput
+                v-model:value="r.cmd"
+                size="small"
+                class="mono-input cmd"
+                placeholder="命令"
+                @keydown.enter.prevent
+                :input-props="{ spellcheck: false, autocapitalize: 'off', autocomplete: 'off', 'aria-label': `第 ${i + 1} 条命令` }"
+              />
+              <IconBtn label="上移" small :disabled="i === 0" @click="cmdRows = moveRow(cmdRows, i, -1)"><ArrowUp :size="13" /></IconBtn>
+              <IconBtn label="下移" small :disabled="i === cmdRows.length - 1" @click="cmdRows = moveRow(cmdRows, i, 1)"><ArrowDown :size="13" /></IconBtn>
+              <IconBtn label="删除这条命令" small danger @click="cmdRows = removeRow(cmdRows, i)"><Trash2 :size="13" /></IconBtn>
+            </li>
+          </ol>
+          <p v-else class="hint empty">还没有启动命令。</p>
+          <NButton size="small" :disabled="cmdRows.length >= MAX_COMMANDS" @click="cmdRows = addRow(cmdRows)">
+            <template #icon><Plus :size="14" /></template>
+            添加命令
+          </NButton>
+          <span v-if="cmdRows.length >= MAX_COMMANDS" class="hint full">最多 {{ MAX_COMMANDS }} 条</span>
+        </div>
+
         <p v-if="error" class="callout error" role="alert">{{ error }}</p>
-      </div>
-      <footer>
+        </div>
+        <footer>
         <NButton v-if="editing" type="error" quaternary :disabled="busy || !online" @click="remove">删除</NButton>
         <span class="spacer" />
         <NButton @click="dismiss('close')">取消</NButton>
         <NButton type="primary" attr-type="submit" :loading="busy" :disabled="busy || !online">{{ busy ? '正在保存…' : '保存' }}</NButton>
-      </footer>
+        </footer>
+      </section>
     </form></div>
   </NModal>
 </template>
 
 <style scoped>
+/* 高度固定：切换分区时对话框不跳动。 */
+.asset { width: min(720px, calc(100vw - 32px)); height: min(600px, calc(100vh - 48px)); }
+.dlg-content > .callout.error { margin-top: 12px; }
+.cmds { list-style: none; margin: 12px 0; padding: 0; display: grid; gap: 6px; }
+.cmds li { display: flex; align-items: center; gap: 6px; }
+.cmds .wait { flex: none; display: inline-flex; align-items: center; gap: 5px; color: var(--muted); font-size: 12px; }
+.cmds .cmd { flex: 1; min-width: 0; }
+.hint.empty { margin: 12px 0; }
+.hint.full { margin-left: 10px; }
+@media (max-width: 720px) {
+  .asset { height: calc(100vh - 32px); }
+}
 .hostkey { display: grid; gap: 6px; margin-bottom: 12px; }
 .hostkey .label { color: var(--muted); font-size: 12px; }
 .key { padding: 8px 10px; border-radius: var(--radius); background: var(--hover); max-height: 72px; overflow: auto; }

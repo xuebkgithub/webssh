@@ -72,6 +72,9 @@ type Asset struct {
 	Web        string                `json:"web"`
 	Listen     map[string]ListenNode `json:"listen,omitempty"`
 
+	// Commands 是启动命令，只有 SSH 资产有：新建终端会话后依次写入终端。
+	Commands []Command `json:"commands,omitempty"`
+
 	Password   string `json:"-"`
 	PrivateKey string `json:"-"`
 	Passphrase string `json:"-"`
@@ -173,6 +176,7 @@ func FromItem(it vault.Item) (Asset, bool) {
 	}
 	a.HostKey = strings.TrimSpace(a.HostKey)
 	a.ExitNode = strings.TrimSpace(a.ExitNode)
+	a.Commands = commandsFromItem(it)
 	a.HasPassword = a.Password != ""
 	a.HasPrivateKey = strings.TrimSpace(a.PrivateKey) != ""
 	a.HasPassphrase = a.Passphrase != ""
@@ -283,7 +287,7 @@ func (a Asset) Validate() error {
 	case a.Route != RouteAuto && a.Route != RouteDirect && a.Route != RouteRelay:
 		return fmt.Errorf("路由取值无效: %q", a.Route)
 	}
-	return nil
+	return ValidateCommands(a.Commands)
 }
 
 // Apply 把资产写进条目，只动 WebSSH 管理的字段。条目里其余的地址和自定义字段保留。
@@ -309,6 +313,7 @@ func (a Asset) Apply(it *vault.Item) {
 	setOrRemove(it, FieldHostKey, a.HostKey, vault.FieldText)
 	setOrRemove(it, FieldExitNode, a.ExitNode, vault.FieldText)
 	it.SetField(FieldRoute, a.Route, vault.FieldText)
+	applyCommands(it, a.Commands)
 }
 
 func setOrRemove(it *vault.Item, name, value string, typ int) {

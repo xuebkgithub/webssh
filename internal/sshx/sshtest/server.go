@@ -3,6 +3,7 @@ package sshtest
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
@@ -126,8 +127,12 @@ func (s *Server) serve(c net.Conn, cfg *ssh.ServerConfig) {
 					r.Reply(true, nil)
 					go func() {
 						sc := bufio.NewScanner(ch)
+						sc.Split(scanTyped)
 						for sc.Scan() {
 							line := sc.Text()
+							if line == "" {
+								continue
+							}
 							if line == "exit" {
 								ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Code uint32 }{7}))
 								ch.Close()
@@ -160,4 +165,15 @@ func (s *Server) serve(c net.Conn, cfg *ssh.ServerConfig) {
 			}
 		}()
 	}
+}
+
+// scanTyped 按回车或换行切行：真实的终端里按下回车发的是 \r，测试里也有直接发 \n 的。
+func scanTyped(data []byte, atEOF bool) (advance int, token []byte, err error) {
+	if i := bytes.IndexAny(data, "\r\n"); i >= 0 {
+		return i + 1, data[:i], nil
+	}
+	if atEOF && len(data) > 0 {
+		return len(data), data, nil
+	}
+	return 0, nil, nil
 }

@@ -161,10 +161,10 @@ async function setAutoUpdate(v: boolean) {
 
 <template>
   <NModal v-model:show="show" @after-leave="emit('close')">
-    <div class="dialog settings" role="dialog" aria-modal="true" aria-label="设置">
-      <nav class="nav" aria-label="设置分类">
+    <div class="dialog dlg-split settings" role="dialog" aria-modal="true" aria-label="设置">
+      <nav class="dlg-nav" aria-label="设置分类">
         <h2>设置</h2>
-        <div role="tablist" aria-orientation="vertical" class="tabs" @keydown="onNavKey">
+        <div role="tablist" aria-orientation="vertical" class="dlg-tabs" @keydown="onNavKey">
           <button
             v-for="s in sections"
             :id="`settings-tab-${s.id}`"
@@ -185,13 +185,13 @@ async function setAutoUpdate(v: boolean) {
         </div>
       </nav>
 
-      <section id="settings-pane" class="pane" role="tabpanel" :aria-labelledby="`settings-tab-${current}`">
+      <section id="settings-pane" class="dlg-pane" role="tabpanel" :aria-labelledby="`settings-tab-${current}`">
         <header>
           <h2>{{ title }}</h2>
           <button type="button" class="icon-btn" aria-label="关闭" @click="show = false"><X :size="16" /></button>
         </header>
 
-        <div class="content">
+        <div class="dlg-content">
           <template v-if="current === 'appearance'">
             <div class="segmented" role="radiogroup" aria-label="主题">
               <button
@@ -435,31 +435,9 @@ async function setAutoUpdate(v: boolean) {
 </template>
 
 <style scoped>
-.settings { flex-direction: row; width: min(880px, calc(100vw - 32px)); height: min(640px, calc(100vh - 48px)); }
+.settings { width: min(880px, calc(100vw - 32px)); height: min(640px, calc(100vh - 48px)); }
 
-.nav { flex: none; width: 184px; display: flex; flex-direction: column; padding: 16px 10px; background: var(--hover); border-right: 1px solid var(--line); }
-.nav h2 { margin: 0 0 12px; padding: 0 10px; font-size: 15px; font-weight: 600; }
-.tabs { display: flex; flex-direction: column; gap: 2px; }
-.tabs button {
-  display: flex; align-items: center; gap: 9px; height: 32px; padding: 0 10px; border: 0; border-radius: 7px;
-  background: transparent; color: var(--muted); font: inherit; font-size: 13px; text-align: left; cursor: pointer;
-  transition: background 0.15s var(--ease), color 0.15s var(--ease);
-}
-.tabs button > svg { flex: none; }
-.tabs button:hover { background: var(--hover); color: var(--text); }
-.tabs button.on { background: var(--accent-soft); color: var(--text); }
-.tabs button.on > svg:first-child { color: var(--accent); }
-.tabs button:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
-.tabs .label { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.tabs .mark { flex: none; color: var(--accent); }
 .dot-new { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
-
-.pane { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-.pane > header { flex: none; display: flex; align-items: center; gap: 10px; padding: 14px 14px 10px 24px; }
-.pane > header h2 { flex: 1; margin: 0; font-size: 15px; font-weight: 600; }
-.content { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 24px 20px; }
-.pane > footer { flex: none; display: flex; align-items: center; justify-content: flex-end; gap: 12px; padding: 12px 24px 16px; border-top: 1px solid var(--line); }
-.pane > footer .hint { margin: 0; }
 
 .segmented { display: flex; gap: 2px; padding: 3px; border-radius: 10px; background: var(--hover); }
 .segmented button {
@@ -486,19 +464,9 @@ dl { display: grid; grid-template-columns: auto 1fr; gap: 8px 20px; margin: 4px 
 dt { color: var(--muted); }
 dd { margin: 0; word-break: break-all; }
 .loading { display: flex; align-items: center; gap: 8px; padding: 20px 0; }
-.content > .callout { margin-top: 12px; }
+.dlg-content > .callout { margin-top: 12px; }
 
-/* 窄屏：导航横到上面，可以左右滑。 */
 @media (max-width: 720px) {
-  .settings { flex-direction: column; height: calc(100vh - 32px); }
-  .nav { width: auto; padding: 12px 10px 8px; border-right: 0; border-bottom: 1px solid var(--line); }
-  .nav h2 { display: none; }
-  .tabs { flex-direction: row; overflow-x: auto; scrollbar-width: none; }
-  .tabs button { flex: none; }
-  .tabs .label { flex: none; }
-  .pane { min-height: 0; }
-  .pane > header { padding-left: 16px; }
-  .content { padding: 4px 16px 16px; }
-  .pane > footer { padding: 12px 16px; }
+  .settings { height: calc(100vh - 32px); }
 }
 </style>
