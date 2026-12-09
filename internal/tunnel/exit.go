@@ -38,6 +38,8 @@ type Exit struct {
 	Shell func() bool
 	// Peer 提供"其他 Agent 列出、接入、结束本机的终端会话"。为 nil 表示不提供。
 	Peer *PeerSessions
+	// PeerForwards 提供"其他 Agent 列出、启动、停止本机的端口转发"。为 nil 表示不提供。
+	PeerForwards *PeerForwards
 	// MaxProto 不为 0 时，本节点应答的协议版本不超过它。测试用它模拟旧版本的节点。
 	MaxProto atomic.Int32
 	// Retire 在通过认证的对端告知"本节点已被移除"时调用。可为 nil。
@@ -284,6 +286,7 @@ func (e *Exit) serveConn(ctx context.Context, nc net.Conn) {
 	e.Log.Info("隧道已建立", "proto", proto)
 
 	// 只回应保活和功能查询，拒绝端口监听等其余全局请求。
+	forwardSlots := make(chan struct{}, forwardCtlLimit)
 	go func() {
 		for r := range reqs {
 			if !r.WantReply {
@@ -297,12 +300,16 @@ func (e *Exit) serveConn(ctx context.Context, nc net.Conn) {
 			}
 			if r.Type == capsRequest && proto >= 3 {
 				b, _ := json.Marshal(Caps{Shell: e.shellAllowed(), Files: proto >= 4 && e.shellAllowed(), UDP: proto >= 5,
-					Sessions: proto >= 6 && e.sessionsAllowed()})
+					Sessions: proto >= 6 && e.sessionsAllowed(), Forwards: proto >= 8 && e.forwardsAllowed()})
 				r.Reply(true, b)
 				continue
 			}
 			if (r.Type == sessionsRequest || r.Type == endSessionRequest) && proto >= 6 {
 				_ = r.Reply(true, e.sessionsRequest(r.Type, r.Payload, proto))
+				continue
+			}
+			if (r.Type == forwardsRequest || r.Type == forwardCtlRequest) && proto >= 8 {
+				e.forwardRequest(r, forwardSlots)
 				continue
 			}
 			if r.Type == openShellRequest && proto >= 7 {

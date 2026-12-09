@@ -58,7 +58,7 @@ const note = ref('')
 const busy = ref(false)
 
 type VaultKey = 'vaultConnectSeconds' | 'vaultTimeoutSeconds' | 'vaultRetries' | 'vaultSyncMinutes' | 'vaultRetrySeconds'
-type Key = 'lan' | 'port' | 'autoLockMinutes' | 'sessionKeepMinutes' | 'autoUpdate' | 'localShell' | 'localShellLan' | 'remoteShell' | 'peerSessions' | 'vaultRoute' | VaultKey
+type Key = 'lan' | 'port' | 'autoLockMinutes' | 'sessionKeepMinutes' | 'autoUpdate' | 'localShell' | 'localShellLan' | 'remoteShell' | 'peerSessions' | 'peerForwards' | 'vaultRoute' | VaultKey
 
 // 保险库的几个参数。范围和 Agent 的校验一致（internal/config 的 VaultLimits）。
 const VAULT_FIELDS: { key: VaultKey; title: string; hint: string; min: number; max: number }[] = [
@@ -76,7 +76,7 @@ const ROUTES: { value: VaultRoute; label: string }[] = [
 ]
 const routeInfo = computed(() => saved.value?.vaultRouteInfo)
 const KEYS: Partial<Record<SettingsSection, Key[]>> = {
-  access: ['lan', 'port', 'localShell', 'localShellLan', 'remoteShell', 'peerSessions'],
+  access: ['lan', 'port', 'localShell', 'localShellLan', 'remoteShell', 'peerSessions', 'peerForwards'],
   session: ['autoLockMinutes', 'sessionKeepMinutes'],
   vault: ['vaultRoute', ...VAULT_FIELDS.map((f) => f.key)],
 }
@@ -308,6 +308,18 @@ async function setAutoUpdate(v: boolean) {
                   </p>
                 </div>
                 <NSwitch v-model:value="draft.peerSessions" :disabled="!draft.localShellEditable" />
+              </div>
+              <div class="setting">
+                <div>
+                  <div class="title">允许其他 Agent 查看和启停本机的端口转发</div>
+                  <p class="hint">
+                    打开时，登录了同一个账号的其他 Agent 能在会话管理窗口里看到这台机器上每条端口转发的状态、连接数和流量，也能启动和停止它们。
+                    启动按这台机器自己的规则：保险库锁着时不能启动；这台机器不是那条转发的监听节点时只绑 127.0.0.1。
+                    每次被启动、被停止都记在日志的"登录与账号"里，带对方自报的节点标识。关掉时正在运行的转发不受影响。这台机器要先登记为出口节点。默认打开。
+                    <template v-if="!draft.localShellEditable">这一项只能在 Agent 所在机器自己的浏览器里修改。</template>
+                  </p>
+                </div>
+                <NSwitch v-model:value="draft.peerForwards" :disabled="!draft.localShellEditable" />
               </div>
             </template>
 

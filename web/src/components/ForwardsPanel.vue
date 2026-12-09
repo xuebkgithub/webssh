@@ -10,6 +10,14 @@ defineProps<{
   rows: ForwardRow[]
   // 正在启动或停止的那一条的 ID；有值时所有的启停按钮都不能点。
   busy?: string
+  // 列表上方的一行说明（例如对方的保险库锁着）。
+  notice?: string
+  // 取不到列表的原因（对方不允许、版本不支持、连不上）。有值时不显示列表。
+  error?: string
+  // 还没有取到第一次结果：不显示"还没有端口转发"。
+  loading?: boolean
+  // 一条都没有时显示的文字。
+  emptyText?: string
 }>()
 const emit = defineEmits<{
   start: [id: string]
@@ -23,8 +31,11 @@ const since = (at?: string) => (at ? new Date(at).toLocaleString([], { month: '2
 
 <template>
   <div class="forwards">
-    <p v-if="!rows.length" class="empty">还没有端口转发。</p>
-    <table v-else>
+    <p v-if="error" class="callout warn">{{ error }}</p>
+    <template v-else>
+    <p v-if="notice" class="callout warn">{{ notice }}</p>
+    <p v-if="!rows.length && !loading" class="empty">{{ emptyText ?? '还没有端口转发。' }}</p>
+    <table v-else-if="rows.length">
       <thead>
         <tr>
           <th>名称</th>
@@ -61,6 +72,7 @@ const since = (at?: string) => (at ? new Date(at).toLocaleString([], { month: '2
         </template>
       </tbody>
     </table>
+    </template>
   </div>
 </template>
 

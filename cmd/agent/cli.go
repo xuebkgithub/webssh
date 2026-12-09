@@ -648,6 +648,7 @@ var configKeys = []configKey{
 	{"local-shell", "localShell", "bool", "本机终端"},
 	{"local-shell-lan", "localShellLan", "bool", "允许局域网设备使用本机终端"},
 	{"remote-shell", "remoteShell", "bool", "允许其他 Agent 打开本机终端和文件"},
+	{"peer-forwards", "peerForwards", "bool", "允许其他 Agent 查看和启停本机的端口转发"},
 	{"vault-connect-timeout", "vaultConnectSeconds", "int", "连 Vaultwarden 时每个地址等多少秒（3 到 60）"},
 	{"vault-timeout", "vaultTimeoutSeconds", "int", "Vaultwarden 单次请求的超时秒数（5 到 300）"},
 	{"vault-retries", "vaultRetries", "int", "同步连不上时再试几次（0 到 5）"},

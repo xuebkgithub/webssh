@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { NModal } from 'naive-ui'
 import { ArrowLeftRight, Monitor, SquareTerminal, X } from '@lucide/vue'
-import type { RemoteTerminal } from '../api'
+import { api, type ForwardInfo, type RemoteTerminal } from '../api'
 import { LOCAL_TARGET, navItems, resolveTarget } from '../sessionsNav'
-import type { ForwardRow } from '../forwardsView'
+import { forwardRows, pollForwards, type ForwardPoll, type ForwardRow } from '../forwardsView'
 import ForwardsPanel from './ForwardsPanel.vue'
 import SessionsPanel, { type LocalView } from './SessionsPanel.vue'
 
@@ -12,8 +12,8 @@ import SessionsPanel, { type LocalView } from './SessionsPanel.vue'
 // 这里只管导航，列表本身是 SessionsPanel，各个操作原样交给工作台去做（它们要用到工作台的标签）。
 // 右侧的面板按选中项重建，所以任何时候只有选中的那一台在定时刷新。
 //
-// 选中"本机"时右侧还能切到"端口转发"（ForwardsPanel）。它的数据是工作台已经在定时取的那一份，
-// 由 forwards 给进来，这里不另外取。
+// 右侧还能切到"端口转发"（ForwardsPanel）。本机的数据是工作台已经在定时取的那一份，由 forwards
+// 给进来，这里不另外取；另一台 Agent 的由这里向它取，只在选中它并且看着端口转发时才取。
 export type SessionsViewTab = 'terminals' | 'forwards'
 const props = defineProps<{
   show: boolean
@@ -37,6 +37,9 @@ const emit = defineEmits<{
   stopForward: [id: string]
   copyForward: [id: string]
   openForward: [id: string]
+  // 另一台 Agent 上的转发：启动、停止由工作台去问、去做，做完调 load() 让这里马上再取一次。
+  startRemoteForward: [node: string, nodeName: string, forward: ForwardInfo]
+  stopRemoteForward: [node: string, nodeName: string, forward: ForwardInfo]
 }>()
 
 const items = computed(() => navItems(props.remotes))
@@ -49,11 +52,64 @@ watch(
 )
 const isLocal = computed(() => selected.value === LOCAL_TARGET)
 const selectedName = computed(() => items.value.find((i) => i.id === selected.value)?.label ?? '')
-// 端口转发视图现在只有本机有；选中别的 Agent 时一律是终端会话。
-const shownView = computed<SessionsViewTab>(() => (isLocal.value ? props.view : 'terminals'))
-const title = computed(() =>
-  shownView.value === 'forwards' ? '这台 Agent 上的端口转发' : isLocal.value ? '这台 Agent 上的终端会话' : `"${selectedName.value}"上的终端会话`,
+const shownView = computed<SessionsViewTab>(() => props.view)
+const title = computed(() => {
+  const what = shownView.value === 'forwards' ? '端口转发' : '终端会话'
+  return isLocal.value ? `这台 Agent 上的${what}` : `"${selectedName.value}"上的${what}`
+})
+
+// ---- 另一台 Agent 的端口转发 ----
+
+const remoteList = ref<ForwardInfo[]>([])
+const remoteLocked = ref(false)
+const remoteError = ref('')
+const remoteLoaded = ref(false)
+// 一时取不到最新情况的原因；有值时列表是上一次的。
+const remoteStale = ref('')
+let poll: ForwardPoll | undefined
+const remoteWanted = computed(() => (props.show && !isLocal.value && shownView.value === 'forwards' ? selected.value : ''))
+watch(
+  remoteWanted,
+  (node) => {
+    poll?.stop()
+    poll = undefined
+    remoteList.value = []
+    remoteLocked.value = false
+    remoteError.value = ''
+    remoteStale.value = ''
+    remoteLoaded.value = false
+    if (!node) return
+    poll = pollForwards(() => api.nodeForwards(node), {
+      onData: (r) => {
+        remoteList.value = r.forwards
+        remoteLocked.value = r.locked
+        remoteError.value = ''
+        remoteStale.value = ''
+        remoteLoaded.value = true
+      },
+      onError: (e, final) => {
+        // 对方不允许、版本不支持：不显示列表。一时取不到（超时、它刚离线）：留着上一次的列表，
+        // 在上面说明，下一轮照常再取。
+        const msg = (e as Error).message
+        if (final) remoteError.value = msg
+        else remoteStale.value = `取不到最新的情况：${msg}`
+        remoteLoaded.value = true
+      },
+    })
+  },
+  { immediate: true },
 )
+onBeforeUnmount(() => poll?.stop())
+const remoteRows = computed(() => forwardRows(remoteList.value, { onAgentMachine: false, remote: true }))
+const remoteNotice = computed(
+  () => remoteStale.value || (remoteLocked.value ? `"${selectedName.value}"的保险库锁着：这里只列出了正在运行的转发，要先在那台机器上解锁才能启动别的。` : ''),
+)
+function remoteAct(kind: 'start' | 'stop', id: string) {
+  const f = remoteList.value.find((x) => x.id === id)
+  if (!f) return
+  if (kind === 'start') emit('startRemoteForward', selected.value, selectedName.value, f)
+  else emit('stopRemoteForward', selected.value, selectedName.value, f)
+}
 const views: { id: SessionsViewTab; label: string }[] = [
   { id: 'terminals', label: '终端' },
   { id: 'forwards', label: '端口转发' },
@@ -80,7 +136,7 @@ function onNavKey(ev: KeyboardEvent) {
 }
 
 const panel = ref<InstanceType<typeof SessionsPanel>>()
-defineExpose({ load: () => panel.value?.load() })
+defineExpose({ load: () => (poll ? poll.refresh() : panel.value?.load()) })
 </script>
 
 <template>
@@ -112,7 +168,7 @@ defineExpose({ load: () => panel.value?.load() })
           <h2>{{ title }}</h2>
           <button type="button" class="icon-btn" aria-label="关闭" @click="emit('close')"><X :size="16" /></button>
         </header>
-        <div v-if="isLocal" class="views" role="tablist" aria-label="选择要看的内容" @keydown="onViewKey">
+        <div class="views" role="tablist" aria-label="选择要看的内容" @keydown="onViewKey">
           <button
             v-for="v in views"
             :key="v.id"
@@ -128,9 +184,21 @@ defineExpose({ load: () => panel.value?.load() })
             <component :is="v.id === 'terminals' ? SquareTerminal : ArrowLeftRight" :size="14" />{{ v.label }}
           </button>
         </div>
-        <div id="sessions-view" class="dlg-content" :role="isLocal ? 'tabpanel' : undefined" :aria-labelledby="isLocal ? `sessions-view-${shownView}` : undefined">
+        <div id="sessions-view" class="dlg-content" role="tabpanel" :aria-labelledby="`sessions-view-${shownView}`">
           <ForwardsPanel
-            v-if="shownView === 'forwards'"
+            v-if="shownView === 'forwards' && !isLocal"
+            :key="selected"
+            :rows="remoteRows"
+            :busy="forwardBusy"
+            :notice="remoteNotice"
+            :error="remoteError"
+            :loading="!remoteLoaded || !!remoteStale"
+            :empty-text="remoteLocked ? '那台 Agent 上现在没有正在运行的转发。' : undefined"
+            @start="(id) => remoteAct('start', id)"
+            @stop="(id) => remoteAct('stop', id)"
+          />
+          <ForwardsPanel
+            v-else-if="shownView === 'forwards'"
             :rows="forwards"
             :busy="forwardBusy"
             @start="(id) => emit('startForward', id)"

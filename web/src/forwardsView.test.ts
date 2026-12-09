@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { ForwardInfo } from './api'
-import { forwardRows, stopConfirm } from './forwardsView'
+import { forwardRows, pollForwards, remoteStartConfirm, remoteStopConfirm, stopConfirm } from './forwardsView'
 
 function fwd(over: Partial<ForwardInfo>): ForwardInfo {
   return {
@@ -154,5 +154,228 @@ describe('stopConfirm', () => {
 
   it('没设自动启动的没有那一句', () => {
     expect(stopConfirm(fwd({ state: 'listening', conns: 2, auto: false }))).not.toContain('自己再启动')
+  })
+})
+
+describe('另一台 Agent 的转发', () => {
+  it('不能复制本机地址，也不能在浏览器打开：那是对方机器上的地址', () => {
+    const [r] = forwardRows([fwd({ web: 'http', state: 'listening', listen: '0.0.0.0:8080', lan: true })], { onAgentMachine: true, remote: true })
+    expect(r.canCopy).toBe(false)
+    expect(r.canOpen).toBe(false)
+  })
+
+  it('其余内容和本机的一样', () => {
+    const [r] = forwardRows([fwd({ state: 'listening', listen: '127.0.0.1:5432', conns: 2, total: 9 })], { onAgentMachine: false, remote: true })
+    expect(r.listenText).toBe('127.0.0.1:5432')
+    expect(r.conns).toBe(2)
+    expect(r.stateText).toBe('监听中')
+  })
+})
+
+describe('remoteStopConfirm', () => {
+  it('总是要确认，写明是哪一台 Agent', () => {
+    const text = remoteStopConfirm(fwd({ state: 'listening', conns: 0 }), '办公室')
+    expect(text).toContain('办公室')
+  })
+
+  it('有连接时写明会断开几个', () => {
+    expect(remoteStopConfirm(fwd({ state: 'listening', conns: 3 }), '办公室')).toContain('3 个连接')
+  })
+
+  it('没有连接时不提连接', () => {
+    expect(remoteStopConfirm(fwd({ state: 'listening', conns: 0 }), '办公室')).not.toContain('个连接')
+  })
+
+  it('设了自动启动的写明那台机器下次解锁之前不会自己再启动', () => {
+    expect(remoteStopConfirm(fwd({ state: 'listening', auto: true }), '办公室')).toContain('那台机器的保险库下次解锁之前不会自己再启动')
+    expect(remoteStopConfirm(fwd({ state: 'listening', auto: false }), '办公室')).not.toContain('自己再启动')
+  })
+})
+
+describe('remoteStartConfirm', () => {
+  it('在那台机器上开给局域网的要确认，写明会在它所在的网络上开放端口', () => {
+    const text = remoteStartConfirm(fwd({ lan: true, port: 8080 }), '办公室')
+    expect(text).toContain('办公室')
+    expect(text).toContain('所在的网络上开放端口')
+    expect(text).toContain('8080')
+  })
+
+  it('只绑那台机器自己的不用确认', () => {
+    expect(remoteStartConfirm(fwd({ lan: false }), '办公室')).toBeNull()
+  })
+})
+
+describe('pollForwards', () => {
+  const tick = async (ms: number) => {
+    await vi.advanceTimersByTimeAsync(ms)
+  }
+  const apiError = (code: string) => Object.assign(new Error(code), { code })
+
+  it('马上取一次，之后每 3 秒取一次，停止后不再取', async () => {
+    vi.useFakeTimers()
+    let calls = 0
+    const seen: number[] = []
+    const poll = pollForwards(async () => ++calls, { onData: (n) => seen.push(n), onError: () => {} })
+    await tick(0)
+    expect(seen).toEqual([1])
+    await tick(3000)
+    await tick(3000)
+    expect(seen).toEqual([1, 2, 3])
+    poll.stop()
+    await tick(9000)
+    expect(calls).toBe(3)
+    vi.useRealTimers()
+  })
+
+  it('对方不允许时不再取', async () => {
+    vi.useFakeTimers()
+    let calls = 0
+    const errors: string[] = []
+    pollForwards(
+      async () => {
+        calls += 1
+        throw apiError('PEER_FORWARDS_DISABLED')
+      },
+      { onData: () => {}, onError: (e) => errors.push((e as { code: string }).code) },
+    )
+    await tick(0)
+    await tick(9000)
+    expect(calls).toBe(1)
+    expect(errors).toEqual(['PEER_FORWARDS_DISABLED'])
+    vi.useRealTimers()
+  })
+
+  it('对方版本不支持时不再取', async () => {
+    vi.useFakeTimers()
+    let calls = 0
+    pollForwards(
+      async () => {
+        calls += 1
+        throw apiError('PEER_FORWARDS_UNSUPPORTED')
+      },
+      { onData: () => {}, onError: () => {} },
+    )
+    await tick(0)
+    await tick(9000)
+    expect(calls).toBe(1)
+    vi.useRealTimers()
+  })
+
+  it('别的错误（比如一时连不上）下一轮照常再取', async () => {
+    vi.useFakeTimers()
+    let calls = 0
+    const seen: number[] = []
+    pollForwards(
+      async () => {
+        calls += 1
+        if (calls === 1) throw apiError('NODE_OFFLINE')
+        return calls
+      },
+      { onData: (n) => seen.push(n), onError: () => {} },
+    )
+    await tick(0)
+    await tick(3000)
+    expect(seen).toEqual([2])
+    vi.useRealTimers()
+  })
+
+  it('停止之后才回来的结果不交出去', async () => {
+    vi.useFakeTimers()
+    const seen: number[] = []
+    let release: (n: number) => void = () => {}
+    const poll = pollForwards(() => new Promise<number>((r) => (release = r)), { onData: (n) => seen.push(n), onError: () => {} })
+    await tick(0)
+    poll.stop()
+    release(1)
+    await tick(0)
+    expect(seen).toEqual([])
+    vi.useRealTimers()
+  })
+
+  it('上一次还没回来时不再发新的', async () => {
+    vi.useFakeTimers()
+    let calls = 0
+    let release: (n: number) => void = () => {}
+    const poll = pollForwards(
+      () => {
+        calls += 1
+        return new Promise<number>((r) => (release = r))
+      },
+      { onData: () => {}, onError: () => {} },
+    )
+    await tick(0)
+    await tick(9000)
+    expect(calls).toBe(1)
+    release(1)
+    await tick(3000)
+    expect(calls).toBe(2)
+    poll.stop()
+    vi.useRealTimers()
+  })
+
+  it('refresh 赶上一次还没回来的请求时，等它回来再取一次最新的，旧结果不盖掉新结果', async () => {
+    vi.useFakeTimers()
+    const pending: ((n: number) => void)[] = []
+    const seen: number[] = []
+    const poll = pollForwards(() => new Promise<number>((r) => pending.push(r)), { onData: (n) => seen.push(n), onError: () => {} })
+    await tick(0)
+    expect(pending.length).toBe(1)
+    const refreshed = poll.refresh()
+    // 操作之前发出去的那一次回来了：它是旧的，不交出去。
+    pending[0](1)
+    await tick(0)
+    expect(seen).toEqual([])
+    expect(pending.length).toBe(2)
+    pending[1](2)
+    await refreshed
+    expect(seen).toEqual([2])
+    poll.stop()
+    vi.useRealTimers()
+  })
+
+  it('本机自己的登录失效或保险库锁了时不再取', async () => {
+    for (const code of ['UNAUTHORIZED', 'VAULT_LOCKED']) {
+      vi.useFakeTimers()
+      let calls = 0
+      const finals: boolean[] = []
+      pollForwards(
+        async () => {
+          calls += 1
+          throw apiError(code)
+        },
+        { onData: () => {}, onError: (_e, final) => finals.push(final) },
+      )
+      await tick(0)
+      await tick(9000)
+      expect(calls).toBe(1)
+      expect(finals).toEqual([true])
+      vi.useRealTimers()
+    }
+  })
+
+  it('一时的错误告诉调用方它不是最终的', async () => {
+    vi.useFakeTimers()
+    const finals: boolean[] = []
+    const poll = pollForwards(
+      async () => {
+        throw apiError('NODE_OFFLINE')
+      },
+      { onData: () => {}, onError: (_e, final) => finals.push(final) },
+    )
+    await tick(0)
+    expect(finals).toEqual([false])
+    poll.stop()
+    vi.useRealTimers()
+  })
+
+  it('refresh 立刻再取一次', async () => {
+    vi.useFakeTimers()
+    let calls = 0
+    const poll = pollForwards(async () => ++calls, { onData: () => {}, onError: () => {} })
+    await tick(0)
+    await poll.refresh()
+    expect(calls).toBe(2)
+    poll.stop()
+    vi.useRealTimers()
   })
 })

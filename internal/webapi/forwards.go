@@ -25,14 +25,25 @@ import (
 // forwardState 记着本机这一次运行里对转发做过的手动操作。都不落盘：转发的设置全在保险库里。
 type forwardState struct {
 	mgr *forward.Manager
-	// reconciling 让对账一次只做一遍。
+	// reconciling 让对账、启动、停止一次只做一样。对账要先看"哪些在运行"再决定启停，中间被别处
+	// （本机的界面、另一台 Agent）启停了同一条的话，会把刚停掉的拉起来，或者让同一条转发开出
+	// 两个监听。
 	reconciling sync.Mutex
+	// closed 表示主进程正在退出：不再启动新的转发。由 reconciling 保护。
+	closed bool
 
 	mu sync.Mutex
 	// stopped 是被手动停掉的自动启动的转发，这次解锁期间不再自动拉起。
 	stopped map[string]bool
 	// errs 是没能启动起来的转发和原因（端口被占用等），界面上显示成"出错"。
 	errs map[string]string
+
+	// denied 是最近一次因为开关关着而拒绝的其他 Agent 的请求，用来不让同样的拒绝刷屏。
+	denied struct {
+		mu   sync.Mutex
+		last string
+		at   time.Time
+	}
 }
 
 func (s *Server) initForwards() {
@@ -137,6 +148,9 @@ func (s *Server) reconcileForwards() {
 	if err != nil {
 		return
 	}
+	if f.closed {
+		return
+	}
 	for _, id := range f.mgr.Running() {
 		a, ok := assets[id]
 		if !ok {
@@ -144,7 +158,7 @@ func (s *Server) reconcileForwards() {
 			continue
 		}
 		want, _, _ := s.forwardSpec(a)
-		if have, _ := f.mgr.Spec(id); have != want {
+		if have, running := f.mgr.Spec(id); running && have != want {
 			s.startForward(want)
 		}
 	}
@@ -261,18 +275,23 @@ func (s *Server) forwardVia(ctx context.Context, acc *node.Account, exit string)
 	return ""
 }
 
-// handleListForwards 列出转发资产在本机上的情况。保险库锁着时读不到资产，只列正在运行的。
-func (s *Server) handleListForwards(w http.ResponseWriter, r *http.Request) error {
+// forwardViews 返回转发资产在本机上的情况。保险库锁着时读不到资产，只有正在运行的，locked 为真。
+// 它不算用户活动（不推迟空闲自动锁定）：本机的界面和其他 Agent 的查看都用它，要不要算由调用方定。
+func (s *Server) forwardViews(ctx context.Context) (out []forwardView, locked bool, err error) {
 	f := s.forwards
-	out := []forwardView{}
+	out = []forwardView{}
 	v := s.v()
+	var assets map[string]asset.Asset
 	unlocked := v != nil && v.Status().Unlocked
 	if unlocked {
-		s.touch()
-		assets, err := forwardAssets(v)
-		if err != nil {
-			return err
+		// 刚判断完就被锁上了：按锁着的情况列，不当作出错。
+		if assets, err = forwardAssets(v); errors.Is(err, vault.ErrLocked) {
+			unlocked = false
+		} else if err != nil {
+			return nil, false, err
 		}
+	}
+	if unlocked {
 		acc, _ := node.LoadAccount(v)
 		for _, a := range assets {
 			spec, listener, auto := s.forwardSpec(a)
@@ -285,7 +304,7 @@ func (s *Server) handleListForwards(w http.ResponseWriter, r *http.Request) erro
 			}
 			if st, ok := f.mgr.Status(a.ID); ok {
 				fv.fill(st)
-				fv.Via = s.forwardVia(r.Context(), acc, a.ExitNode)
+				fv.Via = s.forwardVia(ctx, acc, a.ExitNode)
 			} else {
 				f.mu.Lock()
 				if msg := f.errs[a.ID]; msg != "" {
@@ -296,6 +315,7 @@ func (s *Server) handleListForwards(w http.ResponseWriter, r *http.Request) erro
 			out = append(out, fv)
 		}
 	} else {
+		locked = true
 		for _, id := range f.mgr.Running() {
 			spec, ok := f.mgr.Spec(id)
 			st, ok2 := f.mgr.Status(id)
@@ -313,56 +333,116 @@ func (s *Server) handleListForwards(w http.ResponseWriter, r *http.Request) erro
 		}
 		return out[i].ID < out[j].ID
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"forwards": out, "node": s.node.NodeID(), "locked": !unlocked})
+	return out, locked, nil
+}
+
+// handleListForwards 列出转发资产在本机上的情况。保险库锁着时读不到资产，只列正在运行的。
+func (s *Server) handleListForwards(w http.ResponseWriter, r *http.Request) error {
+	if v := s.v(); v != nil && v.Status().Unlocked {
+		s.touch()
+	}
+	out, locked, err := s.forwardViews(r.Context())
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"forwards": out, "node": s.node.NodeID(), "locked": locked})
 	return nil
 }
 
-func (s *Server) handleStartForward(w http.ResponseWriter, r *http.Request) error {
-	v, err := s.unlockedVault()
-	if err != nil {
-		return err
+// startForwardByID 启动保险库里的一条转发。本机是它的监听节点时按监听设置运行，不是时只绑
+// 127.0.0.1、用默认端口；先前手动停止的记号被清除。name 是它的名称（给日志用），找不到这条
+// 转发时为空。保险库锁着返回 vault.ErrLocked；其余失败是 *apiError。它不算用户活动。
+//
+// keepRunning 为真时，它已经按现在的设置在运行就什么都不做，直接返回它的监听地址；为假时照
+// forward.Manager.Start 的规矩先停掉再启动（经它的连接会断）。另一台 Agent 发来的启动用前者：
+// 它反复发"启动"不该把这台机器上别人正在用的连接打断。
+func (s *Server) startForwardByID(id string, keepRunning bool) (name, listen string, err error) {
+	v := s.v()
+	if v == nil || !v.Status().Unlocked {
+		return "", "", vault.ErrLocked
 	}
-	it, err := v.Item(r.PathValue("id"))
+	it, err := v.Item(id)
 	if err != nil {
-		return err
+		return "", "", err
 	}
 	a, ok := asset.FromItem(it)
 	if !ok || !a.IsForward() {
-		return vault.ErrNotFound
+		return "", "", vault.ErrNotFound
 	}
 	if err := a.Validate(); err != nil {
-		return badRequest("这条转发的设置不完整：" + err.Error())
+		return a.Name, "", badRequest("这条转发的设置不完整：" + err.Error())
 	}
 	spec, _, _ := s.forwardSpec(a)
 	f := s.forwards
+	f.reconciling.Lock()
+	defer f.reconciling.Unlock()
+	if f.closed {
+		return a.Name, "", &apiError{Status: http.StatusServiceUnavailable, Code: "FORWARD_FAILED", Message: "Agent 正在退出"}
+	}
 	f.mu.Lock()
 	delete(f.stopped, a.ID)
 	f.mu.Unlock()
+	if have, running := f.mgr.Spec(a.ID); keepRunning && running && have == spec {
+		st, _ := f.mgr.Status(a.ID)
+		return a.Name, st.Listen, nil
+	}
 	if err := s.startForward(spec); err != nil {
 		msg := forwardStartMessage(err, spec)
 		switch {
 		case errors.Is(err, forward.ErrPortInUse):
-			return &apiError{Status: http.StatusConflict, Code: "FORWARD_PORT_IN_USE", Message: msg}
+			return a.Name, "", &apiError{Status: http.StatusConflict, Code: "FORWARD_PORT_IN_USE", Message: msg}
 		case errors.Is(err, forward.ErrPortDenied):
-			return &apiError{Status: http.StatusForbidden, Code: "FORWARD_PORT_DENIED", Message: msg}
+			return a.Name, "", &apiError{Status: http.StatusForbidden, Code: "FORWARD_PORT_DENIED", Message: msg}
 		}
-		return &apiError{Status: http.StatusBadGateway, Code: "FORWARD_FAILED", Message: msg}
+		return a.Name, "", &apiError{Status: http.StatusBadGateway, Code: "FORWARD_FAILED", Message: msg}
 	}
 	st, _ := f.mgr.Status(a.ID)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "listen": st.Listen})
+	return a.Name, st.Listen, nil
+}
+
+func (s *Server) handleStartForward(w http.ResponseWriter, r *http.Request) error {
+	if _, err := s.unlockedVault(); err != nil {
+		return err
+	}
+	_, listen, err := s.startForwardByID(r.PathValue("id"), false)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "listen": listen})
 	return nil
+}
+
+// stopForwardByID 停止一条转发，返回它的名称（没在运行时为空）和它在这之前是不是在运行。
+// 保险库锁着时也能停。自动启动的转发被手动停掉后，这次解锁期间不再自己起来。
+func (s *Server) stopForwardByID(id string) (name string, stopped bool) {
+	f := s.forwards
+	f.reconciling.Lock()
+	defer f.reconciling.Unlock()
+	if spec, ok := f.mgr.Spec(id); ok {
+		name = spec.Name
+	}
+	// 先记下"手动停止"再停：对账要是正好在这之后跑，看到的已经是带记号的。
+	f.mu.Lock()
+	f.stopped[id] = true
+	delete(f.errs, id)
+	f.mu.Unlock()
+	stopped = f.mgr.Stop(id)
+	return name, stopped
+}
+
+// closeForwards 在主进程退出时停掉全部转发，并且不再接受新的启动（另一台 Agent 的启动请求
+// 可能正好这时到）。
+func (s *Server) closeForwards() {
+	f := s.forwards
+	f.reconciling.Lock()
+	f.closed = true
+	f.reconciling.Unlock()
+	f.mgr.Close()
 }
 
 // handleStopForward 停止一条转发。保险库锁着时也能停。
 func (s *Server) handleStopForward(w http.ResponseWriter, r *http.Request) error {
-	id := r.PathValue("id")
-	f := s.forwards
-	stopped := f.mgr.Stop(id)
-	f.mu.Lock()
-	// 自动启动的转发被手动停掉后，这次解锁期间不再自己起来。
-	f.stopped[id] = true
-	delete(f.errs, id)
-	f.mu.Unlock()
+	_, stopped := s.stopForwardByID(r.PathValue("id"))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "stopped": stopped})
 	return nil
 }

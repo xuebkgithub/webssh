@@ -60,7 +60,8 @@ func (s *Server) forgetCaps(nodeID string) {
 }
 
 // handleListTerminals 列出这个浏览器能打开的终端：本机的，以及在线的其他 Agent——它允许打开
-// 终端的（shell），或者允许查看和接入它的会话的（sessions）。两样都不允许的不列。
+// 终端的（shell），允许查看和接入它的会话的（sessions），或者允许查看和启停它的端口转发的
+// （forwards）。三样都不允许的不列。
 // 带 refresh=1 时不用记住的结果，重新问一遍各节点。
 func (s *Server) handleListTerminals(w http.ResponseWriter, r *http.Request) error {
 	type remote struct {
@@ -72,6 +73,8 @@ func (s *Server) handleListTerminals(w http.ResponseWriter, r *http.Request) err
 		Files bool `json:"files"`
 		// Sessions 表示能查看和接入它正在运行的终端会话。
 		Sessions bool `json:"sessions"`
+		// Forwards 表示能查看和启停它的端口转发。
+		Forwards bool `json:"forwards"`
 	}
 	out := map[string]any{"local": s.localShellAllowed(r), "remotes": []remote{}}
 	acc, err := s.account()
@@ -98,8 +101,8 @@ func (s *Server) handleListTerminals(w http.ResponseWriter, r *http.Request) err
 	wg.Wait()
 	remotes := []remote{}
 	for i, id := range ids {
-		if n, ok := acc.Node(id); ok && (allowed[i].Shell || allowed[i].Sessions) {
-			remotes = append(remotes, remote{Node: id, Name: n.Name, Shell: allowed[i].Shell, Files: allowed[i].Files, Sessions: allowed[i].Sessions})
+		if n, ok := acc.Node(id); ok && (allowed[i].Shell || allowed[i].Sessions || allowed[i].Forwards) {
+			remotes = append(remotes, remote{Node: id, Name: n.Name, Shell: allowed[i].Shell, Files: allowed[i].Files, Sessions: allowed[i].Sessions, Forwards: allowed[i].Forwards})
 		}
 	}
 	out["remotes"] = remotes

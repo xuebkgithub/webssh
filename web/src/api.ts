@@ -464,6 +464,8 @@ export interface RemoteTerminal {
   files?: boolean
   // 能查看和接入它正在运行的终端会话。
   sessions?: boolean
+  // 能查看和启停它的端口转发。
+  forwards?: boolean
 }
 
 // 另一台 Agent 上的一个终端会话。
@@ -497,6 +499,8 @@ export interface Settings {
   remoteShell: boolean
   // 允许本账号的其他 Agent 查看和接入这台机器上正在运行的终端会话。默认允许。
   peerSessions: boolean
+  // 允许本账号的其他 Agent 查看和启停这台机器上的端口转发。默认允许。
+  peerForwards: boolean
   // 更新的下载方式。updateProxy 里的密码是打过码的（***），原样交回去表示没改。
   updateUrl: string
   updateMirrors: string[]
@@ -578,8 +582,14 @@ export const api = {
     }),
   // node 是本机的节点 ID（没登记时为空）；locked 为真时保险库锁着，只列得出正在运行的。
   forwards: () => call<{ forwards: ForwardInfo[]; node: string; locked: boolean }>('GET', '/forwards'),
-  startForward: (id: string) => call<{ listen: string }>('POST', `/forwards/${id}/start`),
-  stopForward: (id: string) => call('POST', `/forwards/${id}/stop`),
+  startForward: (id: string) => call<{ listen: string }>('POST', `/forwards/${encodeURIComponent(id)}/start`),
+  stopForward: (id: string) => call('POST', `/forwards/${encodeURIComponent(id)}/stop`),
+  // 路径里的节点 ID 和转发 ID 都转义：转发 ID 是另一台 Agent 给的，不能让它改写请求的路径。
+  // 另一台 Agent 上的端口转发：每一项和它自己的 /forwards 给的一样，状态和监听地址是那台机器上的。
+  // locked 表示它的保险库锁着，这时只有正在运行的。
+  nodeForwards: (node: string) => call<{ node: string; name: string; forwards: ForwardInfo[]; locked: boolean }>('GET', `/nodes/${encodeURIComponent(node)}/forwards`),
+  startNodeForward: (node: string, id: string) => call<{ listen: string }>('POST', `/nodes/${encodeURIComponent(node)}/forwards/${encodeURIComponent(id)}/start`),
+  stopNodeForward: (node: string, id: string) => call<{ stopped: boolean }>('POST', `/nodes/${encodeURIComponent(node)}/forwards/${encodeURIComponent(id)}/stop`),
   nodes: () => call<{ nodes: NodeInfo[]; relay: RelaySummary }>('GET', '/nodes'),
   enrollNode: (name: string) => call<{ node: { id: string; name: string } }>('POST', '/nodes/enroll', { name }),
   deleteNode: (id: string) => call('DELETE', `/nodes/${id}`),

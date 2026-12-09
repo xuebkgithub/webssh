@@ -36,8 +36,10 @@ import (
 //	   endsession@webssh 请求（列出、结束对端的会话），caps@webssh 的应答里多一项 sessions
 //	7  增加 openshell@webssh 请求（让对端新建一个本机终端会话，随后用 attach@webssh 接入它）；
 //	   endsession@webssh 的内容多一项 IfUnused
+//	8  增加 forwards@webssh 和 forwardctl@webssh 请求（列出、启动、停止对端的端口转发），
+//	   caps@webssh 的应答里多一项 forwards
 const (
-	ProtoVersion = 7
+	ProtoVersion = 8
 	MinProto     = 1
 )
 
@@ -158,6 +160,8 @@ type Caps struct {
 	UDP bool `json:"udp"`
 	// Sessions 表示它允许本账号的其他 Agent 列出、接入、结束它的终端会话（版本 6 起）。
 	Sessions bool `json:"sessions"`
+	// Forwards 表示它允许本账号的其他 Agent 查看和启停它的端口转发（版本 8 起）。
+	Forwards bool `json:"forwards"`
 }
 
 // filesOpen 是 files@webssh 通道的开通请求。接回用 proxy@webssh 的 Resume。

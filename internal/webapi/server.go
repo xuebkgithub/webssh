@@ -155,6 +155,7 @@ func New(cfg *config.Store, static fs.FS, log *slog.Logger) *Server {
 	s.node.Proxy = s.exitProxy
 	s.node.Shell = func() bool { return s.cfg.Get().RemoteShell }
 	s.node.Peer = s.peerHooks()
+	s.node.PeerForwards = s.peerForwardHooks()
 	s.node.AgentPort = func() int { return s.cfg.Get().Port }
 	s.setTailnet(tsnode.Open(cfg.Path("tailscale"), logx.Component(log, "tailscale")))
 	s.dialer = &tunnel.Dialer{Transport: s.dialNode, TunnelKey: s.tunnelSigner, NodeKey: s.nodeHostKey, Log: logx.Component(log, "tunnel")}
@@ -197,7 +198,7 @@ func (s *Server) Close() {
 	s.sessions.Shutdown()
 	s.closeInternal()
 	s.holdCancel()
-	s.forwards.mgr.Close()
+	s.closeForwards()
 	s.dialer.Close()
 	s.node.Close()
 	s.tailnet.Close()
@@ -410,6 +411,9 @@ func (s *Server) routes() *http.ServeMux {
 	api("GET /forwards", true, s.handleListForwards)
 	api("POST /forwards/{id}/start", true, s.handleStartForward)
 	api("POST /forwards/{id}/stop", true, s.handleStopForward)
+	api("GET /nodes/{id}/forwards", true, s.handleNodeForwards)
+	api("POST /nodes/{id}/forwards/{fid}/start", true, s.handleStartNodeForward)
+	api("POST /nodes/{id}/forwards/{fid}/stop", true, s.handleStopNodeForward)
 	api("GET /nodes", true, s.handleListNodes)
 	api("POST /nodes/enroll", true, s.handleEnrollNode)
 	api("DELETE /nodes/{id}", true, s.handleDeleteNode)

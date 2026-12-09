@@ -316,7 +316,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) error
 		"lan": c.LAN, "port": c.Port, "autoLockMinutes": c.AutoLockMinutes,
 		"sessionKeepMinutes": c.SessionKeepMinutes, "autoUpdate": c.AutoUpdate,
 		"serverUrl": c.ServerURL, "email": c.Email, "dataDir": s.cfg.Dir(),
-		"localShell": c.LocalShell, "localShellLan": c.LocalShellLAN, "remoteShell": c.RemoteShell, "peerSessions": !c.NoPeerSessions,
+		"localShell": c.LocalShell, "localShellLan": c.LocalShellLAN, "remoteShell": c.RemoteShell, "peerSessions": !c.NoPeerSessions, "peerForwards": !c.NoPeerForwards,
 		"vaultConnectSeconds": vs.ConnectSeconds, "vaultTimeoutSeconds": vs.TimeoutSeconds, "vaultRetries": vs.Retries,
 		"vaultSyncMinutes": vs.SyncMinutes, "vaultRetrySeconds": vs.RetrySeconds,
 		// 线路的设置，以及此刻实际走的线路、本机知不知道 Relay 的地址。
@@ -343,6 +343,8 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) error
 		RemoteShell        *bool `json:"remoteShell"`
 		// PeerSessions 为真表示允许其他 Agent 查看和接入本机的终端会话。
 		PeerSessions *bool `json:"peerSessions"`
+		// PeerForwards 为真表示允许其他 Agent 查看和启停本机的端口转发。
+		PeerForwards *bool `json:"peerForwards"`
 
 		VaultConnectSeconds *int `json:"vaultConnectSeconds"`
 		VaultTimeoutSeconds *int `json:"vaultTimeoutSeconds"`
@@ -362,10 +364,11 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) error
 	before := s.cfg.Get()
 	if (in.LocalShell != nil && *in.LocalShell != before.LocalShell) || (in.LocalShellLAN != nil && *in.LocalShellLAN != before.LocalShellLAN) ||
 		(in.RemoteShell != nil && *in.RemoteShell != before.RemoteShell) ||
-		(in.PeerSessions != nil && *in.PeerSessions == before.NoPeerSessions) {
+		(in.PeerSessions != nil && *in.PeerSessions == before.NoPeerSessions) ||
+		(in.PeerForwards != nil && *in.PeerForwards == before.NoPeerForwards) {
 		// 否则局域网里拿到主密码的人可以自己把本机的 shell 打开。
 		if !s.fromThisMachine(r) {
-			return &apiError{Status: http.StatusForbidden, Code: "LOCAL_ONLY", Message: "本机终端、远程终端和会话接入的开关只能在这台机器自己的浏览器里修改"}
+			return &apiError{Status: http.StatusForbidden, Code: "LOCAL_ONLY", Message: "本机终端、远程终端、会话接入和转发管理的开关只能在这台机器自己的浏览器里修改"}
 		}
 	}
 	err := s.cfg.Update(func(c *config.Config) error {
@@ -404,6 +407,9 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) error
 		}
 		if in.PeerSessions != nil {
 			c.NoPeerSessions = !*in.PeerSessions
+		}
+		if in.PeerForwards != nil {
+			c.NoPeerForwards = !*in.PeerForwards
 		}
 		if in.VaultRoute != nil {
 			if !vault.ValidRoute(*in.VaultRoute) {
@@ -488,6 +494,10 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) error
 		if after.NoPeerSessions {
 			s.closePeerBridges(false)
 		}
+	}
+	if before.NoPeerForwards != after.NoPeerForwards {
+		// 正在运行的转发不受影响：这个开关只管其他 Agent 能不能看、能不能启停。
+		s.authLog.Warn("“允许其他 Agent 查看和启停本机的端口转发”已修改", "peerForwards", !after.NoPeerForwards)
 	}
 	if before.LocalShell && !after.LocalShell {
 		// 关掉开关：已经开着的本机终端一并结束。

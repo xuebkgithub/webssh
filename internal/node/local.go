@@ -58,6 +58,8 @@ type Manager struct {
 	Shell func() bool
 	// Peer 提供其他 Agent 列出、接入、结束本机的终端会话。启动出口之前设置，可为 nil。
 	Peer *tunnel.PeerSessions
+	// PeerForwards 提供其他 Agent 列出、启动、停止本机的端口转发。启动出口之前设置，可为 nil。
+	PeerForwards *tunnel.PeerForwards
 	// AgentPort 返回本机 Agent 界面的端口，见 tunnel.Exit.AgentPort。可为 nil。
 	AgentPort func() int
 	// MaxProto 不为 0 时，本机作为出口应答的隧道协议版本不超过它，见 tunnel.Exit.MaxProto。
@@ -198,7 +200,7 @@ func (m *Manager) start() {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m.exit = &tunnel.Exit{NodeID: l.NodeID, Relay: l.Relay, HostKey: host, TunnelPub: pub, Deny: deny,
-		Version: m.version, Log: m.log.With("component", "tunnel"), Busy: m.Busy, Proxy: m.Proxy, Shell: m.Shell, Peer: m.Peer, Retire: m.retire, AgentPort: m.AgentPort}
+		Version: m.version, Log: m.log.With("component", "tunnel"), Busy: m.Busy, Proxy: m.Proxy, Shell: m.Shell, Peer: m.Peer, PeerForwards: m.PeerForwards, Retire: m.retire, AgentPort: m.AgentPort}
 	m.exit.MaxProto.Store(int32(m.MaxProto))
 	m.cancel = cancel
 	if l.Mode() == TransportRelay {

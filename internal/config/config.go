@@ -36,6 +36,9 @@ type Config struct {
 	// NoPeerSessions 为真时不允许本账号的其他 Agent 查看和接入这台机器上的终端会话。
 	// 这项功能默认允许，所以记的是"不允许"：配置文件里没有这一项就是允许。
 	NoPeerSessions bool `json:"noPeerSessions,omitempty"`
+	// NoPeerForwards 为真时不允许本账号的其他 Agent 查看和启停这台机器上的端口转发。
+	// 零值是允许，老的配置文件不用迁移。
+	NoPeerForwards bool `json:"noPeerForwards,omitempty"`
 	// UpdateURL 是更新源；为空用默认的 GitHub Releases 地址。
 	UpdateURL string `json:"updateUrl,omitempty"`
 	// UpdateMirrors 是连不上 GitHub 时用的加速前缀，例如 "https://gh-proxy.com/"，按顺序尝试，

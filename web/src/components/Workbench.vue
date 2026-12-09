@@ -43,7 +43,7 @@ import IconBtn from './IconBtn.vue'
 import LoginForm from './LoginForm.vue'
 import { copyText } from '../clipboard'
 import { LOCAL_TARGET } from '../sessionsNav'
-import { fmtBytes, forwardRows, stopConfirm, viaText } from '../forwardsView'
+import { fmtBytes, forwardRows, remoteStartConfirm, remoteStopConfirm, stopConfirm, viaText } from '../forwardsView'
 import SessionsDialog, { type SessionsViewTab } from './SessionsDialog.vue'
 import type { LocalView } from './SessionsPanel.vue'
 import SettingsDialog, { type SettingsSection } from './SettingsDialog.vue'
@@ -931,7 +931,7 @@ function openSessions(target: string, view: SessionsViewTab = 'terminals') {
   if (narrow.value) drawerOpen.value = false
   if (view === 'forwards') loadForwards()
 }
-// 在导航里换选另一项时回到终端：端口转发视图只有本机有。
+// 在导航里换选另一项时回到终端。
 function selectSessionsTarget(id: string) {
   if (!sessionsTarget.value) return
   if (id !== sessionsTarget.value) sessionsViewTab.value = 'terminals'
@@ -980,6 +980,31 @@ function copyForwardRow(id: string) {
   const text = `${onAgentMachine ? '127.0.0.1' : location.hostname}:${f.port}`
   if (copyText(text)) message.success(`已复制 ${text}`)
   else message.info(text)
+}
+// 另一台 Agent 上的转发。停止总是先问；启动一条在那边开给局域网的也先问。
+let remoteAsking = false
+async function setRemoteForward(node: string, nodeName: string, f: ForwardInfo, on: boolean) {
+  if (forwardBusy.value) return void message.info('上一个操作还没做完，稍等一下')
+  // 确认框开着的时候再点一次不叠第二个确认框。
+  if (remoteAsking) return
+  const ask = on ? remoteStartConfirm(f, nodeName) : remoteStopConfirm(f, nodeName)
+  if (ask) {
+    remoteAsking = true
+    const yes = await confirm({ title: `${on ? '启动' : '停止'}"${f.name}"？`, content: ask, confirmText: on ? '启动转发' : '停止转发', danger: !on }).finally(() => (remoteAsking = false))
+    if (!yes || forwardBusy.value) return
+  }
+  forwardBusy.value = f.id
+  try {
+    if (on) {
+      const { listen } = await api.startNodeForward(node, f.id)
+      message.success(`${f.name} 已在"${nodeName}"上启动，监听 ${listen}`)
+    } else await api.stopNodeForward(node, f.id)
+  } catch (e) {
+    message.error((e as ApiError).message, { duration: 8000, closable: true })
+  } finally {
+    forwardBusy.value = ''
+    sessionsDlg.value?.load()
+  }
 }
 function openForwardRow(id: string) {
   const f = forwards.value[id]
@@ -1123,6 +1148,8 @@ function closePicker(t: Tab) {
 
 // 其他 Agent 的终端：在线并且在自己那边打开了开关的才列出来。
 const remotes = ref<RemoteTerminal[]>([])
+// 侧栏"终端"一组只列能开终端或能看会话的；只允许管理转发的那些只出现在会话管理窗口的导航里。
+const termRemotes = computed(() => remotes.value.filter((r) => r.shell || r.sessions))
 let terminalsTimer = 0
 async function loadTerminals(refresh = false) {
   if (!props.status.unlocked) return void (remotes.value = [])
@@ -1592,7 +1619,7 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
         </div>
         <NScrollbar class="tree">
           <nav>
-            <section v-if="(status.localShell || remotes.length) && !search">
+            <section v-if="(status.localShell || termRemotes.length) && !search">
               <div class="group fixed"><span class="gname">终端</span></div>
               <ul>
                 <li v-if="status.localShell" :class="{ busy: connecting === LOCAL }" tabindex="0" @dblclick="connectLocal()" @keydown.enter.self="connectLocal()">
@@ -1610,7 +1637,7 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
                   </span>
                 </li>
                 <li
-                  v-for="r in remotes"
+                  v-for="r in termRemotes"
                   :key="r.node"
                   :class="{ busy: connecting === 'remote:' + r.node }"
                   tabindex="0"
@@ -1988,6 +2015,8 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
       @stop-forward="stopForwardRow"
       @copy-forward="copyForwardRow"
       @open-forward="openForwardRow"
+      @start-remote-forward="(node, name, f) => setRemoteForward(node, name, f, true)"
+      @stop-remote-forward="(node, name, f) => setRemoteForward(node, name, f, false)"
       @update:target="selectSessionsTarget"
       @close="sessionsTarget = null"
       @goto="gotoSession"
