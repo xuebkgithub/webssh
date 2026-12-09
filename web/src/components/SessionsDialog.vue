@@ -1,23 +1,42 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { NModal } from 'naive-ui'
-import { Monitor, SquareTerminal, X } from '@lucide/vue'
+import { ArrowLeftRight, Monitor, SquareTerminal, X } from '@lucide/vue'
 import type { RemoteTerminal } from '../api'
 import { LOCAL_TARGET, navItems, resolveTarget } from '../sessionsNav'
+import type { ForwardRow } from '../forwardsView'
+import ForwardsPanel from './ForwardsPanel.vue'
 import SessionsPanel, { type LocalView } from './SessionsPanel.vue'
 
 // 会话管理：左侧选"本机"或本账号另一台在线的 Agent，右侧是它的终端会话。
 // 这里只管导航，列表本身是 SessionsPanel，各个操作原样交给工作台去做（它们要用到工作台的标签）。
 // 右侧的面板按选中项重建，所以任何时候只有选中的那一台在定时刷新。
-const props = defineProps<{ show: boolean; target: string; remotes: RemoteTerminal[]; local: Record<string, LocalView> }>()
+//
+// 选中"本机"时右侧还能切到"端口转发"（ForwardsPanel）。它的数据是工作台已经在定时取的那一份，
+// 由 forwards 给进来，这里不另外取。
+export type SessionsViewTab = 'terminals' | 'forwards'
+const props = defineProps<{
+  show: boolean
+  target: string
+  remotes: RemoteTerminal[]
+  local: Record<string, LocalView>
+  view: SessionsViewTab
+  forwards: ForwardRow[]
+  forwardBusy?: string
+}>()
 const emit = defineEmits<{
   'update:target': [id: string]
+  'update:view': [view: SessionsViewTab]
   close: []
   goto: [id: string]
   take: [id: string]
   closeSession: [id: string]
   attach: [node: string, session: string]
   end: [node: string, session: string, title: string]
+  startForward: [id: string]
+  stopForward: [id: string]
+  copyForward: [id: string]
+  openForward: [id: string]
 }>()
 
 const items = computed(() => navItems(props.remotes))
@@ -30,7 +49,23 @@ watch(
 )
 const isLocal = computed(() => selected.value === LOCAL_TARGET)
 const selectedName = computed(() => items.value.find((i) => i.id === selected.value)?.label ?? '')
-const title = computed(() => (isLocal.value ? '这台 Agent 上的终端会话' : `"${selectedName.value}"上的终端会话`))
+// 端口转发视图现在只有本机有；选中别的 Agent 时一律是终端会话。
+const shownView = computed<SessionsViewTab>(() => (isLocal.value ? props.view : 'terminals'))
+const title = computed(() =>
+  shownView.value === 'forwards' ? '这台 Agent 上的端口转发' : isLocal.value ? '这台 Agent 上的终端会话' : `"${selectedName.value}"上的终端会话`,
+)
+const views: { id: SessionsViewTab; label: string }[] = [
+  { id: 'terminals', label: '终端' },
+  { id: 'forwards', label: '端口转发' },
+]
+// 左右方向键在两个视图之间移动。
+function onViewKey(ev: KeyboardEvent) {
+  if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return
+  ev.preventDefault()
+  emit('update:view', shownView.value === 'terminals' ? 'forwards' : 'terminals')
+  const bar = ev.currentTarget as HTMLElement
+  requestAnimationFrame(() => bar.querySelector<HTMLElement>('[aria-selected="true"]')?.focus())
+}
 
 // 上下方向键在导航项之间移动，和设置里的一样。
 function onNavKey(ev: KeyboardEvent) {
@@ -77,9 +112,34 @@ defineExpose({ load: () => panel.value?.load() })
           <h2>{{ title }}</h2>
           <button type="button" class="icon-btn" aria-label="关闭" @click="emit('close')"><X :size="16" /></button>
         </header>
-        <div class="dlg-content">
+        <div v-if="isLocal" class="views" role="tablist" aria-label="选择要看的内容" @keydown="onViewKey">
+          <button
+            v-for="v in views"
+            :key="v.id"
+            type="button"
+            role="tab"
+            :id="`sessions-view-${v.id}`"
+            :aria-selected="shownView === v.id"
+            :tabindex="shownView === v.id ? 0 : -1"
+            aria-controls="sessions-view"
+            :class="{ on: shownView === v.id }"
+            @click="emit('update:view', v.id)"
+          >
+            <component :is="v.id === 'terminals' ? SquareTerminal : ArrowLeftRight" :size="14" />{{ v.label }}
+          </button>
+        </div>
+        <div id="sessions-view" class="dlg-content" :role="isLocal ? 'tabpanel' : undefined" :aria-labelledby="isLocal ? `sessions-view-${shownView}` : undefined">
+          <ForwardsPanel
+            v-if="shownView === 'forwards'"
+            :rows="forwards"
+            :busy="forwardBusy"
+            @start="(id) => emit('startForward', id)"
+            @stop="(id) => emit('stopForward', id)"
+            @copy="(id) => emit('copyForward', id)"
+            @open="(id) => emit('openForward', id)"
+          />
           <SessionsPanel
-            v-if="isLocal"
+            v-else-if="isLocal"
             ref="panel"
             key="local"
             :local="local"
@@ -106,7 +166,17 @@ defineExpose({ load: () => panel.value?.load() })
 
 <style scoped>
 .sessions-dlg { width: min(880px, calc(100vw - 32px)); height: min(640px, calc(100vh - 48px)); }
+.views { flex: none; display: flex; gap: 4px; padding: 0 24px 8px; }
+.views button {
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 12px; border: 0; border-radius: 999px;
+  background: none; color: var(--muted); font: inherit; font-size: 13px; cursor: pointer;
+}
+.views button:hover { background: var(--hover); color: var(--text); }
+.views button.on { background: var(--accent-soft); color: var(--text); }
+.views button.on > svg { color: var(--accent); }
+.views button:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
 @media (max-width: 720px) {
   .sessions-dlg { height: calc(100vh - 32px); }
+  .views { padding: 0 16px 8px; }
 }
 </style>

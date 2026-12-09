@@ -41,8 +41,10 @@ import { adopt, applyStored, canAdd, detach, hostOf, keepUnseen, membersOf, swap
 import FilePane from './FilePane.vue'
 import IconBtn from './IconBtn.vue'
 import LoginForm from './LoginForm.vue'
+import { copyText } from '../clipboard'
 import { LOCAL_TARGET } from '../sessionsNav'
-import SessionsDialog from './SessionsDialog.vue'
+import { fmtBytes, forwardRows, stopConfirm, viaText } from '../forwardsView'
+import SessionsDialog, { type SessionsViewTab } from './SessionsDialog.vue'
 import type { LocalView } from './SessionsPanel.vue'
 import SettingsDialog, { type SettingsSection } from './SettingsDialog.vue'
 import TerminalPane, { type PaneState } from './TerminalPane.vue'
@@ -385,8 +387,12 @@ async function loadForwards() {
     /* 取不到就留着上一次的 */
   }
 }
-// 有转发资产或有转发在运行时才定时取状态。
-const hasForwards = computed(() => assets.value.some((a) => a.kind) || !!props.status.forwards)
+// 会话管理窗口正在看谁的会话：LOCAL_TARGET 是本机，否则是另一台 Agent 的节点 ID；null 是窗口关着。
+const sessionsTarget = ref<string | null>(null)
+const sessionsViewTab = ref<SessionsViewTab>('terminals')
+const forwardsShown = computed(() => !!sessionsTarget.value && sessionsViewTab.value === 'forwards')
+// 有转发资产或有转发在运行时才定时取状态；会话管理窗口正显示着端口转发时也取。
+const hasForwards = computed(() => assets.value.some((a) => a.kind) || !!props.status.forwards || forwardsShown.value)
 // 浏览器和 Agent 是不是在同一台机器上：不在的话，只绑了 127.0.0.1 的转发这个浏览器连不到。
 const onAgentMachine = ['127.0.0.1', 'localhost', '[::1]', '::1'].includes(location.hostname)
 function forwardPort(a: Asset) {
@@ -464,16 +470,7 @@ function copyTermSelection() {
 
 function copyForward(a: Asset) {
   const text = forwardAddr(a)
-  // HTTP 页面下没有新的剪贴板接口，用旧式的办法。
-  const ta = document.createElement('textarea')
-  ta.value = text
-  ta.style.position = 'fixed'
-  ta.style.opacity = '0'
-  document.body.appendChild(ta)
-  ta.select()
-  const ok = document.execCommand('copy')
-  ta.remove()
-  if (ok) message.success(`已复制 ${text}`)
+  if (copyText(text)) message.success(`已复制 ${text}`)
   else message.info(text)
 }
 
@@ -626,12 +623,6 @@ watch(
 )
 
 const fmtMs = (v: number) => (v >= 1000 ? `${(v / 1000).toFixed(1)} s` : `${v < 10 ? v.toFixed(1) : Math.round(v)} ms`)
-function fmtBytes(v: number) {
-  if (v < 1024) return `${Math.round(v)} B`
-  if (v < 1024 * 1024) return `${(v / 1024).toFixed(v < 10240 ? 1 : 0)} KB`
-  if (v < 1024 ** 3) return `${(v / 1024 / 1024).toFixed(1)} MB`
-  return `${(v / 1024 ** 3).toFixed(2)} GB`
-}
 const fmtRate = (v: number) => `${fmtBytes(v)}/s`
 function fmtDuration(ms: number) {
   const s = Math.max(0, Math.floor(ms / 1000))
@@ -640,12 +631,6 @@ function fmtDuration(ms: number) {
   if (h) return `${h} 小时 ${m} 分`
   if (m) return `${m} 分 ${s % 60} 秒`
   return `${s} 秒`
-}
-function viaText(via: string) {
-  if (via === 'p2p') return 'P2P'
-  if (via === 'peer-relay') return '节点中继'
-  if (via.startsWith('derp:')) return `DERP(${via.slice(5)})`
-  return via
 }
 const clock = (at: number) => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
 
@@ -936,10 +921,71 @@ function openMate(t: Tab, target: Asset | RemoteTerminal | 'local' | { tab: stri
 // 接入之后的断线重连在 Agent 里做（对方重启、网络中断都自己接上），这里不用管。
 
 const PEER = 'peer'
-// 会话管理窗口正在看谁的会话：LOCAL_TARGET 是本机，否则是另一台 Agent 的节点 ID；null 是窗口关着。
-const sessionsTarget = ref<string | null>(null)
 const sessionsView = sticky(sessionsTarget)
 const sessionsDlg = ref<InstanceType<typeof SessionsDialog>>()
+// 窗口右侧看的是终端会话还是端口转发。每次打开窗口都由入口决定，不记上一次的。
+function openSessions(target: string, view: SessionsViewTab = 'terminals') {
+  sessionsViewTab.value = view
+  sessionsTarget.value = target
+  // 窄屏下按钮在抽屉里：抽屉收起来，免得窗口关掉之后它还盖着终端。
+  if (narrow.value) drawerOpen.value = false
+  if (view === 'forwards') loadForwards()
+}
+// 在导航里换选另一项时回到终端：端口转发视图只有本机有。
+function selectSessionsTarget(id: string) {
+  if (!sessionsTarget.value) return
+  if (id !== sessionsTarget.value) sessionsViewTab.value = 'terminals'
+  sessionsTarget.value = id
+}
+// 锁定之后窗口不留着：它列的东西都要解锁了才看得全。
+watch(
+  () => props.status.unlocked,
+  (unlocked) => !unlocked && (sessionsTarget.value = null),
+)
+// 端口转发视图里的行：就是侧栏在用的那一份数据，所以两处的状态总是一致的。
+const forwardRowsView = computed(() => forwardRows(Object.values(forwards.value), { onAgentMachine }))
+// 视图里的操作都按转发的 ID 做，用的是 Agent 刚给的那份情况：别的浏览器刚建的转发，
+// 这边的资产列表里可能还没有它。
+async function setForward(id: string, on: boolean) {
+  if (forwardBusy.value) return void message.info('上一个操作还没做完，稍等一下')
+  forwardBusy.value = id
+  const name = forwards.value[id]?.name ?? '这条转发'
+  try {
+    if (on) {
+      const { listen } = await api.startForward(id)
+      message.success(`${name} 已启动，本机地址 ${listen}`)
+    } else await api.stopForward(id)
+  } catch (e) {
+    report(e)
+  } finally {
+    forwardBusy.value = ''
+    await loadForwards()
+    emit('refresh')
+  }
+}
+const startForwardRow = (id: string) => setForward(id, true)
+// 停止一条还有连接的转发先问一声；侧栏里的停止不问，和原来一样。
+async function stopForwardRow(id: string) {
+  // 先取一次最新的：连接数是几秒前的话，可能把刚连上来的漏掉。
+  await loadForwards()
+  const f = forwards.value[id]
+  if (f?.state !== 'listening') return
+  const ask = stopConfirm(f)
+  if (ask && !(await confirm({ title: `停止"${f.name}"？`, content: ask, confirmText: '停止转发', danger: true }))) return
+  await setForward(id, false)
+}
+function copyForwardRow(id: string) {
+  const f = forwards.value[id]
+  if (!f) return
+  const text = `${onAgentMachine ? '127.0.0.1' : location.hostname}:${f.port}`
+  if (copyText(text)) message.success(`已复制 ${text}`)
+  else message.info(text)
+}
+function openForwardRow(id: string) {
+  const f = forwards.value[id]
+  if (!f?.web || f.state !== 'listening') return
+  window.open(`${f.web}://${onAgentMachine ? '127.0.0.1' : location.hostname}:${f.port}/`, '_blank', 'noopener')
+}
 async function attachPeer(node: string, sessionId: string) {
   if (connecting.value) return
   connecting.value = 'peer:' + sessionId
@@ -1534,6 +1580,7 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
           <IconBtn label="从 Vaultwarden 同步" :disabled="syncing || !status.unlocked" @click="sync">
             <RefreshCw :size="16" :class="{ spin: syncing }" />
           </IconBtn>
+          <IconBtn v-if="status.unlocked" label="会话管理" :accent="!!sessionsTarget" @click="openSessions(LOCAL_TARGET)"><List :size="16" /></IconBtn>
           <IconBtn label="设置" @click="settingsSection = 'appearance'"><Settings :size="16" /></IconBtn>
           <IconBtn label="锁定保险库" @click="lock"><Lock :size="16" /></IconBtn>
         </header>
@@ -1567,8 +1614,8 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
                   :key="r.node"
                   :class="{ busy: connecting === 'remote:' + r.node }"
                   tabindex="0"
-                  @dblclick="r.shell ? connectRemote(r.node) : (sessionsTarget = r.node)"
-                  @keydown.enter.self="r.shell ? connectRemote(r.node) : (sessionsTarget = r.node)"
+                  @dblclick="r.shell ? connectRemote(r.node) : openSessions(r.node)"
+                  @keydown.enter.self="r.shell ? connectRemote(r.node) : openSessions(r.node)"
                 >
                   <span class="avatar" :class="{ live: liveRemotes.has(r.node) }">
                     <LoaderCircle v-if="connecting === 'remote:' + r.node" :size="15" class="spin" />
@@ -1579,7 +1626,7 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
                     <div class="addr">{{ r.shell ? `另一台 Agent 所在机器的 shell${r.files ? '和文件' : ''}` : '另一台 Agent，可以查看和接入它的会话' }}</div>
                   </div>
                   <span class="row-actions" @dblclick.stop>
-                    <IconBtn label="查看这台 Agent 的会话" small @click="sessionsTarget = r.node"><List :size="13" /></IconBtn>
+                    <IconBtn label="查看这台 Agent 的会话" small @click="openSessions(r.node)"><List :size="13" /></IconBtn>
                     <IconBtn v-if="r.shell && r.files" label="打开这台机器的文件" small :disabled="!!connecting" @click="connectNodeFiles(r.node)"><FolderOpen :size="13" /></IconBtn>
                     <IconBtn v-if="r.shell" label="打开" small :disabled="!!connecting" @click="connectRemote(r.node)"><Play :size="13" /></IconBtn>
                   </span>
@@ -1700,7 +1747,6 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
           </div>
         </div>
         <IconBtn v-if="activeTerminal" label="复制选中内容" @click="copyTermSelection"><Copy :size="16" /></IconBtn>
-        <IconBtn v-if="status.unlocked" label="会话管理" :accent="!!sessionsTarget" @click="sessionsTarget = LOCAL_TARGET"><List :size="16" /></IconBtn>
         <IconBtn v-if="activeTerminal" label="分屏：在右边再开一个终端" :accent="!!activeHost?.split" @click="splitTerm"><Columns2 :size="16" /></IconBtn>
         <IconBtn v-if="activeAsset" label="打开这台主机的文件" :disabled="!!connecting" @click="connect(activeAsset.asset, undefined, activeAsset.path, true)">
           <LoaderCircle v-if="connecting === activeAsset.asset.id" :size="16" class="spin" />
@@ -1811,7 +1857,8 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
           <span class="dot warn" />{{ syncing ? '正在重连…' : '保险库离线（只读）· 点此重试' }}
         </a>
         <span class="item">上次同步 {{ lastSync }}</span>
-        <span v-if="status.forwards" class="item" title="这台 Agent 上正在运行的端口转发。有转发在运行时不会自动更新重启"><ArrowLeftRight :size="12" />{{ status.forwards }} 条转发</span>
+        <a v-if="status.forwards && status.unlocked" href="#" class="item" title="这台 Agent 上正在运行的端口转发，点开查看和启停。有转发在运行时不会自动更新重启" @click.prevent="openSessions(LOCAL_TARGET, 'forwards')"><ArrowLeftRight :size="12" />{{ status.forwards }} 条转发</a>
+        <span v-else-if="status.forwards" class="item" title="这台 Agent 上正在运行的端口转发。有转发在运行时不会自动更新重启"><ArrowLeftRight :size="12" />{{ status.forwards }} 条转发</span>
         <NPopover v-if="activeNet" trigger="click" placement="top-start" :show-arrow="false" style="padding: 0">
           <template #trigger>
             <a href="#" class="item net" :class="{ stale: activeNet.stale }" title="这个终端的连接情况，点开看详情" @click.prevent>
@@ -1933,7 +1980,15 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
       :target="sessionsView ?? LOCAL_TARGET"
       :remotes="remotes"
       :local="localViews"
-      @update:target="(id) => sessionsTarget && (sessionsTarget = id)"
+      :view="sessionsViewTab"
+      :forwards="forwardRowsView"
+      :forward-busy="forwardBusy"
+      @update:view="(v) => (sessionsViewTab = v)"
+      @start-forward="startForwardRow"
+      @stop-forward="stopForwardRow"
+      @copy-forward="copyForwardRow"
+      @open-forward="openForwardRow"
+      @update:target="selectSessionsTarget"
       @close="sessionsTarget = null"
       @goto="gotoSession"
       @take="takeSession"
@@ -2054,7 +2109,7 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
   -webkit-backdrop-filter: blur(24px) saturate(1.6);
   transition: width 0.22s var(--ease);
 }
-.side-inner { width: var(--side-w); height: 100%; display: flex; flex-direction: column; }
+.side-inner { width: var(--side-w); height: 100%; display: flex; flex-direction: column; container-type: inline-size; }
 .bench.closed .side { width: 0; }
 .bench.dragging .side, .bench.dragging .main { transition: none; }
 .bench.dragging { cursor: col-resize; user-select: none; }
@@ -2064,6 +2119,11 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
 
 .side header { display: flex; align-items: center; gap: 2px; padding: 12px 8px 8px 14px; }
 .side header strong { margin-left: 8px; font-size: 14px; font-weight: 600; letter-spacing: 0.01em; }
+/* 顶部有四个按钮。侧栏拉到最窄时放不下名称：标志不许被挤扁，名称让出位置。 */
+.side header > svg { flex: none; }
+@container (max-width: 236px) {
+  .side header strong { display: none; }
+}
 .tools { display: flex; align-items: center; gap: 8px; padding: 4px 10px 10px 12px; }
 .tree { flex: 1; min-height: 0; }
 .tree nav { padding: 0 8px 8px; }

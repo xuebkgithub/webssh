@@ -93,3 +93,67 @@ describe('copyOutcome', () => {
     expect(copyOutcome('hello world', doc)).toBe('failed')
   })
 })
+
+// 带遮罩的对话框会把焦点关在自己里面：输入框挂在对话框外面时一选中，焦点马上被拉回去，
+// 复制到的就是空的。所以焦点在对话框里时，输入框要挂在那个对话框里。
+describe('copyText 在对话框里', () => {
+  function docWithDialog() {
+    const where: string[] = []
+    const el = { value: '', style: {} as Record<string, string>, select() {}, remove() {} }
+    const dialog = { appendChild: () => void where.push('dialog') }
+    const doc = {
+      createElement: () => el,
+      body: { appendChild: () => void where.push('body') },
+      execCommand: () => true,
+      activeElement: { closest: (sel: string) => (sel.includes('[role="dialog"]') ? dialog : null) },
+    }
+    return { doc: doc as unknown as Document, where }
+  }
+
+  it('焦点在对话框里时，输入框挂在那个对话框里', () => {
+    const { doc, where } = docWithDialog()
+    expect(copyText('127.0.0.1:5432', doc)).toBe(true)
+    expect(where).toEqual(['dialog'])
+  })
+
+  it('焦点不在对话框里时，输入框挂在 body 上', () => {
+    const { doc, where } = docWithDialog()
+    ;(doc as unknown as { activeElement: { closest: () => null } }).activeElement = { closest: () => null }
+    expect(copyText('127.0.0.1:5432', doc)).toBe(true)
+    expect(where).toEqual(['body'])
+  })
+})
+
+describe('copyText 的焦点', () => {
+  function docWith(active: unknown, modals: unknown[]) {
+    const where: string[] = []
+    const focused: string[] = []
+    const el = { value: '', style: {} as Record<string, string>, select() {}, remove() {} }
+    const doc = {
+      createElement: () => el,
+      body: { appendChild: () => void where.push('body') },
+      execCommand: () => true,
+      activeElement: active,
+      querySelectorAll: () => modals,
+    }
+    return { doc: doc as unknown as Document, where, focused }
+  }
+
+  it('焦点不在任何对话框里、但页面上开着带遮罩的对话框时，输入框挂在最上面那个对话框里', () => {
+    // Safari 和 macOS 上的 Firefox 用鼠标点按钮时不把焦点给它，这时 activeElement 是 body。
+    const where: string[] = []
+    const lower = { appendChild: () => void where.push('lower') }
+    const upper = { appendChild: () => void where.push('upper') }
+    const { doc } = docWith({ closest: () => null }, [lower, upper])
+    expect(copyText('127.0.0.1:5432', doc)).toBe(true)
+    expect(where).toEqual(['upper'])
+  })
+
+  it('复制之后把焦点还给原来的元素', () => {
+    let refocused = 0
+    const active = { closest: () => null, focus: () => void (refocused += 1) }
+    const { doc } = docWith(active, [])
+    copyText('127.0.0.1:5432', doc)
+    expect(refocused).toBe(1)
+  })
+})
