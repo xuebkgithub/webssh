@@ -749,24 +749,39 @@ func TestTakeByStuckSubscriber(t *testing.T) {
 		x := attachAs(t, s, "") // 从不读取
 		b := attachAs(t, s, "")
 		// a、b 边读边确认，记下各自最后一条角色变化；x 的队列被塞满，但还没有溢出。
+		// 读到什么时候为止由下面明说（settled），不靠"一阵子没有新事件"来猜：机器慢的时候，
+		// 从它们读完到接管之间隔多久说不准，固定的空闲时限会让读的一方在接管之前就收工，
+		// 报上来的是"什么都没看到"。
 		last := make(chan *ControlState, 2)
+		settled := make(chan struct{})
 		for _, sub := range []*Subscriber{a, b} {
 			go func() {
 				var seen *ControlState
 				var n int64
+				handle := func(ev Event) {
+					if ev.Data != nil {
+						n += int64(len(ev.Data))
+						sub.Ack(n)
+					}
+					if ev.Control != nil {
+						seen = ev.Control
+					}
+				}
 				for {
 					select {
 					case ev := <-sub.C:
-						if ev.Data != nil {
-							n += int64(len(ev.Data))
-							sub.Ack(n)
+						handle(ev)
+					case <-settled:
+						// 接管已经做完，它引起的事件都已经在队列里：读空就是最后的状态。
+						for {
+							select {
+							case ev := <-sub.C:
+								handle(ev)
+							default:
+								last <- seen
+								return
+							}
 						}
-						if ev.Control != nil {
-							seen = ev.Control
-						}
-					case <-time.After(80 * time.Millisecond):
-						last <- seen
-						return
 					}
 				}
 			}()
@@ -775,6 +790,9 @@ func TestTakeByStuckSubscriber(t *testing.T) {
 			_, _ = f.pw.Write([]byte("x"))
 		}
 		waitFor(t, func() bool { return len(x.C) == subscriberQueue })
+		// a、b 要已经把这些输出读完：它们的队列和 x 的一样长，读的一方还没被调度到的话也是满的，
+		// 那样接管时的通知它们同样收不下，会和 x 一起被断开，这个测试要看的就不是它了。
+		waitFor(t, func() bool { return len(a.C) == 0 && len(b.C) == 0 })
 
 		if x.Take() {
 			t.Fatalf("第 %d 轮：接管的一方当场被断开，不该算接管成功", round)
@@ -782,6 +800,7 @@ func TestTakeByStuckSubscriber(t *testing.T) {
 		if s.Info().Controlled || x.Controls() {
 			t.Fatalf("第 %d 轮：不该有控制端", round)
 		}
+		close(settled)
 		for i := 0; i < 2; i++ {
 			if c := <-last; c == nil || c.You || c.Held {
 				t.Fatalf("第 %d 轮：其余订阅者最后应得知没有控制端，实际 %+v", round, c)
