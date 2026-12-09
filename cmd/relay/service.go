@@ -695,7 +695,10 @@ func uninstall(purge bool) error {
 	} else {
 		// 目录不是 install 建的（或者不知道是不是）：只删我们放进去的文件，目录空了才删。
 		names, _ := filepath.Glob(filepath.Join(dataDir, "relay.toml.bak-*"))
-		for _, n := range []string{"relay.toml", "relay.toml.example", "relay.toml.tmp", "relay.sock"} {
+		if left, _ := filepath.Glob(filepath.Join(dataDir, ".users-*.tmp")); len(left) > 0 {
+			names = append(names, left...) // 写用户表时崩溃留下的临时文件
+		}
+		for _, n := range []string{"relay.toml", "relay.toml.example", "relay.toml.tmp", "relay.sock", "users.json"} {
 			names = append(names, filepath.Join(dataDir, n))
 		}
 		for _, n := range names {

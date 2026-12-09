@@ -99,6 +99,15 @@ func (a *Account) TunnelPub() string {
 
 // LoadAccount 从已解锁的保险库读配置条目。条目不存在时返回空配置。
 func LoadAccount(v *vault.Vault) (*Account, error) {
+	a, err := loadAccount(v)
+	if a != nil {
+		// 邮箱不在配置条目里，每次读出来时填上，随请求报给 Relay。
+		a.Relay.User = v.Email()
+	}
+	return a, err
+}
+
+func loadAccount(v *vault.Vault) (*Account, error) {
 	items, err := v.Items()
 	if err != nil {
 		return nil, err

@@ -10,6 +10,10 @@
 # 令牌，至少 16 个字符。Agent 的“设置 → 节点与中继”里填的就是它。
 token = "@TOKEN@"
 
+# 多人共用时，用 webssh-relay user add <邮箱> 给每个账号发一个自己的令牌。上面的 token 是
+# 所有人共用的那一个，用它的 Agent 互相看得见。全部账号都换成自己的令牌之后，把它关掉：
+# shared_token = false
+
 # 同时存在的隧道连接上限
 max_connections = 64
 

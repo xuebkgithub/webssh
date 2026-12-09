@@ -192,9 +192,12 @@ func (s *Server) probeRelay(ctx context.Context) (*relayProbe, error) {
 		p.URL = u.Scheme + "://" + u.Host
 	}
 	var rs tunnel.RelayStatus
+	refusal, refused := relayRefusal(p.Status, body)
 	switch slow := slowest(p.Result); {
 	case !p.OK:
 		p.Verdict, p.Kind = "连不上 Relay，停在"+stageName(p.Stage)+"："+p.Error, "error"
+	case p.Status != http.StatusOK && refused:
+		p.Verdict, p.Kind = refusal, "error"
 	case p.Status == http.StatusUnauthorized:
 		p.Verdict, p.Kind = "Relay 连得上，但令牌不对", "error"
 	case p.Status != http.StatusOK || json.Unmarshal(body, &rs) != nil || rs.Version == "":
@@ -213,6 +216,27 @@ func (s *Server) probeRelay(ctx context.Context) (*relayProbe, error) {
 	s.log.Info("探测 Relay", "ok", p.OK, "status", p.Status, "stage", p.Stage, "err", p.Error,
 		"dnsMs", int(p.DNSMs), "connectMs", int(p.ConnectMs), "tlsMs", int(p.TLSMs), "firstByteMs", int(p.FirstByteMs), "totalMs", int(p.TotalMs))
 	return p, nil
+}
+
+// relayRefusal 认出 Relay 自己答的错误（JSON 里有 code 和 message），给出诊断页上的说法。
+// 令牌被停用、令牌属于别的邮箱、共享令牌已关这些情况，Relay 的说明里写了该怎么办，
+// 原样带给用户；不是 Relay 的应答返回 false。
+func relayRefusal(status int, body []byte) (string, bool) {
+	var e struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	if status == http.StatusOK || json.Unmarshal(body, &e) != nil || e.Code == "" || e.Message == "" {
+		return "", false
+	}
+	if e.Code == "UNAUTHORIZED" {
+		return "Relay 连得上，但令牌不对", true
+	}
+	msg := []rune(e.Message)
+	if len(msg) > 200 {
+		msg = append(msg[:200], '…')
+	}
+	return "Relay 连得上，但它拒绝了这台机器：" + string(msg), true
 }
 
 // diagPeer 是诊断页里的一台对端。

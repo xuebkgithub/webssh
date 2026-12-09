@@ -1,11 +1,12 @@
-// webssh-relay 是中继：让两台都只能出站的 Agent 互相连上。它只转发密文，不保存任何
-// 凭据，也看不到隧道里的内容。
+// webssh-relay 是中继：让两台都只能出站的 Agent 互相连上。它只转发密文，不保存 Agent 的
+// 任何凭据，也看不到隧道里的内容。多人共用时它有一张用户表（邮箱和令牌的哈希）。
 //
 //	webssh-relay [-data 目录]    运行
 //	webssh-relay healthcheck     探测本机服务，供容器健康检查用
 //	webssh-relay status          在线节点、连接数、各来源的占用（见 admin.go）
 //	webssh-relay token show      查看令牌
 //	webssh-relay token rotate    更换令牌，立即生效
+//	webssh-relay user ...        管理用户：每个用户一个邮箱和一个令牌（见 admin.go）
 //	webssh-relay config check    检查配置，列出生效的值和来源
 //	webssh-relay install         装成 systemd 系统服务，可以带配置项（见 service.go）
 //	webssh-relay install-info    这台机器上的安装记录（见 record.go）
@@ -55,10 +56,12 @@ type settings struct {
 	// 替 Agent 中转到 Vaultwarden 的流量：上游地址（空表示不提供）和并发上限。
 	VaultUpstream       string
 	VaultMaxConnections int
+	// 还接不接受共享令牌（Token）。关掉后只认用户表里的令牌。
+	SharedToken bool
 }
 
 func defaults() settings {
-	return settings{Listen: "127.0.0.1:8080", MaxConnections: 64, IdleMinutes: 10, CheckUpdate: true, VaultMaxConnections: 16}
+	return settings{Listen: "127.0.0.1:8080", MaxConnections: 64, IdleMinutes: 10, CheckUpdate: true, VaultMaxConnections: 16, SharedToken: true}
 }
 
 // apply 设置一项配置。relay.toml 只用到 "键 = 值" 这一种写法。
@@ -73,6 +76,8 @@ func (s *settings) apply(key, val string) error {
 		s.Listen = val
 	case "token":
 		s.Token = val
+	case "shared_token":
+		s.SharedToken, err = strconv.ParseBool(val)
 	case "max_connections":
 		s.MaxConnections, err = strconv.Atoi(val)
 	case "max_connections_per_source":
@@ -122,7 +127,7 @@ func newToken() string {
 }
 
 // settingKeys 是全部配置项，按显示顺序。
-var settingKeys = []string{"listen", "token", "max_connections", "max_connections_per_source", "idle_minutes", "trusted_proxy", "check_update", "update_mirrors", "update_proxy", "vault_upstream", "vault_max_connections"}
+var settingKeys = []string{"listen", "token", "shared_token", "max_connections", "max_connections_per_source", "idle_minutes", "trusted_proxy", "check_update", "update_mirrors", "update_proxy", "vault_upstream", "vault_max_connections"}
 
 // 配置项的来源。
 const (
@@ -226,7 +231,7 @@ func main() {
 	sub := ""
 	if len(args) > 0 {
 		switch args[0] {
-		case "status", "token", "config", "help":
+		case "status", "token", "user", "config", "help":
 			os.Exit(runCLI(args[0], args[1:]))
 		case "install", "uninstall", "install-info":
 			os.Exit(runService(args[0], args[1:]))
@@ -268,11 +273,11 @@ func main() {
 		// 只在生成时打印这一次。
 		log.Info("首次启动，已生成令牌并写入 relay.toml。把它填到 Agent 的 Relay 设置里", "token", s.Token)
 	}
-	srv := relay.New(relay.Config{
-		Token: s.Token, MaxConnections: s.MaxConnections, MaxPerSource: s.MaxPerSource,
-		IdleTimeout: time.Duration(s.IdleMinutes) * time.Minute, TrustedProxy: s.TrustedProxy,
-		VaultUpstream: s.VaultUpstream, VaultMaxConnections: s.VaultMaxConnections,
-	}, log)
+	srv, err := newServer(*dataDir, s, log)
+	if err != nil {
+		log.Error("启动失败", "err", err)
+		os.Exit(1)
+	}
 	srv.Version = version
 	var latest atomic.Value
 	srv.Latest = func() string { v, _ := latest.Load().(string); return v }
@@ -320,7 +325,14 @@ func main() {
 		hs.Shutdown(sctx)
 	}()
 	log.Info("WebSSH Relay 已启动", "version", version, "listen", s.Listen, "maxConnections", s.MaxConnections,
-		"idleMinutes", s.IdleMinutes, "trustedProxy", s.TrustedProxy, "checkUpdate", s.CheckUpdate)
+		"idleMinutes", s.IdleMinutes, "trustedProxy", s.TrustedProxy, "checkUpdate", s.CheckUpdate,
+		"users", srv.Stats().Users, "sharedToken", s.SharedToken)
+	switch st := srv.Stats(); {
+	case st.Users > 0 && s.SharedToken:
+		log.Warn("这个 Relay 有用户，同时还接受共享令牌：被停用或删除的用户换回共享令牌仍然能连。全部账号迁移完后，换掉共享令牌并在 relay.toml 里写 shared_token = false")
+	case st.Users == 0 && !s.SharedToken:
+		log.Warn("共享令牌已关闭，而用户表是空的：现在没有任何 Agent 连得上。用 webssh-relay user add <邮箱> 建用户")
+	}
 	switch srv.VaultMode() {
 	case relay.VaultPipe:
 		log.Info("保险库中转已开启：盲管道，只转发密文", "upstream", s.VaultUpstream)
@@ -331,6 +343,21 @@ func main() {
 		log.Error("服务退出", "err", err)
 		os.Exit(1)
 	}
+}
+
+// newServer 按配置建 Relay，并从数据目录加载用户表。用户表在但读不了时报错：
+// 把它当成空表会让全部用户悄悄失联或降级。
+func newServer(dataDir string, s settings, log *slog.Logger) (*relay.Server, error) {
+	users, err := relay.LoadUsers(filepath.Join(dataDir, "users.json"))
+	if err != nil {
+		return nil, err
+	}
+	return relay.New(relay.Config{
+		Token: s.Token, MaxConnections: s.MaxConnections, MaxPerSource: s.MaxPerSource,
+		IdleTimeout: time.Duration(s.IdleMinutes) * time.Minute, TrustedProxy: s.TrustedProxy,
+		VaultUpstream: s.VaultUpstream, VaultMaxConnections: s.VaultMaxConnections,
+		Users: users, SharedTokenOff: !s.SharedToken,
+	}, log), nil
 }
 
 func cmp(a, b string) string {

@@ -44,6 +44,8 @@ type RelayRoute struct {
 	URL     string            `json:"url"`
 	Token   string            `json:"token"`
 	Headers map[string]string `json:"headers,omitempty"`
+	// User 是本机配置的登录邮箱，随请求报给 Relay（X-WebSSH-User）。不落盘。
+	User string `json:"-"`
 }
 
 // Configured 报告这份信息够不够用。
@@ -324,6 +326,9 @@ func relayHeaders(rr RelayRoute, h http.Header) {
 		h.Set(k, v)
 	}
 	h.Set(relay.HeaderProto, strconv.Itoa(relay.Proto))
+	if rr.User != "" {
+		h.Set(relay.HeaderUser, relay.EncodeUser(rr.User))
+	}
 }
 
 func relayEndpoint(rr RelayRoute, path string) (*url.URL, error) {

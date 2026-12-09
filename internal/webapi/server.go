@@ -157,6 +157,7 @@ func New(cfg *config.Store, static fs.FS, log *slog.Logger) *Server {
 	s.node.Peer = s.peerHooks()
 	s.node.PeerForwards = s.peerForwardHooks()
 	s.node.AgentPort = func() int { return s.cfg.Get().Port }
+	s.node.User = func() string { return s.cfg.Get().Email }
 	s.setTailnet(tsnode.Open(cfg.Path("tailscale"), logx.Component(log, "tailscale")))
 	s.dialer = &tunnel.Dialer{Transport: s.dialNode, TunnelKey: s.tunnelSigner, NodeKey: s.nodeHostKey, Log: logx.Component(log, "tunnel")}
 	s.dialer.NodeName = s.nodeName

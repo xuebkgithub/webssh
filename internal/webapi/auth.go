@@ -110,7 +110,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) error {
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	probe := vault.NewClient(in.ServerURL, "", "")
-	manual := vault.RelayRoute{URL: strings.TrimRight(strings.TrimSpace(in.RelayURL), "/"), Token: strings.TrimSpace(in.RelayToken), Headers: in.RelayHeaders}
+	manual := vault.RelayRoute{URL: strings.TrimRight(strings.TrimSpace(in.RelayURL), "/"), Token: strings.TrimSpace(in.RelayToken), Headers: in.RelayHeaders, User: in.Email}
 	if manual.URL != "" || manual.Token != "" {
 		if ru, err := url.Parse(manual.URL); err != nil || (ru.Scheme != "https" && ru.Scheme != "http") || ru.Host == "" || manual.Token == "" {
 			return badRequest("经 Relay 连接要同时填 Relay 的地址（https:// 开头）和令牌")

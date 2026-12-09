@@ -10,12 +10,15 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/xuebkgithub/webssh/internal/clitable"
 	"github.com/xuebkgithub/webssh/internal/relay"
@@ -26,6 +29,7 @@ import (
 //
 // 管理接口是数据目录里的本机套接字 relay.sock（0600），不经网络端口，也不要令牌：
 // 能连上它的只有容器里和 Relay 同一个用户的进程（docker compose exec）。
+// 用户管理（/users）也在这里：能建用户、拿到令牌的只有这台机器上运行 Relay 的那个用户。
 
 const (
 	exitOK         = 0
@@ -67,6 +71,59 @@ func serveAdmin(dataDir string, srv *relay.Server, log *slog.Logger) (stop func(
 		srv.SetToken(token)
 		writeJSON(w, http.StatusOK, map[string]any{"token": token})
 	})
+	mux.HandleFunc("GET /users", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"users": srv.ListUsers()})
+	})
+	mux.HandleFunc("POST /users", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Email string `json:"email"`
+			Note  string `json:"note"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&in); err != nil {
+			writeAdminErr(w, http.StatusBadRequest, "BAD_REQUEST", "请求内容不是 JSON")
+			return
+		}
+		if utf8.RuneCountInString(in.Note) > 200 || strings.ContainsFunc(in.Note, unicode.IsControl) {
+			writeAdminErr(w, http.StatusBadRequest, "BAD_REQUEST", "备注不超过 200 个字符，不能有换行这类控制字符")
+			return
+		}
+		u, token, err := srv.AddUser(in.Email, in.Note)
+		if err != nil {
+			writeUserErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"email": u.Email, "token": token})
+	})
+	mux.HandleFunc("POST /users/{email}/disable", func(w http.ResponseWriter, r *http.Request) {
+		if err := srv.DisableUser(r.PathValue("email")); err != nil {
+			writeUserErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sharedToken": srv.Stats().SharedToken})
+	})
+	mux.HandleFunc("POST /users/{email}/enable", func(w http.ResponseWriter, r *http.Request) {
+		if err := srv.EnableUser(r.PathValue("email")); err != nil {
+			writeUserErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("POST /users/{email}/reset", func(w http.ResponseWriter, r *http.Request) {
+		token, err := srv.ResetUser(r.PathValue("email"))
+		if err != nil {
+			writeUserErr(w, err)
+			return
+		}
+		email, _ := relay.NormalizeEmail(r.PathValue("email"))
+		writeJSON(w, http.StatusOK, map[string]any{"email": email, "token": token, "sharedToken": srv.Stats().SharedToken})
+	})
+	mux.HandleFunc("DELETE /users/{email}", func(w http.ResponseWriter, r *http.Request) {
+		if err := srv.RemoveUser(r.PathValue("email")); err != nil {
+			writeUserErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sharedToken": srv.Stats().SharedToken})
+	})
 	hs := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go hs.Serve(ln)
 	log.Info("管理接口已监听", "socket", path)
@@ -80,6 +137,24 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(v)
+}
+
+func writeAdminErr(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, map[string]any{"code": code, "message": msg})
+}
+
+// writeUserErr 把用户表的错误转成应答。
+func writeUserErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, relay.ErrBadEmail):
+		writeAdminErr(w, http.StatusBadRequest, "BAD_REQUEST", err.Error())
+	case errors.Is(err, relay.ErrUserExists):
+		writeAdminErr(w, http.StatusConflict, "USER_EXISTS", err.Error())
+	case errors.Is(err, relay.ErrUserNotFound):
+		writeAdminErr(w, http.StatusNotFound, "NOT_FOUND", err.Error())
+	default:
+		writeAdminErr(w, http.StatusInternalServerError, "INTERNAL", err.Error())
+	}
 }
 
 // rotateToken 生成新令牌并写回 relay.toml。令牌来自环境变量时拒绝：写了文件也不生效。
@@ -109,6 +184,16 @@ func printHelp(w io.Writer) {
   webssh-relay status          版本、在线节点、隧道连接数、各来源地址的占用
   webssh-relay token show      查看令牌
   webssh-relay token rotate    更换令牌并写回 relay.toml，立即生效；已有的连接保留
+  webssh-relay user list       多人共用时的用户：邮箱、状态、在线节点数
+  webssh-relay user add <邮箱> [-note 备注]
+                               建一个用户并显示它的令牌（只显示这一次），交给这个账号
+                               填进 Agent 的“设置 → 节点与中继”
+  webssh-relay user disable|enable <邮箱>
+                               停用、重新启用；停用时断开这个用户的全部连接
+  webssh-relay user reset <邮箱>
+                               换一个令牌并断开这个用户的全部连接（令牌泄露时用）
+  webssh-relay user remove <邮箱>
+                               删除用户并断开他的全部连接
   webssh-relay config check    检查 relay.toml 和环境变量，列出生效的值和来源
   webssh-relay install         装成 systemd 系统服务并启动（Linux，要 root）。可以重复运行，
                                升级、改配置都是它：没写的参数不动已有的配置
@@ -121,7 +206,7 @@ func printHelp(w io.Writer) {
 install 的参数:
   -port <端口>                 只换监听端口，地址部分不变
   -listen <地址:端口>          每个配置项都有同名的参数（下划线写成短横线）：
-  -token  -max-connections  -max-connections-per-source  -idle-minutes
+  -token  -shared-token  -max-connections  -max-connections-per-source  -idle-minutes
   -trusted-proxy  -check-update  -update-mirrors  -update-proxy
   -vault-upstream  -vault-max-connections
   -config <文件>               把文件里的项合并进 relay.toml（格式相同）；参数优先于它
@@ -141,10 +226,24 @@ install 的参数:
 
 var errNotRunning = errors.New("Relay 没有在运行，或者它的管理接口不可用（看启动日志）")
 
+// errUsage 表示命令的写法不对。
+var errUsage = errors.New("命令的写法不对")
+
 type relayCLI struct {
 	dataDir string
 	asJSON  bool
+	note    string // user add 的 -note
 	out     io.Writer
+	// errOut 是写给人看的说明去的地方，nil 表示标准错误。
+	errOut io.Writer
+}
+
+func (c *relayCLI) hint(text string) {
+	w := c.errOut
+	if w == nil {
+		w = os.Stderr
+	}
+	_, _ = fmt.Fprintln(w, text)
 }
 
 func runCLI(name string, args []string) int {
@@ -157,6 +256,7 @@ func runCLI(name string, args []string) int {
 	fs.Usage = func() { printHelp(os.Stderr) }
 	fs.StringVar(&c.dataDir, "data", defaultDataDir(), "数据目录")
 	fs.BoolVar(&c.asJSON, "json", false, "输出 JSON")
+	fs.StringVar(&c.note, "note", "", "user add 的备注")
 	// 允许选项写在位置参数后面。
 	var pos []string
 	for {
@@ -184,13 +284,17 @@ func runCLI(name string, args []string) int {
 		err = c.tokenRotate()
 	case name == "config" && len(pos) == 1 && pos[0] == "check":
 		err = c.configCheck()
+	case name == "user":
+		err = c.userCmd(pos)
 	default:
-		printHelp(os.Stderr)
-		return exitFailed
+		err = errUsage
 	}
 	switch {
 	case err == nil:
 		return exitOK
+	case errors.Is(err, errUsage):
+		printHelp(os.Stderr)
+		return exitFailed
 	case errors.Is(err, errNotRunning):
 		fmt.Fprintln(os.Stderr, err)
 		return exitNotRunning
@@ -201,6 +305,11 @@ func runCLI(name string, args []string) int {
 
 // call 调用运行中的 Relay 的管理接口。
 func (c *relayCLI) call(method, path string, out any) error {
+	return c.send(method, path, nil, out)
+}
+
+// send 和 call 一样，另外带一个 JSON 请求体（in 为 nil 时不带）。
+func (c *relayCLI) send(method, path string, in, out any) error {
 	socket := socketPath(c.dataDir)
 	hc := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -208,7 +317,15 @@ func (c *relayCLI) call(method, path string, out any) error {
 			return d.DialContext(ctx, "unix", socket)
 		},
 	}}
-	req, err := http.NewRequest(method, "http://relay"+path, nil)
+	var body io.Reader
+	if in != nil {
+		raw, err := json.Marshal(in)
+		if err != nil {
+			return err
+		}
+		body = strings.NewReader(string(raw))
+	}
+	req, err := http.NewRequest(method, "http://relay"+path, body)
 	if err != nil {
 		return err
 	}
@@ -287,14 +404,20 @@ func (c *relayCLI) status() error {
 	default:
 		fmt.Fprintf(tw, "保险库中转\t没有开启\n")
 	}
+	_, _ = fmt.Fprintf(tw, "用户\t%d\n", st.Users)
+	if st.SharedToken {
+		_, _ = fmt.Fprintf(tw, "共享令牌\t接受\n")
+	} else {
+		_, _ = fmt.Fprintf(tw, "共享令牌\t不接受\n")
+	}
 	fmt.Fprintf(tw, "在线节点\t%d\n", len(st.Nodes))
 	tw.Flush()
 	if len(st.Nodes) > 0 {
 		fmt.Fprintln(c.out)
 		tw = clitable.New(c.out)
-		fmt.Fprintln(tw, "节点\t版本\t来源地址\t上线时间")
+		_, _ = fmt.Fprintln(tw, "节点\t用户\t版本\t来源地址\t上线时间")
 		for _, n := range st.Nodes {
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", n.ID, n.Version, n.IP, n.Since.Local().Format("2006-01-02 15:04:05"))
+			_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", n.ID, cmp(n.User, "共享令牌"), cmp(n.Version, "-"), n.IP, n.Since.Local().Format("2006-01-02 15:04:05"))
 		}
 		tw.Flush()
 	}
@@ -370,7 +493,7 @@ func (c *relayCLI) configCheck() error {
 		token = token[:4] + "…（共 " + fmt.Sprint(len(token)) + " 个字符）"
 	}
 	values := map[string]any{
-		"listen": s.Listen, "token": token, "max_connections": s.MaxConnections,
+		"listen": s.Listen, "token": token, "shared_token": s.SharedToken, "max_connections": s.MaxConnections,
 		"max_connections_per_source": s.MaxPerSource, "idle_minutes": s.IdleMinutes,
 		"trusted_proxy": s.TrustedProxy, "check_update": s.CheckUpdate,
 		"update_mirrors": strings.Join(s.UpdateMirrors, ","), "update_proxy": update.RedactProxy(s.UpdateProxy),
@@ -400,4 +523,107 @@ func (c *relayCLI) configCheck() error {
 		fmt.Fprintln(c.out, "\n配置没有问题")
 	}
 	return nil
+}
+
+// userCmd 是 user 子命令。它们都要 Relay 在运行：用户表由运行中的进程管，
+// 离线直接改文件会和它抢着写。
+func (c *relayCLI) userCmd(pos []string) error {
+	if len(pos) == 1 && pos[0] == "list" {
+		return c.userList()
+	}
+	if len(pos) != 2 {
+		return errUsage
+	}
+	email := pos[1]
+	path := "/users/" + url.PathEscape(email)
+	type tokenOut struct {
+		Email string `json:"email"`
+		Token string `json:"token"`
+		// 共享令牌是不是还接受。只在撤销类的操作上有意义，见 sharedCaveat。
+		SharedToken bool `json:"sharedToken,omitempty"`
+	}
+	// 共享令牌还接受的时候，撤销一个用户挡不住他换回共享令牌接着用。
+	const sharedCaveat = "注意：这个 Relay 还接受共享令牌，知道共享令牌的人仍然可以用它连接。" +
+		"要彻底挡住，先 webssh-relay token rotate 换掉共享令牌，全部账号迁移完后在 relay.toml 里写 shared_token = false"
+	showToken := func(out tokenOut, what string) error {
+		shared := out.SharedToken
+		out.SharedToken = false
+		if c.emit(out) {
+			return nil
+		}
+		_, _ = fmt.Fprintln(c.out, out.Token)
+		c.hint(what + "上面是 " + out.Email + " 的令牌，只显示这一次：交给这个账号，填进任意一台 Agent 的“设置 → 节点与中继”")
+		if shared {
+			c.hint(sharedCaveat)
+		}
+		return nil
+	}
+	var ok struct {
+		SharedToken bool `json:"sharedToken"`
+	}
+	done := func(text string) error {
+		if !c.emit(map[string]any{"ok": true}) {
+			c.hint(text)
+			if ok.SharedToken {
+				c.hint(sharedCaveat)
+			}
+		}
+		return nil
+	}
+	switch pos[0] {
+	case "add":
+		var out tokenOut
+		if err := c.send("POST", "/users", map[string]string{"email": email, "note": c.note}, &out); err != nil {
+			return err
+		}
+		return showToken(out, "用户已创建。")
+	case "reset":
+		var out tokenOut
+		if err := c.call("POST", path+"/reset", &out); err != nil {
+			return err
+		}
+		return showToken(out, "令牌已更换，这个用户原有的连接都已断开（和 token rotate 不同）。")
+	case "disable":
+		if err := c.call("POST", path+"/disable", &ok); err != nil {
+			return err
+		}
+		return done("已停用，这个用户的连接都已断开")
+	case "enable":
+		if err := c.call("POST", path+"/enable", &ok); err != nil {
+			return err
+		}
+		return done("已启用，令牌没有变")
+	case "remove":
+		if err := c.call("DELETE", path, &ok); err != nil {
+			return err
+		}
+		return done("已删除，这个用户的连接都已断开")
+	}
+	return errUsage
+}
+
+func (c *relayCLI) userList() error {
+	var out struct {
+		Users []relay.UserStat `json:"users"`
+	}
+	if err := c.call("GET", "/users", &out); err != nil {
+		return err
+	}
+	if c.emit(out) {
+		return nil
+	}
+	if len(out.Users) == 0 {
+		c.hint("还没有用户。用 webssh-relay user add <邮箱> 建一个")
+		return nil
+	}
+	tw := clitable.New(c.out)
+	_, _ = fmt.Fprintln(tw, "邮箱\t状态\t在线节点\t创建时间\t备注")
+	for _, u := range out.Users {
+		state := "启用"
+		if u.Disabled {
+			state = "停用"
+		}
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%d\t%s\t%s\n", u.Email, state, u.Nodes, u.Created.Local().Format("2006-01-02 15:04:05"), cmp(u.Note, "-"))
+	}
+	return tw.Flush()
 }

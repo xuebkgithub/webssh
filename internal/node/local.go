@@ -62,6 +62,8 @@ type Manager struct {
 	PeerForwards *tunnel.PeerForwards
 	// AgentPort 返回本机 Agent 界面的端口，见 tunnel.Exit.AgentPort。可为 nil。
 	AgentPort func() int
+	// User 返回本机配置的登录邮箱，随请求报给 Relay，见 tunnel.RelayConfig.User。可为 nil。
+	User func() string
 	// MaxProto 不为 0 时，本机作为出口应答的隧道协议版本不超过它，见 tunnel.Exit.MaxProto。
 	// 启动出口之前设置。测试用它模拟旧版本的节点。
 	MaxProto int
@@ -110,7 +112,16 @@ func (m *Manager) Local() *Local {
 		return nil
 	}
 	l := *m.local
+	l.Relay = m.relayWithUser(l.Relay)
 	return &l
+}
+
+// relayWithUser 给本机保存的 Relay 设置填上邮箱：邮箱不写进节点文件。
+func (m *Manager) relayWithUser(c tunnel.RelayConfig) tunnel.RelayConfig {
+	if m.User != nil {
+		c.User = m.User()
+	}
+	return c
 }
 
 // NodeID 返回本机的节点 ID，未登记时为空。
@@ -199,7 +210,7 @@ func (m *Manager) start() {
 		deny = append(deny, n)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	m.exit = &tunnel.Exit{NodeID: l.NodeID, Relay: l.Relay, HostKey: host, TunnelPub: pub, Deny: deny,
+	m.exit = &tunnel.Exit{NodeID: l.NodeID, Relay: m.relayWithUser(l.Relay), HostKey: host, TunnelPub: pub, Deny: deny,
 		Version: m.version, Log: m.log.With("component", "tunnel"), Busy: m.Busy, Proxy: m.Proxy, Shell: m.Shell, Peer: m.Peer, PeerForwards: m.PeerForwards, Retire: m.retire, AgentPort: m.AgentPort}
 	m.exit.MaxProto.Store(int32(m.MaxProto))
 	m.cancel = cancel

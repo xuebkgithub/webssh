@@ -53,7 +53,7 @@ func parseConfig(body, path string, s *settings, src map[string]string) error {
 
 // 值不带引号的配置项：开关和数字。其余的都是字符串。
 var (
-	boolKeys = map[string]bool{"trusted_proxy": true, "check_update": true}
+	boolKeys = map[string]bool{"trusted_proxy": true, "check_update": true, "shared_token": true}
 	intKeys  = map[string]bool{"max_connections": true, "max_connections_per_source": true, "idle_minutes": true, "vault_max_connections": true}
 )
 

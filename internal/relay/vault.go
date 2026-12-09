@@ -2,7 +2,6 @@ package relay
 
 import (
 	"context"
-	"crypto/subtle"
 	"fmt"
 	"io"
 	"net"
@@ -144,8 +143,17 @@ func (s *Server) handleVaultPipe(w http.ResponseWriter, r *http.Request) {
 	}
 	defer done()
 
+	// 先登记再拨上游：这期间用户被停用的，拨号也一并取消。
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	untrack, ok := s.track(principalOf(r), cancel)
+	if !ok {
+		stale(w)
+		return
+	}
+	defer untrack()
 	d := net.Dialer{Timeout: vaultDialTimeout, KeepAlive: 30 * time.Second}
-	up, err := d.DialContext(r.Context(), "tcp", s.vault.addr)
+	up, err := d.DialContext(ctx, "tcp", s.vault.addr)
 	if err != nil {
 		s.log.Warn("保险库中转：连不上上游", "upstream", s.vault.addr, "err", err)
 		writeErr(w, http.StatusBadGateway, "VAULT_UPSTREAM_DOWN", "Relay 连不上它配置的保险库上游")
@@ -159,8 +167,6 @@ func (s *Server) handleVaultPipe(w http.ResponseWriter, r *http.Request) {
 	defer c.CloseNow()
 	c.SetReadLimit(1 << 20)
 
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
 	var toUp, fromUp atomic.Int64
 	var last atomic.Int64
 	last.Store(time.Now().UnixNano())
@@ -233,17 +239,11 @@ func (s *Server) handleVaultPipe(w http.ResponseWriter, r *http.Request) {
 // vaultGuard 校验反向代理那组路径的令牌和协议版本。令牌在 X-WebSSH-Token 里。
 func (s *Server) vaultGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if subtle.ConstantTimeCompare([]byte(r.Header.Get(HeaderToken)), []byte(s.Token())) != 1 {
-			s.log.Warn("令牌错误", "ip", s.clientIP(r), "path", pathVaultHTTP)
-			writeErr(w, http.StatusUnauthorized, "UNAUTHORIZED", "令牌不正确")
+		p, ok := s.authenticate(w, r, r.Header.Get(HeaderToken), pathVaultHTTP)
+		if !ok || !checkProto(w, r) {
 			return
 		}
-		p, err := strconv.Atoi(r.Header.Get(HeaderProto))
-		if err != nil || p < MinProto || p > Proto {
-			writeErr(w, http.StatusUpgradeRequired, "PROTO_UNSUPPORTED", "协议版本不兼容")
-			return
-		}
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, p)))
 	})
 }
 
@@ -282,7 +282,7 @@ func (s *Server) vaultHTTPHandler() http.Handler {
 			pr.Out.Host = up.Host
 			// Relay 自己的请求头不带给上游；来源地址带上，不然所有 Agent 在 Vaultwarden
 			// 看来是同一个地址，共用一份登录限流。
-			for _, h := range []string{HeaderToken, HeaderProto, HeaderNode, "X-Forwarded-For", "X-Real-Ip", "Forwarded"} {
+			for _, h := range []string{HeaderToken, HeaderProto, HeaderNode, HeaderUser, "X-Forwarded-For", "X-Real-Ip", "Forwarded"} {
 				pr.Out.Header.Del(h)
 			}
 			src := s.sourceOf(pr.In)
@@ -318,6 +318,16 @@ func (s *Server) vaultHTTPHandler() http.Handler {
 			return
 		}
 		defer release()
+		// 和别的连接一样登记：用户被停用、删除或换了令牌时，在途的请求也取消。
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		untrack, ok := s.track(principalOf(r), cancel)
+		if !ok {
+			stale(w)
+			return
+		}
+		defer untrack()
+		r = r.WithContext(ctx)
 		r.Body = http.MaxBytesReader(w, r.Body, vaultBodyLimit)
 		start := time.Now()
 		cw := &countingWriter{ResponseWriter: w, status: http.StatusOK}

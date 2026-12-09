@@ -224,6 +224,9 @@ type RelayConfig struct {
 	URL     string            `json:"url"`
 	Token   string            `json:"token"`
 	Headers map[string]string `json:"headers,omitempty"` // 例如 Cloudflare Access 的服务令牌
+	// User 是本机配置的 Vaultwarden 登录邮箱，随每个请求报给 Relay（X-WebSSH-User）。
+	// 它不属于 Relay 设置本身，不写进保险库和本机文件：读出设置的地方各自填上。
+	User string `json:"-"`
 }
 
 // Configured 报告 Relay 是否已配置。
@@ -238,6 +241,9 @@ func (c RelayConfig) header(nodeID string) http.Header {
 	h.Set(relay.HeaderProto, strconv.Itoa(relay.Proto))
 	if nodeID != "" {
 		h.Set(relay.HeaderNode, nodeID)
+	}
+	if c.User != "" {
+		h.Set(relay.HeaderUser, relay.EncodeUser(c.User))
 	}
 	return h
 }

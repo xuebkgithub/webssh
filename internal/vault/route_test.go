@@ -3,6 +3,7 @@ package vault
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -319,5 +321,99 @@ func TestRouteFailures(t *testing.T) {
 	}
 	if got := describeOffline(err); got == "" {
 		t.Fatal("离线原因为空")
+	}
+}
+
+// 经 Relay 的两种走法都带上本机配置的邮箱（X-WebSSH-User）；没有邮箱时不带。
+func TestRouteSendsUser(t *testing.T) {
+	var mu sync.Mutex
+	seen := map[string][]string{}
+	record := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			seen[r.URL.Path] = r.Header.Values(relay.HeaderUser)
+			mu.Unlock()
+			next.ServeHTTP(w, r)
+		})
+	}
+	got := func(path string) []string {
+		mu.Lock()
+		defer mu.Unlock()
+		v, ok := seen[path]
+		if !ok {
+			t.Fatalf("没有见到 %s 的请求，见到的是 %v", path, seen)
+		}
+		return v
+	}
+	startRelay := func(upstream string) (RelayRoute, *relay.Server) {
+		s := relay.New(relay.Config{Token: relayTok, VaultUpstream: upstream}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		_, token, err := s.AddUser("alice@example.com", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		hs := httptest.NewServer(record(s.Handler()))
+		t.Cleanup(hs.Close)
+		return RelayRoute{URL: hs.URL, Token: token, User: "alice@example.com"}, s
+	}
+	want := relay.EncodeUser("alice@example.com")
+
+	// 反向代理。
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(relay.HeaderUser) != "" {
+			t.Error("X-WebSSH-User 被带给了上游")
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer up.Close()
+	rr, _ := startRelay(up.URL)
+	c, _ := routed(t, "http://127.0.0.1:"+closedPort(t), RouteRelay, rr)
+	c.route.hop.DialContext = (&net.Dialer{}).DialContext
+	if status, body, err := fetch(c, http.MethodGet, "/alive", nil); err != nil || status != 200 || body != "ok" {
+		t.Fatalf("反向代理: %d %q %v", status, body, err)
+	}
+	for _, p := range []string{"/v1/nodes", "/v1/vault/http/alive"} {
+		if v := got(p); len(v) != 1 || v[0] != want {
+			t.Errorf("%s 的 %s = %v", p, relay.HeaderUser, v)
+		}
+	}
+	// 令牌属于别的邮箱：Relay 的拒绝原样带回来。
+	wrong := rr
+	wrong.User = "bob@example.com"
+	c2, _ := routed(t, "http://127.0.0.1:"+closedPort(t), RouteRelay, wrong)
+	c2.route.hop.DialContext = (&net.Dialer{}).DialContext
+	var re *RelayError
+	if _, _, err := fetch(c2, http.MethodGet, "/alive", nil); !errors.As(err, &re) || re.Code != "USER_MISMATCH" || !strings.Contains(re.Message, "另一个邮箱") {
+		t.Fatalf("邮箱不一致: %v", err)
+	}
+	// 没有邮箱时不带。
+	bare := rr
+	bare.User = ""
+	c3, _ := routed(t, "http://127.0.0.1:"+closedPort(t), RouteRelay, bare)
+	c3.route.hop.DialContext = (&net.Dialer{}).DialContext
+	if _, _, err := fetch(c3, http.MethodGet, "/alive", nil); err != nil {
+		t.Fatal(err)
+	}
+	if v := got("/v1/vault/http/alive"); len(v) != 0 {
+		t.Errorf("没有邮箱时不该带 %s: %v", relay.HeaderUser, v)
+	}
+
+	// 盲管道。
+	srv := tlsOn(t, "127.0.0.1:0", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("tls")) }))
+	u, _ := url.Parse(srv.URL)
+	prr, _ := startRelay("tcp://" + u.Host)
+	pc, _ := routed(t, "https://example.com:"+closedPort(t), RouteRelay, prr)
+	trust(pc, srv)
+	pc.route.hop.DialContext = (&net.Dialer{}).DialContext
+	if status, body, err := fetch(pc, http.MethodGet, "/alive", nil); err != nil || status != 200 || body != "tls" {
+		t.Fatalf("盲管道: %d %q %v", status, body, err)
+	}
+	if v := got("/v1/vault/pipe"); len(v) != 1 || v[0] != want {
+		t.Errorf("/v1/vault/pipe 的 %s = %v", relay.HeaderUser, v)
+	}
+
+	// 邮箱不随 Relay 设置落盘。
+	raw, _ := json.Marshal(rr)
+	if strings.Contains(string(raw), "alice") {
+		t.Errorf("RelayRoute 序列化后带上了邮箱: %s", raw)
 	}
 }

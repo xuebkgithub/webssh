@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"log/slog"
@@ -31,6 +32,9 @@ const (
 	// HeaderError 出现在 Relay 自己答的错误上，值是错误码。经它中转保险库时，Agent 靠这个头
 	// 分清"Relay 答的 401"和"Vaultwarden 答的 401"。
 	HeaderError = "X-WebSSH-Relay-Error"
+	// HeaderUser 是 Agent 自报的邮箱（base64url，不带填充）。Relay 不靠它认人：用户由令牌
+	// 确定，这个头只用来发现"令牌填到了别的账号上"。
+	HeaderUser = "X-WebSSH-User"
 
 	pingInterval = 25 * time.Second
 	pingTimeout  = 50 * time.Second // 加上间隔共 75 秒无响应视为断开
@@ -48,9 +52,13 @@ type Config struct {
 	VaultUpstream string
 	// VaultMaxConnections 是中转的并发上限，和隧道的上限分开算。
 	VaultMaxConnections int
+	// Users 是用户表，nil 表示一张只在内存里的空表。
+	Users *Users
+	// SharedTokenOff 为真时不再接受共享令牌（Token），只认用户表里的令牌。
+	SharedTokenOff bool
 }
 
-// Server 的状态全部在内存里。
+// Server 的状态除了用户表都在内存里。
 type Server struct {
 	Version string
 	// Latest 返回查到的最新版本（没有或没查过返回空）。
@@ -61,8 +69,10 @@ type Server struct {
 	// token 是当前生效的令牌，可以在运行中更换（SetToken）。
 	token   atomic.Pointer[string]
 	started time.Time
+	users   *Users
 
-	mu      sync.Mutex
+	mu sync.Mutex
+	// nodes 的键是 nodeKey(范围, 节点 ID)：不同用户的同 ID 节点互不相干。
 	nodes   map[string]*node
 	waiting map[string]*pairing
 	active  atomic.Int32
@@ -71,9 +81,32 @@ type Server struct {
 	// vault 是保险库中转的上游，nil 表示不提供。
 	vault       *vaultUpstream
 	vaultActive atomic.Int32
+	// conns 登记每个范围现有的连接，停用、删除用户或重置令牌时靠它全部断开。
+	// epoch 在每次这样断开时加一，见 track。两者由 mu 保护。
+	// epoch 里的项不删：用户删除后重建同一个邮箱时，删除之前通过认证的请求要靠它认出来。
+	// 它只随管理操作增长。
+	conns   map[string]map[uint64]context.CancelFunc
+	epoch   map[string]uint64
+	connSeq uint64
 }
 
+// principal 是通过认证的请求属于谁。scope 是用户的邮箱，用共享令牌的是空串。
+type principal struct {
+	scope string
+	epoch uint64
+}
+
+type principalKey struct{}
+
+func principalOf(r *http.Request) principal {
+	p, _ := r.Context().Value(principalKey{}).(principal)
+	return p
+}
+
+func nodeKey(scope, id string) string { return scope + "\x00" + id }
+
 type node struct {
+	scope   string
 	id      string
 	conn    *websocket.Conn
 	cancel  context.CancelFunc
@@ -83,6 +116,7 @@ type node struct {
 }
 
 type pairing struct {
+	scope  string
 	nodeID string
 	ready  chan *websocket.Conn // 出口节点拨入的数据连接
 	done   chan struct{}        // 转发结束
@@ -102,7 +136,11 @@ func New(cfg Config, log *slog.Logger) *Server {
 	if cfg.VaultMaxConnections <= 0 {
 		cfg.VaultMaxConnections = 16
 	}
-	s := &Server{cfg: cfg, log: log, nodes: map[string]*node{}, waiting: map[string]*pairing{}, started: time.Now()}
+	s := &Server{cfg: cfg, log: log, nodes: map[string]*node{}, waiting: map[string]*pairing{}, started: time.Now(),
+		users: cfg.Users, conns: map[string]map[uint64]context.CancelFunc{}, epoch: map[string]uint64{}}
+	if s.users == nil {
+		s.users, _ = LoadUsers("")
+	}
 	s.token.Store(&cfg.Token)
 	// 写法不对的上游在启动前就该被入口程序拦下；到了这里还不对，就当没有配置。
 	if up, err := parseVaultUpstream(cfg.VaultUpstream); err != nil {
@@ -128,6 +166,8 @@ type NodeStat struct {
 	Since   time.Time `json:"since"`
 	Version string    `json:"version,omitempty"`
 	IP      string    `json:"ip"`
+	// User 是节点所属用户的邮箱，用共享令牌的是空串。
+	User string `json:"user"`
 }
 
 // Stats 是 Relay 此刻的运行情况，供管理命令查看。
@@ -144,18 +184,27 @@ type Stats struct {
 	Vault               string `json:"vault"`
 	VaultConnections    int    `json:"vaultConnections"`
 	VaultMaxConnections int    `json:"vaultMaxConnections"`
+	// Users 是用户表里的用户数，SharedToken 是共享令牌还接不接受。
+	Users       int  `json:"users"`
+	SharedToken bool `json:"sharedToken"`
 }
 
 // Stats 返回此刻的运行情况。
 func (s *Server) Stats() Stats {
 	st := Stats{Version: s.Version, Latest: s.latest(), Started: s.started, Nodes: []NodeStat{},
-		MaxConnections: s.cfg.MaxConnections, MaxPerSource: s.cfg.MaxPerSource, Sources: map[string]int{}}
+		MaxConnections: s.cfg.MaxConnections, MaxPerSource: s.cfg.MaxPerSource, Sources: map[string]int{},
+		Users: s.users.Len(), SharedToken: !s.cfg.SharedTokenOff}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, n := range s.nodes {
-		st.Nodes = append(st.Nodes, NodeStat{ID: n.id, Since: n.since, Version: n.version, IP: n.ip})
+		st.Nodes = append(st.Nodes, NodeStat{ID: n.id, Since: n.since, Version: n.version, IP: n.ip, User: n.scope})
 	}
-	sort.Slice(st.Nodes, func(i, j int) bool { return st.Nodes[i].ID < st.Nodes[j].ID })
+	sort.Slice(st.Nodes, func(i, j int) bool {
+		if st.Nodes[i].ID != st.Nodes[j].ID {
+			return st.Nodes[i].ID < st.Nodes[j].ID
+		}
+		return st.Nodes[i].User < st.Nodes[j].User
+	})
 	for src, c := range s.perSource {
 		st.Sources[src] = c
 	}
@@ -206,35 +255,233 @@ func writeErr(w http.ResponseWriter, status int, code, msg string) {
 	json.NewEncoder(w).Encode(map[string]any{"code": code, "message": msg, "proto": Proto, "minProto": MinProto})
 }
 
-// guard 校验令牌和协议版本。令牌只从请求头读取，不放 URL。
+// authenticate 按令牌确定请求属于谁。通不过时已经回了错误，返回 false。
+//
+// 先查用户表，再比共享令牌。
+//
+// where 是写进日志的路径。反向代理那组路径是前缀匹配，剩下的部分由对方决定，
+// 调用的人给固定的前缀，不把对方给的路径原样记下来。
+func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, token, where string) (principal, bool) {
+	if email, _, ok := s.users.lookup(token); ok {
+		// 第一次查表只为知道是哪个用户。记下他的 epoch 之后再查一次，以这一次为准：
+		// 这样凭旧状态通过的请求，到 track 登记时一定能发现用户在这期间被停用、
+		// 删除或换过令牌（那些操作都是先改表、再给 epoch 加一）。
+		p := principal{scope: email, epoch: s.epochOf(email)}
+		again, disabled, ok := s.users.lookup(token)
+		if !ok || again != email {
+			s.log.Warn("令牌错误", "ip", s.clientIP(r), "path", where)
+			writeErr(w, http.StatusUnauthorized, "UNAUTHORIZED", "令牌不正确")
+			return principal{}, false
+		}
+		if disabled {
+			s.log.Warn("停用的用户被拒绝", "user", email, "ip", s.clientIP(r), "path", where)
+			writeErr(w, http.StatusForbidden, "USER_DISABLED", "这个 Relay 用户已被停用，请联系 Relay 的管理员")
+			return principal{}, false
+		}
+		if raw := r.Header.Get(HeaderUser); raw != "" && !userHeaderMatches(raw, email) {
+			s.log.Warn("请求自报的邮箱和令牌的不一致", "user", email, "ip", s.clientIP(r), "path", where)
+			writeErr(w, http.StatusForbidden, "USER_MISMATCH", "这个 Relay 令牌属于另一个邮箱，请换成发给本账号的令牌")
+			return principal{}, false
+		}
+		return p, true
+	}
+	if subtle.ConstantTimeCompare([]byte(token), []byte(s.Token())) == 1 {
+		if s.cfg.SharedTokenOff {
+			s.log.Warn("共享令牌已停用，请求被拒绝", "ip", s.clientIP(r), "path", where)
+			writeErr(w, http.StatusUnauthorized, "SHARED_TOKEN_DISABLED", "这个 Relay 不再接受共享令牌，请向 Relay 的管理员要一个发给本账号的令牌")
+			return principal{}, false
+		}
+		return principal{}, true
+	}
+	s.log.Warn("令牌错误", "ip", s.clientIP(r), "path", where)
+	writeErr(w, http.StatusUnauthorized, "UNAUTHORIZED", "令牌不正确")
+	return principal{}, false
+}
+
+func (s *Server) epochOf(scope string) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.epoch[scope]
+}
+
+// userHeaderMatches 报告请求头里自报的邮箱是不是 email。解不出也算不一致。
+func userHeaderMatches(raw, email string) bool {
+	if len(raw) > 512 {
+		return false
+	}
+	b, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return false
+	}
+	got, err := NormalizeEmail(string(b))
+	return err == nil && got == email
+}
+
+// EncodeUser 是 HeaderUser 的值：邮箱的 base64url，不带填充。
+func EncodeUser(email string) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(email))
+}
+
+func checkProto(w http.ResponseWriter, r *http.Request) bool {
+	p, err := strconv.Atoi(r.Header.Get(HeaderProto))
+	if err != nil || p < MinProto || p > Proto {
+		who := "Agent"
+		if err == nil && p > Proto {
+			who = "Relay"
+		}
+		writeErr(w, http.StatusUpgradeRequired, "PROTO_UNSUPPORTED", "协议版本不兼容，请先更新 "+who)
+		return false
+	}
+	return true
+}
+
+// guard 校验令牌和协议版本，并把请求属于谁放进它的 context。令牌只从请求头读取，不放 URL。
 func (s *Server) guard(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if !ok || subtle.ConstantTimeCompare([]byte(tok), []byte(s.Token())) != 1 {
+		if !ok {
 			s.log.Warn("令牌错误", "ip", s.clientIP(r), "path", r.URL.Path)
 			writeErr(w, http.StatusUnauthorized, "UNAUTHORIZED", "令牌不正确")
 			return
 		}
-		p, err := strconv.Atoi(r.Header.Get(HeaderProto))
-		if err != nil || p < MinProto || p > Proto {
-			who := "Agent"
-			if err == nil && p > Proto {
-				who = "Relay"
-			}
-			writeErr(w, http.StatusUpgradeRequired, "PROTO_UNSUPPORTED", "协议版本不兼容，请先更新 "+who)
+		// 这里的路径都是整条匹配的固定路径。
+		p, ok := s.authenticate(w, r, tok, r.URL.Path)
+		if !ok || !checkProto(w, r) {
 			return
 		}
-		next(w, r)
+		next(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, p)))
 	}
 }
 
+// track 登记一条属于 p 的连接，返回注销它的函数。p 通过认证之后用户被停用、删除或
+// 换过令牌的，不登记，返回 false：这条连接不该建立。
+func (s *Server) track(p principal, cancel context.CancelFunc) (untrack func(), ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.epoch[p.scope] != p.epoch {
+		return nil, false
+	}
+	s.connSeq++
+	id := s.connSeq
+	if s.conns[p.scope] == nil {
+		s.conns[p.scope] = map[uint64]context.CancelFunc{}
+	}
+	s.conns[p.scope][id] = cancel
+	return func() {
+		s.mu.Lock()
+		delete(s.conns[p.scope], id)
+		if len(s.conns[p.scope]) == 0 {
+			delete(s.conns, p.scope)
+		}
+		s.mu.Unlock()
+	}, true
+}
+
+// kick 断开一个范围现有的全部连接。要在改完用户表之后调用：被断开的连接重连时
+// 已经过不了认证。取消函数在放开锁之后调用。
+func (s *Server) kick(scope string) int {
+	s.mu.Lock()
+	s.epoch[scope]++
+	cancels := make([]context.CancelFunc, 0, len(s.conns[scope]))
+	for _, c := range s.conns[scope] {
+		cancels = append(cancels, c)
+	}
+	s.mu.Unlock()
+	for _, c := range cancels {
+		c()
+	}
+	return len(cancels)
+}
+
+// stale 回给认证之后用户状态变了的请求。
+func stale(w http.ResponseWriter) {
+	writeErr(w, http.StatusUnauthorized, "UNAUTHORIZED", "令牌刚刚失效，请重试")
+}
+
+// UserStat 是用户表里的一项加上它此刻在线的节点数。
+type UserStat struct {
+	User
+	Nodes int `json:"nodes"`
+}
+
+// ListUsers 返回全部用户，按邮箱排序。
+func (s *Server) ListUsers() []UserStat {
+	users := s.users.List()
+	out := make([]UserStat, len(users))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	count := map[string]int{}
+	for _, n := range s.nodes {
+		count[n.scope]++
+	}
+	for i, u := range users {
+		out[i] = UserStat{User: u, Nodes: count[u.Email]}
+	}
+	return out
+}
+
+// AddUser 创建用户，返回它的令牌。令牌只在这里给出这一次。
+func (s *Server) AddUser(email, note string) (User, string, error) {
+	u, token, err := s.users.Add(email, note)
+	if err != nil {
+		return User{}, "", err
+	}
+	s.log.Info("用户表变更", "action", "add", "user", u.Email)
+	return u, token, nil
+}
+
+// DisableUser 停用用户并断开他的全部连接。
+func (s *Server) DisableUser(email string) error {
+	if err := s.users.SetDisabled(email, true); err != nil {
+		return err
+	}
+	email, _ = NormalizeEmail(email)
+	s.log.Info("用户表变更", "action", "disable", "user", email, "closed", s.kick(email))
+	return nil
+}
+
+// EnableUser 重新启用用户，令牌不变。
+func (s *Server) EnableUser(email string) error {
+	if err := s.users.SetDisabled(email, false); err != nil {
+		return err
+	}
+	email, _ = NormalizeEmail(email)
+	s.log.Info("用户表变更", "action", "enable", "user", email)
+	return nil
+}
+
+// ResetUser 给用户换一个令牌并断开他的全部连接。
+func (s *Server) ResetUser(email string) (string, error) {
+	token, err := s.users.Reset(email)
+	if err != nil {
+		return "", err
+	}
+	email, _ = NormalizeEmail(email)
+	s.log.Info("用户表变更", "action", "reset", "user", email, "closed", s.kick(email))
+	return token, nil
+}
+
+// RemoveUser 删除用户并断开他的全部连接。
+func (s *Server) RemoveUser(email string) error {
+	if err := s.users.Remove(email); err != nil {
+		return err
+	}
+	email, _ = NormalizeEmail(email)
+	s.log.Info("用户表变更", "action", "remove", "user", email, "closed", s.kick(email))
+	return nil
+}
+
 func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
+	scope := principalOf(r).scope
 	s.mu.Lock()
 	online := make([]map[string]any, 0, len(s.nodes))
 	for _, n := range s.nodes {
-		online = append(online, map[string]any{"id": n.id, "since": n.since, "version": n.version})
+		if n.scope == scope {
+			online = append(online, map[string]any{"id": n.id, "since": n.since, "version": n.version})
+		}
 	}
 	s.mu.Unlock()
+	sort.Slice(online, func(i, j int) bool { return online[i]["id"].(string) < online[j]["id"].(string) })
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	json.NewEncoder(w).Encode(map[string]any{"version": s.Version, "latest": s.latest(), "proto": Proto, "nodes": online, "vault": s.VaultMode()})
 }
@@ -278,30 +525,38 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "BAD_REQUEST", "节点 ID 无效")
 		return
 	}
+	who := principalOf(r)
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	untrack, ok := s.track(who, cancel)
+	if !ok {
+		stale(w)
+		return
+	}
+	defer untrack()
 	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true, CompressionMode: websocket.CompressionDisabled})
 	if err != nil {
 		return
 	}
 	defer c.CloseNow()
 	c.SetReadLimit(4096)
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
 
-	n := &node{id: id, conn: c, cancel: cancel, since: time.Now(), ip: s.clientIP(r)}
+	key := nodeKey(who.scope, id)
+	n := &node{scope: who.scope, id: id, conn: c, cancel: cancel, since: time.Now(), ip: s.clientIP(r)}
 	s.mu.Lock()
-	if old := s.nodes[id]; old != nil {
-		old.cancel() // 同一节点重复上线，新连接顶替旧连接
+	if old := s.nodes[key]; old != nil {
+		old.cancel() // 同一个用户的同一节点重复上线，新连接顶替旧连接
 	}
-	s.nodes[id] = n
+	s.nodes[key] = n
 	s.mu.Unlock()
-	s.log.Info("节点上线", "node", id, "ip", s.clientIP(r))
+	s.log.Info("节点上线", "node", id, "user", who.scope, "ip", s.clientIP(r))
 	defer func() {
 		s.mu.Lock()
-		if s.nodes[id] == n {
-			delete(s.nodes, id)
+		if s.nodes[key] == n {
+			delete(s.nodes, key)
 		}
 		s.mu.Unlock()
-		s.log.Info("节点下线", "node", id)
+		s.log.Info("节点下线", "node", id, "user", who.scope)
 	}()
 
 	hello, _ := json.Marshal(map[string]any{"t": "hello", "proto": Proto, "version": s.Version, "latest": s.latest()})
@@ -329,7 +584,7 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 			s.mu.Unlock()
 		case "reject":
 			s.mu.Lock()
-			if p := s.waiting[m.Conn]; p != nil && p.nodeID == id {
+			if p := s.waiting[m.Conn]; p != nil && p.nodeID == id && p.scope == who.scope {
 				delete(s.waiting, m.Conn)
 				close(p.ready)
 			}
@@ -371,8 +626,10 @@ func (s *Server) acquireSource(w http.ResponseWriter, r *http.Request) (release 
 // handleConnect 由发起端调用：通知目标节点拨入，然后把两条连接对接。
 func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	nodeID := r.URL.Query().Get("node")
+	who := principalOf(r)
+	// 只在自己的节点里找：别人的节点和不在线的节点答得一样。
 	s.mu.Lock()
-	n := s.nodes[nodeID]
+	n := s.nodes[nodeKey(who.scope, nodeID)]
 	s.mu.Unlock()
 	if n == nil {
 		writeErr(w, http.StatusNotFound, "NODE_OFFLINE", "出口节点不在线")
@@ -389,6 +646,14 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	untrack, ok := s.track(who, cancel)
+	if !ok {
+		stale(w)
+		return
+	}
+	defer untrack()
 
 	a, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true, CompressionMode: websocket.CompressionDisabled})
 	if err != nil {
@@ -399,7 +664,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	idb := make([]byte, 16)
 	rand.Read(idb)
 	connID := hex.EncodeToString(idb)
-	p := &pairing{nodeID: nodeID, ready: make(chan *websocket.Conn, 1), done: make(chan struct{})}
+	p := &pairing{scope: who.scope, nodeID: nodeID, ready: make(chan *websocket.Conn, 1), done: make(chan struct{})}
 	s.mu.Lock()
 	s.waiting[connID] = p
 	s.mu.Unlock()
@@ -411,7 +676,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	msg, _ := json.Marshal(map[string]any{"t": "incoming", "conn": connID})
-	wctx, wc := context.WithTimeout(r.Context(), 5*time.Second)
+	wctx, wc := context.WithTimeout(ctx, 5*time.Second)
 	err = n.conn.Write(wctx, websocket.MessageText, msg)
 	wc()
 	if err != nil {
@@ -422,33 +687,46 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	select {
 	case b = <-p.ready:
 	case <-time.After(pairTimeout):
-	case <-r.Context().Done():
+	case <-ctx.Done():
 		return
 	}
 	if b == nil {
 		a.Close(websocket.StatusCode(4408), "NODE_NO_ANSWER")
 		return
 	}
-	s.log.Info("连接已对接", "node", nodeID, "ip", s.clientIP(r))
+	s.log.Info("连接已对接", "node", nodeID, "user", who.scope, "ip", s.clientIP(r))
 	start := time.Now()
-	up, down := s.pipe(r.Context(), a, b)
-	s.log.Info("连接结束", "node", nodeID, "seconds", int(time.Since(start).Seconds()), "bytes_to_node", up, "bytes_from_node", down)
+	up, down := s.pipe(ctx, a, b)
+	s.log.Info("连接结束", "node", nodeID, "user", who.scope, "seconds", int(time.Since(start).Seconds()), "bytes_to_node", up, "bytes_from_node", down)
 }
 
 // handleAccept 由出口节点调用，带上通知里的连接 ID。
 func (s *Server) handleAccept(w http.ResponseWriter, r *http.Request) {
 	connID := r.URL.Query().Get("conn")
+	who := principalOf(r)
+	// 配对只交给发起它的那个用户的那个节点。别人问到的，配对留着等真正的节点来拨。
 	s.mu.Lock()
 	p := s.waiting[connID]
-	if p != nil && p.nodeID != r.Header.Get(HeaderNode) {
+	if p != nil && (p.nodeID != r.Header.Get(HeaderNode) || p.scope != who.scope) {
 		p = nil
 	}
-	delete(s.waiting, connID)
+	if p != nil {
+		delete(s.waiting, connID)
+	}
 	s.mu.Unlock()
 	if p == nil {
 		writeErr(w, http.StatusNotFound, "CONN_GONE", "连接不存在或已超时")
 		return
 	}
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	untrack, ok := s.track(who, cancel)
+	if !ok {
+		close(p.ready)
+		stale(w)
+		return
+	}
+	defer untrack()
 	b, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true, CompressionMode: websocket.CompressionDisabled})
 	if err != nil {
 		close(p.ready)
@@ -458,7 +736,7 @@ func (s *Server) handleAccept(w http.ResponseWriter, r *http.Request) {
 	// 这条连接由 handleConnect 那边转发，这里等到转发结束再返回。
 	select {
 	case <-p.done:
-	case <-r.Context().Done():
+	case <-ctx.Done():
 	}
 	b.CloseNow()
 }

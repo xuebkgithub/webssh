@@ -60,7 +60,9 @@ func (s *Server) loadVaultRelay() {
 func (s *Server) vaultRelay() (vault.RelayRoute, bool) {
 	s.vroute.mu.RLock()
 	defer s.vroute.mu.RUnlock()
-	return s.vroute.relay, s.vroute.relay.Configured()
+	rr := s.vroute.relay
+	rr.User = s.cfg.Get().Email
+	return rr, rr.Configured()
 }
 
 // vaultRouteMode 返回线路的设置，没写的按自动。

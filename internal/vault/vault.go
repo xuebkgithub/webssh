@@ -138,6 +138,9 @@ type Status struct {
 }
 
 // Status 返回当前状态。
+// Email 返回这个保险库的登录邮箱（小写）。
+func (v *Vault) Email() string { return v.cfg.Email }
+
 func (v *Vault) Status() Status {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
