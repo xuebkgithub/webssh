@@ -491,8 +491,11 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) error
 	}
 	if before.LocalShell && !after.LocalShell {
 		// 关掉开关：已经开着的本机终端一并结束。
+		// 其他 Agent 打开的不在此列：它们归"允许其他 Agent 打开本机终端"管，和这个开关无关。
+		// 这个开关关掉之后，本机的浏览器看不到它们，也不能再附着；此刻已经附着着的数据流
+		// 没有被断开。
 		for _, info := range s.sessions.List() {
-			if info.Path == pathLocal {
+			if info.Path == pathLocal && info.Opener == "" {
 				s.sessions.Close(info.ID)
 			}
 		}

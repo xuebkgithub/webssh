@@ -305,7 +305,7 @@ func TestPeerSessions(t *testing.T) {
 		List: func(from string) ([]byte, error) {
 			return json.Marshal([]map[string]string{{"id": "s1", "from": from}})
 		},
-		End: func(id, from string) error {
+		End: func(id, from string, _ bool) error {
 			if id != "s1" {
 				return ErrSessionGone
 			}

@@ -180,7 +180,7 @@ func (s *Server) handleInternalSession(w http.ResponseWriter, r *http.Request) {
 			created = time.Now()
 		}
 		sess := s.sessions.AddWithID(id, created, link, *hello.Meta)
-		if hello.Meta.Kind == kindPeer {
+		if hello.Meta.Peer != "" {
 			// 接入着另一台 Agent 上的会话：本机在对方那里的角色由会话进程随后再说一遍。
 			sess.SetUpstream(session.ControlState{})
 		}

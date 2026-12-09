@@ -34,8 +34,10 @@ import (
 //	5  增加 udp@webssh 通道（替对方转发 UDP 数据报），caps@webssh 的应答里多一项 udp
 //	6  增加 attach@webssh 通道（接入对端正在运行的终端会话）、sessions@webssh 和
 //	   endsession@webssh 请求（列出、结束对端的会话），caps@webssh 的应答里多一项 sessions
+//	7  增加 openshell@webssh 请求（让对端新建一个本机终端会话，随后用 attach@webssh 接入它）；
+//	   endsession@webssh 的内容多一项 IfUnused
 const (
-	ProtoVersion = 6
+	ProtoVersion = 7
 	MinProto     = 1
 )
 
@@ -60,6 +62,10 @@ const (
 	sessionsDisabled = "PEER_SESSIONS_DISABLED"
 	sessionGone      = "SESSION_GONE"
 	sessionNotReady  = "SESSION_NOT_READY"
+
+	// 版本 7：让对端新建一个本机终端会话。
+	openShellRequest     = "openshell@webssh"
+	openShellUnsupported = "OPENSHELL_UNSUPPORTED"
 )
 
 // AttachRequest 是接入对端一个终端会话的请求。
@@ -88,6 +94,29 @@ type sessionsQuery struct {
 	From string
 }
 
+// endQuery 是版本 7 起 endsession@webssh 请求的内容。ssh 的编码不允许多出字段，所以它和
+// sessionsQuery 是两种格式，按隧道协商下来的版本选用。
+type endQuery struct {
+	ID   string
+	From string
+	// IfUnused 为真时，只在这个会话除请求方之外没有别的连接附着时才结束它。
+	IfUnused bool
+}
+
+// openShellQuery 是 openshell@webssh 请求的内容。
+type openShellQuery struct {
+	Cols uint32
+	Rows uint32
+	From string
+}
+
+// openShellReply 是它的应答（JSON）。Error 是 SHELL_DISABLED、OPENSHELL_UNSUPPORTED，
+// 或者打不开终端的原因。
+type openShellReply struct {
+	Error string `json:"error,omitempty"`
+	ID    string `json:"id,omitempty"`
+}
+
 // sessionsReply 是这两个请求的应答（JSON）。
 type sessionsReply struct {
 	Error    string          `json:"error,omitempty"`
@@ -100,13 +129,22 @@ type PeerSessions struct {
 	Allowed func() bool
 	// List 返回本机对其他 Agent 可见的会话，JSON 数组。
 	List func(from string) ([]byte, error)
-	// End 结束一个会话。会话不存在或不可见时返回 ErrSessionGone。
-	End func(id, from string) error
+	// End 结束一个会话。会话不存在或不可见时返回 ErrSessionGone。ifUnused 为真时，只在它除
+	// 请求方之外没有别的连接附着时才结束，否则什么都不做并返回 nil。
+	End func(id, from string, ifUnused bool) error
 	// Attach 准备接入一个会话。成功时返回 serve，通道接受之后在上面调用，由它负责到通道关闭。
 	// 会话不存在或不可见时返回 ErrSessionGone；其余错误（例如 ErrSessionNotReady）对方会重试。
 	Attach func(req AttachRequest) (serve func(net.Conn), err error)
 	// Denied 在因为没有允许而拒绝一个请求时调用：what 是 list、end 或 attach。可为 nil。
 	Denied func(what, id, from string)
+	// Open 新建一个本机终端会话，返回它的 ID（版本 7 的 openshell@webssh）。受 Exit.Shell 限制，
+	// 不受 Allowed 限制。为 nil 时对方按不支持处理，退回 shell@webssh。
+	Open func(cols, rows int, from string) (id string, err error)
+	// Opened 报告会话 id 是不是自报为 from 的那台 Agent 用 Open 打开的。是的话，Allowed 为假时
+	// 它对这个会话的接入和结束仍然放行（只要 Exit.Shell 允许）。ready 为假表示现在说不准
+	// （主进程刚重启，会话还在接回来；或者正在退出）：这时不能答"没有允许"，对方会当作
+	// 不必再试，要让它过一会儿再来。可为 nil。
+	Opened func(id, from string) (opened, ready bool)
 }
 
 // Caps 是出口节点当前允许的可选功能。
@@ -153,6 +191,8 @@ var (
 	ErrShellDisabled = errors.New("tunnel: 对端没有允许其他 Agent 打开终端")
 	// ErrShellUnsupported 表示对端的版本还不支持远程终端。
 	ErrShellUnsupported = errors.New("tunnel: 对端的 Agent 版本不支持远程终端")
+	// ErrOpenShellUnsupported 表示对端的版本还不支持 openshell@webssh。调用方退回 DialShell。
+	ErrOpenShellUnsupported = errors.New("tunnel: 对端的 Agent 版本不支持在它那边新建终端会话")
 	// ErrFilesUnsupported 表示对端的版本还不支持访问它的磁盘。
 	ErrFilesUnsupported = errors.New("tunnel: 对端的 Agent 版本不支持访问它的文件")
 	// ErrSessionsUnsupported 表示对端的版本还不支持查看和接入它的会话。

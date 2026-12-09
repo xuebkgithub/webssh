@@ -368,10 +368,13 @@ export interface SessionInfo {
   exited: boolean
   exitCode: number
   exitError?: string
-  // 只有 kind 为 peer 的会话有：它接入的是另一台 Agent（path）上的哪个会话。
+  // kind 为 peer 的会话都有，kind 为 remote 的在对方版本够新时也有：它接入的是另一台 Agent（path）上的哪个会话。
   peer?: string
   // 会话当前有没有控制端（终端会话同一时刻至多一个连接能输入）。
   controlled?: boolean
+  // 只有另一台 Agent 经隧道打开的本机终端有：opener 是那台 Agent 自报的标识，openerName 是它的名称。
+  opener?: string
+  openerName?: string
 }
 
 // 目录里的一项。mode 是权限位（例如 0o644），mtime 是毫秒。

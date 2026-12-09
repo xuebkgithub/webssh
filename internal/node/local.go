@@ -60,6 +60,9 @@ type Manager struct {
 	Peer *tunnel.PeerSessions
 	// AgentPort 返回本机 Agent 界面的端口，见 tunnel.Exit.AgentPort。可为 nil。
 	AgentPort func() int
+	// MaxProto 不为 0 时，本机作为出口应答的隧道协议版本不超过它，见 tunnel.Exit.MaxProto。
+	// 启动出口之前设置。测试用它模拟旧版本的节点。
+	MaxProto int
 
 	mu      sync.Mutex
 	started bool
@@ -196,6 +199,7 @@ func (m *Manager) start() {
 	ctx, cancel := context.WithCancel(context.Background())
 	m.exit = &tunnel.Exit{NodeID: l.NodeID, Relay: l.Relay, HostKey: host, TunnelPub: pub, Deny: deny,
 		Version: m.version, Log: m.log.With("component", "tunnel"), Busy: m.Busy, Proxy: m.Proxy, Shell: m.Shell, Peer: m.Peer, Retire: m.retire, AgentPort: m.AgentPort}
+	m.exit.MaxProto.Store(int32(m.MaxProto))
 	m.cancel = cancel
 	if l.Mode() == TransportRelay {
 		go m.exit.Run(ctx)

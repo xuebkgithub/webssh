@@ -38,6 +38,8 @@ type Exit struct {
 	Shell func() bool
 	// Peer 提供"其他 Agent 列出、接入、结束本机的终端会话"。为 nil 表示不提供。
 	Peer *PeerSessions
+	// MaxProto 不为 0 时，本节点应答的协议版本不超过它。测试用它模拟旧版本的节点。
+	MaxProto atomic.Int32
 	// Retire 在通过认证的对端告知"本节点已被移除"时调用。可为 nil。
 	Retire func()
 	// AgentPort 返回本机 Agent 界面监听的端口。出口节点不替别人拨这个端口：经转发进来的
@@ -246,6 +248,9 @@ func (e *Exit) serveConn(ctx context.Context, nc net.Conn) {
 	if e.Proxy == nil {
 		own = 1
 	}
+	if m := int(e.MaxProto.Load()); m > 0 && m < own {
+		own = m
+	}
 	proto := own
 	if ok && peer < proto {
 		proto = peer
@@ -297,7 +302,12 @@ func (e *Exit) serveConn(ctx context.Context, nc net.Conn) {
 				continue
 			}
 			if (r.Type == sessionsRequest || r.Type == endSessionRequest) && proto >= 6 {
-				_ = r.Reply(true, e.sessionsRequest(r.Type, r.Payload))
+				_ = r.Reply(true, e.sessionsRequest(r.Type, r.Payload, proto))
+				continue
+			}
+			if r.Type == openShellRequest && proto >= 7 {
+				// 起会话进程可能要几秒：不占着这个循环，免得同一条隧道上的保活和别的请求排在后面。
+				go e.openShell(r)
 				continue
 			}
 			r.Reply(r.Type == "keepalive@webssh", nil)
@@ -417,18 +427,76 @@ func clip(s string) string {
 	return s
 }
 
+// openerAllowed 报告自报为 from 的 Agent 是不是会话 id 的打开者，并且本机仍允许打开终端：
+// 是的话，它对这个会话的接入和结束不看"允许查看和接入会话"的开关。ready 为假表示现在
+// 说不准，对方应当过一会儿再试。
+func (e *Exit) openerAllowed(id, from string) (allowed, ready bool) {
+	if !e.shellAllowed() || e.Peer == nil || e.Peer.Opened == nil {
+		return false, true
+	}
+	return e.Peer.Opened(id, from)
+}
+
+// openShell 处理 openshell@webssh 请求：对方要本机新建一个本机终端会话。和 shell@webssh
+// 受同一个开关限制。应答送不出去（对方已经不等了）时，把刚建的会话收掉。
+func (e *Exit) openShell(r *ssh.Request) {
+	reply := func(v openShellReply) error {
+		b, _ := json.Marshal(v)
+		return r.Reply(true, b)
+	}
+	var q openShellQuery
+	if err := ssh.Unmarshal(r.Payload, &q); err != nil {
+		_ = reply(openShellReply{Error: "BAD_REQUEST"})
+		return
+	}
+	if e.Peer == nil || e.Peer.Open == nil {
+		_ = reply(openShellReply{Error: openShellUnsupported})
+		return
+	}
+	if !e.shellAllowed() {
+		e.Log.Warn("拒绝了其他 Agent 打开本机终端的请求：本机没有允许", "from", clip(q.From))
+		_ = reply(openShellReply{Error: shellDisabled})
+		return
+	}
+	id, err := e.Peer.Open(int(q.Cols), int(q.Rows), q.From)
+	if err != nil {
+		_ = reply(openShellReply{Error: err.Error()})
+		return
+	}
+	if err := reply(openShellReply{ID: id}); err != nil && e.Peer.End != nil {
+		e.Log.Warn("替其他 Agent 打开的本机终端没能告诉对方，已收掉", "session", id, "err", err)
+		_ = e.Peer.End(id, q.From, false)
+	}
+}
+
 // sessionsRequest 处理 sessions@webssh 和 endsession@webssh 请求，返回应答的内容。
-func (e *Exit) sessionsRequest(typ string, payload []byte) []byte {
+// proto 是这条隧道协商下来的版本：版本 7 起 endsession@webssh 的内容是 endQuery。
+func (e *Exit) sessionsRequest(typ string, payload []byte, proto int) []byte {
 	reply := func(r sessionsReply) []byte {
 		b, _ := json.Marshal(r)
 		return b
 	}
-	var q sessionsQuery
-	if err := ssh.Unmarshal(payload, &q); err != nil {
-		return reply(sessionsReply{Error: "BAD_REQUEST"})
-	}
 	end := typ == endSessionRequest
-	if !e.sessionsAllowed() {
+	var q endQuery
+	if end && proto >= 7 {
+		if err := ssh.Unmarshal(payload, &q); err != nil {
+			return reply(sessionsReply{Error: "BAD_REQUEST"})
+		}
+	} else {
+		var old sessionsQuery
+		if err := ssh.Unmarshal(payload, &old); err != nil {
+			return reply(sessionsReply{Error: "BAD_REQUEST"})
+		}
+		q.ID, q.From = old.ID, old.From
+	}
+	allowed := e.sessionsAllowed()
+	if !allowed && end {
+		var ready bool
+		if allowed, ready = e.openerAllowed(q.ID, q.From); !ready {
+			return reply(sessionsReply{Error: sessionNotReady})
+		}
+	}
+	if !allowed {
 		what := "list"
 		if end {
 			what = "end"
@@ -437,7 +505,7 @@ func (e *Exit) sessionsRequest(typ string, payload []byte) []byte {
 		return reply(sessionsReply{Error: sessionsDisabled})
 	}
 	if end {
-		if err := e.Peer.End(q.ID, q.From); err != nil {
+		if err := e.Peer.End(q.ID, q.From, q.IfUnused); err != nil {
 			return reply(sessionsReply{Error: sessionGone})
 		}
 		return reply(sessionsReply{})
@@ -456,7 +524,15 @@ func (e *Exit) attach(nc ssh.NewChannel) {
 		_ = nc.Reject(ssh.ConnectionFailed, "请求格式错误")
 		return
 	}
-	if !e.sessionsAllowed() {
+	allowed := e.sessionsAllowed()
+	if !allowed {
+		var ready bool
+		if allowed, ready = e.openerAllowed(open.ID, open.From); !ready {
+			_ = nc.Reject(ssh.ConnectionFailed, sessionNotReady)
+			return
+		}
+	}
+	if !allowed {
 		e.sessionsDenied("attach", open.ID, open.From)
 		_ = nc.Reject(ssh.Prohibited, sessionsDisabled)
 		return

@@ -109,6 +109,8 @@ type sessionView struct {
 	// Via 只在经 Tailscale 时有值："p2p"、"derp:<区域>" 或 "peer-relay"。
 	// 路径会变（刚连上时常是 DERP，随后升级为直连），所以每次列出时现查。
 	Via string `json:"via,omitempty"`
+	// OpenerName 只在会话是另一台 Agent 打开的本机终端时有值：那台 Agent 的名称。
+	OpenerName string `json:"openerName,omitempty"`
 	connStats
 }
 
@@ -199,6 +201,9 @@ func (s *Server) sessionViews(r *http.Request) []sessionView {
 	for i, info := range list {
 		out[i].Info = info
 		out[i].Via = s.viaOf(ctx, info)
+		if info.Opener != "" {
+			out[i].OpenerName = s.openerName(info.Opener)
+		}
 		if sess, err := s.sessions.Get(info.ID); err == nil {
 			out[i].connStats = s.connStatsOf(sess, info)
 		}

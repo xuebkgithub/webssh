@@ -109,7 +109,10 @@ type Server struct {
 	webSessions map[string]time.Time // 令牌 -> 过期时间
 	streams     map[*stream]struct{}
 	// peerBridges 是其他 Agent 正接入着的本机会话，每次接入一条。见 peersessions.go。
-	peerBridges  map[*peerBridge]struct{}
+	peerBridges map[*peerBridge]struct{}
+	// openClaimed 记着刚替别的 Agent 建好、还在等它来接入的本机终端：会话 ID 到"它来了没有"。
+	// 等待期过后这一项就拿掉。见 peerOpen。
+	openClaimed  sync.Map
 	loginFails   int
 	loginBlocked time.Time
 	lastActivity time.Time

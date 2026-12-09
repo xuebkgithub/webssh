@@ -9,6 +9,7 @@ import (
 
 	"github.com/xuebkgithub/webssh/internal/ipc"
 	"github.com/xuebkgithub/webssh/internal/logx"
+	"github.com/xuebkgithub/webssh/internal/peerwire"
 	"github.com/xuebkgithub/webssh/internal/session"
 	"github.com/xuebkgithub/webssh/internal/tunnel"
 )
@@ -106,8 +107,67 @@ func (s *Server) handleListTerminals(w http.ResponseWriter, r *http.Request) err
 	return nil
 }
 
-// createRemoteSession 打开另一台 Agent 的终端。终端由那边的会话进程持有，这边的会话进程
-// 经续传流和它通信，所以隧道断开、两边主进程重启都不影响它。
+// remoteShellError 把打开远程终端时隧道给的错误变成给浏览器的应答。
+func (s *Server) remoteShellError(err error, nodeID, name string) error {
+	s.forgetCaps(nodeID)
+	logx.Machine(s.connLog, nodeID, name).Warn("打不开远程终端", "err", err)
+	var te *tunnel.TargetError
+	switch {
+	case errors.Is(err, tunnel.ErrShellDisabled):
+		return &apiError{Status: http.StatusForbidden, Code: "REMOTE_SHELL_DISABLED",
+			Message: "“" + name + "”没有允许其他 Agent 打开它的终端。要在那台机器自己的界面上打开这个开关"}
+	case errors.Is(err, tunnel.ErrShellUnsupported):
+		return &apiError{Status: http.StatusBadGateway, Code: "REMOTE_SHELL_DISABLED", Message: "“" + name + "”的 Agent 版本还不支持远程终端，请先更新它"}
+	case errors.As(err, &te):
+		return &apiError{Status: http.StatusBadGateway, Code: "SHELL_FAILED", Message: "“" + name + "”打不开终端：" + te.Reason}
+	}
+	return err
+}
+
+// openRemoteAsSession 用新方式打开另一台 Agent 的终端：让它在自己那边新建一个本机终端会话，
+// 本机接入它。终端所在的机器因此能直接使用这个终端，不必绕经本机。handled 为假表示对方
+// 不支持（版本低于 7），调用方退回旧方式。
+func (s *Server) openRemoteAsSession(ctx context.Context, nodeID, name, mode string, cols, rows int) (sess *session.Session, handled bool, err error) {
+	from := s.peerFrom()
+	if from == "" {
+		return nil, false, nil
+	}
+	peerID, err := s.dialer.OpenShell(ctx, nodeID, cols, rows, from)
+	if errors.Is(err, tunnel.ErrOpenShellUnsupported) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, true, s.remoteShellError(err, nodeID, name)
+	}
+	meta := session.Meta{Title: "终端 · " + name, Path: nodeID, PathName: name, Transport: mode, Kind: "remote", Peer: peerID, Cols: cols, Rows: rows}
+	sess, err = s.startAttach(ctx, meta)
+	if err != nil {
+		// 对方已经建好的会话没人用了：让它收掉。
+		go s.releaseRemote(nodeID, name, peerID)
+		msg := "打不开远程终端"
+		if err.Error() != "" {
+			msg += "：" + err.Error()
+		}
+		logx.Machine(s.connLog, nodeID, name).Warn("打不开远程终端", "peerSession", peerID, "reply", msg)
+		return nil, true, &apiError{Status: http.StatusBadGateway, Code: "SHELL_FAILED", Message: msg}
+	}
+	return sess, true, nil
+}
+
+// releaseRemote 告诉对方本机不再使用它那边的会话 peerID（本机打开的远程终端）：那边除了
+// 本机没有别的连接附着时结束它，否则留给那边的人用。通知不到时对方按保留时长回收。
+func (s *Server) releaseRemote(nodeID, name, peerID string) {
+	// 关标签的请求在等这一步：对方连不上时不让它等太久。
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.dialer.EndSessionIfUnused(ctx, nodeID, peerID, s.peerFrom()); err != nil && !errors.Is(err, tunnel.ErrSessionGone) {
+		logx.Machine(s.connLog, nodeID, name).Warn("没能通知对方本机不再使用远程终端，它会按保留时长回收", "peerSession", peerID, "err", err)
+	}
+}
+
+// createRemoteSession 打开另一台 Agent 的终端。对方版本够新时走 openRemoteAsSession；否则是
+// 旧方式：终端由那边的代理进程持有，这边的会话进程经续传流和它通信。两种方式下隧道断开、
+// 两边主进程重启都不影响它。
 func (s *Server) createRemoteSession(w http.ResponseWriter, r *http.Request, nodeID string, cols, rows int) error {
 	acc, err := s.account()
 	if err != nil {
@@ -119,22 +179,18 @@ func (s *Server) createRemoteSession(w http.ResponseWriter, r *http.Request, nod
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
+	if sess, handled, err := s.openRemoteAsSession(ctx, nodeID, n.Name, acc.Mode(), cols, rows); handled {
+		if err != nil {
+			return err
+		}
+		logx.Machine(s.connLog, nodeID, n.Name).Info("已打开远程终端", "session", sess.Info().ID, "peerSession", sess.Info().Peer)
+		writeJSON(w, http.StatusCreated, map[string]any{"session": sess.Info()})
+		return nil
+	}
 	keep := time.Duration(max(s.cfg.Get().SessionKeepMinutes, 1)) * time.Minute
 	conn, err := s.dialer.DialShell(ctx, nodeID, cols, rows, keep)
 	if err != nil {
-		s.forgetCaps(nodeID)
-		logx.Machine(s.connLog, nodeID, n.Name).Warn("打不开远程终端", "err", err)
-		var te *tunnel.TargetError
-		switch {
-		case errors.Is(err, tunnel.ErrShellDisabled):
-			return &apiError{Status: http.StatusForbidden, Code: "REMOTE_SHELL_DISABLED",
-				Message: "“" + n.Name + "”没有允许其他 Agent 打开它的终端。要在那台机器自己的界面上打开这个开关"}
-		case errors.Is(err, tunnel.ErrShellUnsupported):
-			return &apiError{Status: http.StatusBadGateway, Code: "REMOTE_SHELL_DISABLED", Message: "“" + n.Name + "”的 Agent 版本还不支持远程终端，请先更新它"}
-		case errors.As(err, &te):
-			return &apiError{Status: http.StatusBadGateway, Code: "SHELL_FAILED", Message: "“" + n.Name + "”打不开终端：" + te.Reason}
-		}
-		return err
+		return s.remoteShellError(err, nodeID, n.Name)
 	}
 	link, err := s.spawnHolder(ctx)
 	if err != nil {
@@ -177,6 +233,27 @@ func (s *Server) closeRemoteShells() {
 	in.mu.Unlock()
 	for _, p := range shells {
 		p.send(ipc.Msg{T: "close"})
+	}
+	// 新方式打开的终端是本机的会话：本机没有浏览器附着的结束；有的留给本机用，
+	// 其他 Agent 的接入由调用方随后断开（closePeerBridges）。
+	for _, info := range s.sessions.List() {
+		if info.Opener == "" || info.Exited {
+			continue
+		}
+		sess, err := s.sessions.Get(info.ID)
+		if err != nil {
+			continue
+		}
+		if n := s.attachedExcept(sess, func(*peerBridge) bool { return true }); n > 0 {
+			s.authLog.Warn("其他 Agent 打开的本机终端有本机的浏览器在用，保留", "session", info.ID, "title", info.Title, "attached", n)
+			continue
+		}
+		// 先让接入的一方知道原因（这个会话不再提供给它），再结束会话：反过来的话它看到的
+		// 是一次没有原因的"会话结束"。
+		s.endBridgesOf(info.ID, peerwire.ReasonSessionGone)
+		if s.sessions.Close(info.ID) == nil {
+			s.authLog.Warn("已结束其他 Agent 打开的本机终端", "session", info.ID, "title", info.Title, "from", peerLabel(info.Opener))
+		}
 	}
 	if len(shells) > 0 {
 		s.authLog.Warn("已结束其他 Agent 在本机打开的终端和文件", "terminals", len(shells)-nfiles, "files", nfiles)

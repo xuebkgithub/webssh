@@ -118,14 +118,14 @@ defineExpose({ load })
       </thead>
       <tbody>
         <tr v-for="s in rows" :key="s.id" :class="{ ended: s.exited }">
-          <td class="title">{{ s.title }}<span v-if="s.exited" class="tag">已结束</span></td>
-          <td>{{ local[s.id]?.path ?? s.pathName ?? s.path }}</td>
+          <td class="title">{{ s.title }}<span v-if="s.opener" class="tag" title="这个本机终端是另一台 Agent 经隧道打开的。在这里使用它不经过那台 Agent">由 {{ s.openerName || '另一台 Agent' }} 打开</span><span v-if="s.exited" class="tag">已结束</span></td>
+          <td>{{ local[s.id]?.path ?? (s.path === 'local' ? '本机' : (s.pathName ?? s.path)) }}</td>
           <td class="num">{{ since(s.createdAt) }}</td>
           <td class="num">{{ s.attached }}<span v-if="!s.exited && s.controlled === false" class="tag" title="现在没有任何一端能输入">无人控制</span></td>
           <td :class="{ view: local[s.id]?.role === 'view' }">{{ roleText(s.id) }}</td>
           <td class="ops">
-            <NButton size="tiny" quaternary :aria-label="`切换到 ${s.title}`" @click="act('goto', s.id)">切换</NButton>
-            <NButton v-if="local[s.id]?.role === 'view' && !s.exited" size="tiny" type="primary" secondary :aria-label="`接管 ${s.title} 的控制`" @click="act('take', s.id)">接管控制</NButton>
+            <NButton size="tiny" quaternary :aria-label="`切换到 ${s.title}`" @click="act('goto', s.id)">{{ !local[s.id] && s.opener ? '打开' : '切换' }}</NButton>
+            <NButton v-if="(local[s.id]?.role === 'view' || (!local[s.id] && s.opener && s.controlled)) && !s.exited" size="tiny" type="primary" secondary :aria-label="`接管 ${s.title} 的控制`" @click="act('take', s.id)">接管控制</NButton>
             <NButton size="tiny" quaternary type="error" :aria-label="`关闭 ${s.title}`" @click="act('close', s.id)">关闭</NButton>
           </td>
         </tr>

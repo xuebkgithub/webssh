@@ -52,8 +52,13 @@ type Meta struct {
 	// Node 只用于文件会话：打开的是另一台 Agent 的磁盘时，是那台 Agent 的节点 ID
 	// （Path 也是它）。
 	Node string `json:"node,omitempty"`
-	// Peer 只用于种类为 "peer" 的会话：它接入的是另一台 Agent（Path）上的哪个会话。
+	// Peer 不为空表示这个会话是接入着另一台 Agent（Path）上正在运行的会话，Peer 是它在那边的
+	// 会话 ID。种类为 "peer" 的会话都有；种类为 "remote" 的，对方版本够新时也有（终端是对方
+	// 的一个本机终端会话，由本机打开并接入），没有的是旧方式（对方的代理进程持有终端）。
 	Peer string `json:"peer,omitempty"`
+	// Opener 不为空表示这个本机终端会话是另一台 Agent 经隧道打开的，值是它自报的标识
+	// （登记过的是节点 ID）。
+	Opener string `json:"opener,omitempty"`
 	// By 是谁打开的：空是浏览器，"cli" 是命令行（ls、cp）。命令行打开的不给浏览器看。
 	By string `json:"by,omitempty"`
 }
@@ -209,6 +214,20 @@ func (s *Session) Info() Info {
 func (s *Session) infoLocked() Info {
 	return Info{ID: s.id, Meta: s.meta, CreatedAt: s.created, Attached: len(s.subs),
 		Exited: s.exited, ExitCode: s.exitCode, ExitError: s.exitErr, Notice: s.notice, Controlled: s.controlledLocked()}
+}
+
+// AttachedExcept 返回此刻附着的订阅者数，不算 skip 为真的那些。已经分离或被踢掉的订阅者
+// 不在其中，所以不会被多减一次。
+func (s *Session) AttachedExcept(skip func(*Subscriber) bool) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for sub := range s.subs {
+		if !skip(sub) {
+			n++
+		}
+	}
+	return n
 }
 
 // SetNotice 设置或消除会话的提示，并通知所有附着者。会话本身不受影响。

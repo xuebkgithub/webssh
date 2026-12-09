@@ -51,7 +51,7 @@ func (s *Server) peerNode(nodeID string) (name, mode string, err error) {
 
 // peerSessions 向对方要它的会话列表。
 func (s *Server) peerSessions(ctx context.Context, nodeID, name string) ([]peerSessionView, error) {
-	raw, err := s.dialer.Sessions(ctx, nodeID, s.node.NodeID())
+	raw, err := s.dialer.Sessions(ctx, nodeID, s.peerFrom())
 	if err != nil {
 		s.forgetCaps(nodeID)
 		return nil, s.peerError(err, name)
@@ -100,7 +100,7 @@ func (s *Server) handleEndNodeSession(w http.ResponseWriter, r *http.Request) er
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	if err := s.dialer.EndSession(ctx, nodeID, sid, s.node.NodeID()); err != nil {
+	if err := s.dialer.EndSession(ctx, nodeID, sid, s.peerFrom()); err != nil {
 		return s.peerError(err, name)
 	}
 	logx.Machine(s.connLog, nodeID, name).Warn("已结束另一台 Agent 上的会话", "peerSession", sid, "from", r.RemoteAddr)
@@ -141,29 +141,43 @@ func (s *Server) createPeerSession(w http.ResponseWriter, r *http.Request, nodeI
 	if !found {
 		return s.peerError(tunnel.ErrSessionGone, name)
 	}
+	meta := session.Meta{Title: title + " @ " + name, Path: nodeID, PathName: name, Transport: mode, Kind: kindPeer, Peer: peerID, Cols: cols, Rows: rows}
+	sess, err := s.startAttach(ctx, meta)
+	if err != nil {
+		msg := "接入不了“" + name + "”上的会话"
+		if err.Error() != "" {
+			msg += "：" + err.Error()
+		}
+		logx.Machine(s.connLog, nodeID, name).Warn("接入另一台 Agent 上的会话失败", "peerSession", peerID, "reply", msg)
+		return &apiError{Status: http.StatusBadGateway, Code: "SHELL_FAILED", Message: msg}
+	}
+	logx.Machine(s.connLog, nodeID, name).Info("已接入另一台 Agent 上的会话", "session", sess.Info().ID, "peerSession", peerID, "title", title)
+	writeJSON(w, http.StatusCreated, map[string]any{"session": sess.Info()})
+	return nil
+}
+
+// startAttach 起一个会话进程，接入 meta.Path 那台 Agent 上的会话 meta.Peer，并登记成本机的
+// 会话。失败时返回的错误是对方或会话进程给的原因，可能是空的。
+func (s *Server) startAttach(ctx context.Context, meta session.Meta) (*session.Session, error) {
 	link, err := s.spawnHolder(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	meta := session.Meta{Title: title + " @ " + name, Path: nodeID, PathName: name, Transport: mode, Kind: kindPeer, Peer: peerID, Cols: cols, Rows: rows}
-	reply, err := link.request(ctx, ipc.Msg{T: "start", Attach: peerID, Node: nodeID, Cols: cols, Rows: rows, Meta: &meta}, "started")
+	reply, err := link.request(ctx, ipc.Msg{T: "start", Attach: meta.Peer, Node: meta.Path, Cols: meta.Cols, Rows: meta.Rows, Meta: &meta}, "started")
 	if err != nil || !reply.OK {
 		link.Close()
-		msg := "接入不了“" + name + "”上的会话"
+		reason := ""
 		if err == nil && reply.Err != nil {
-			msg += "：" + reply.Err.Message
+			reason = reply.Err.Message
 		}
-		logx.Machine(s.connLog, nodeID, name).Warn("接入另一台 Agent 上的会话失败", "peerSession", peerID, "err", err, "reply", msg)
-		return &apiError{Status: http.StatusBadGateway, Code: "SHELL_FAILED", Message: msg}
+		return nil, errors.New(reason)
 	}
 	link.markStarted()
 	sess := s.sessions.AddWithID(link.id, time.Now(), link, meta)
 	// 本机在对方那里的角色由会话进程随后告知；在那之前当作旁观。
 	sess.SetUpstream(session.ControlState{})
 	_ = link.send(ipc.Msg{T: "resume"})
-	logx.Machine(s.connLog, nodeID, name).Info("已接入另一台 Agent 上的会话", "session", link.id, "peerSession", peerID, "title", title)
-	writeJSON(w, http.StatusCreated, map[string]any{"session": sess.Info()})
-	return nil
+	return sess, nil
 }
 
 // attachDial 替会话进程拨到另一台 Agent，接入它上面的会话。失败时 conn 为 nil，status 和 msg
@@ -180,7 +194,7 @@ func (s *Server) attachDial(ctx context.Context, sessionID, nodeID, peerID strin
 	}
 	dctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	conn, err := s.dialer.DialAttach(dctx, nodeID, tunnel.AttachRequest{ID: peerID, Offset: from, Client: client, From: s.node.NodeID()})
+	conn, err := s.dialer.DialAttach(dctx, nodeID, tunnel.AttachRequest{ID: peerID, Offset: from, Client: client, From: s.peerFrom()})
 	clog := s.sessionLog(s.connLog, sessionID)
 	switch {
 	case err == nil:

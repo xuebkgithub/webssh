@@ -27,6 +27,11 @@ func (s *Server) handleCloseSession(w http.ResponseWriter, r *http.Request) erro
 		return err
 	}
 	info := sess.Info()
+	if info.Kind == "remote" && info.Peer != "" && !info.Exited {
+		// 本机打开的远程终端（新方式）：先告诉对方本机不用了，再放下本机的接入。先后不能反：
+		// 对方要数"除了本机还有没有别的连接附着"，那时本机的接入还在才数得准。
+		s.releaseRemote(info.Path, info.PathName, info.Peer)
+	}
 	if err := s.sessions.Close(r.PathValue("id")); err != nil {
 		return err
 	}

@@ -233,6 +233,58 @@ func TestExitAndResize(t *testing.T) {
 	}
 }
 
+// 另一台 Agent 打开的本机终端和别的会话走同一条回收路径：打开者不再回来、本机也没人附着，
+// 超过保留时长就回收；还有人附着就不回收。
+func TestReapOpenedByPeer(t *testing.T) {
+	keep := 30 * time.Minute
+	m := NewManager(func() time.Duration { return keep })
+	defer m.Shutdown()
+	abandoned := m.Add(newFake(), Meta{Kind: "local", Path: "local", Opener: "n-aaaaaaaaaaaa"})
+	inUse := m.Add(newFake(), Meta{Kind: "local", Path: "local", Opener: "n-aaaaaaaaaaaa"})
+	sub, _, _, _ := inUse.Attach()
+	defer sub.Detach()
+	if got := abandoned.Info().Opener; got != "n-aaaaaaaaaaaa" {
+		t.Fatalf("会话信息应带着打开者: %q", got)
+	}
+	m.Reap(time.Now().Add(29 * time.Minute))
+	if _, err := m.Get(abandoned.ID()); err != nil {
+		t.Fatal("未到保留时长不应回收")
+	}
+	m.Reap(time.Now().Add(31 * time.Minute))
+	if _, err := m.Get(abandoned.ID()); !errors.Is(err, ErrGone) {
+		t.Fatal("打开者不再回来、无人附着，超过保留时长应回收")
+	}
+	if _, err := m.Get(inUse.ID()); err != nil {
+		t.Fatal("还有人附着的不应回收")
+	}
+}
+
+// AttachedExcept 数的是此刻还在会话里的订阅者：已经分离或被踢掉的不算，也不会被多减一次。
+func TestAttachedExcept(t *testing.T) {
+	m := NewManager(func() time.Duration { return time.Minute })
+	defer m.Shutdown()
+	s := m.Add(newFake(), Meta{})
+	a, _, _, _ := s.Attach()
+	b, _, _, _ := s.Attach()
+	only := func(want *Subscriber) func(*Subscriber) bool {
+		return func(sub *Subscriber) bool { return sub == want }
+	}
+	if n := s.AttachedExcept(only(b)); n != 1 {
+		t.Fatalf("两个附着，不算其中一个，应为 1，实际 %d", n)
+	}
+	if n := s.AttachedExcept(func(*Subscriber) bool { return false }); n != 2 {
+		t.Fatalf("都算应为 2，实际 %d", n)
+	}
+	b.Detach()
+	if n := s.AttachedExcept(only(b)); n != 1 {
+		t.Fatalf("已经分离的不该被再减一次，应为 1，实际 %d", n)
+	}
+	a.Detach()
+	if n := s.AttachedExcept(only(b)); n != 0 {
+		t.Fatalf("没有附着应为 0，实际 %d", n)
+	}
+}
+
 func TestReap(t *testing.T) {
 	keep := 10 * time.Minute
 	m := NewManager(func() time.Duration { return keep })

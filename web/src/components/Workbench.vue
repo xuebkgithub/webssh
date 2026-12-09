@@ -29,7 +29,8 @@ import {
   Trash,
   X,
 } from '@lucide/vue'
-import { api, type ConnStats, ApiError, type Asset, type ConnectStep, type Folder, type ForwardInfo, type NodeInfo, type PathChoice, type RemoteTerminal, type Status } from '../api'
+import { api, type ConnStats, ApiError, type Asset, type ConnectStep, type Folder, type ForwardInfo, type NodeInfo, type PathChoice, type RemoteTerminal, type SessionInfo, type Status } from '../api'
+import { autoOpens, readOpened, rememberOpened } from '../hostedSession'
 import { useConfirm } from '../ui'
 import { noticeUpdate, resetUpdate, setUpdateAuthLost, updateOffline, updateTask } from '../updateTask'
 import AppLogo from './AppLogo.vue'
@@ -83,6 +84,10 @@ interface Tab {
   peer?: string
   // 这个终端面板在会话上的角色：控制端的键盘输入才生效，旁观端只看。还没附着上时为空。
   role?: 'control' | 'view'
+  // 另一台 Agent 打开的本机终端：打开它的那台 Agent 自报的标识。
+  opener?: string
+  // 从会话列表里点"接管"开出来的标签：附着上之后接管一次。
+  takeOnAttach?: boolean
   // 自动重连：已经连续试了几次、正在等的定时器、显示在横幅上的说明、这个会话是何时连上的。
   retries?: number
   retryTimer?: number
@@ -480,26 +485,28 @@ async function loadNodes() {
   }
 }
 
+const tabOf = (s: SessionInfo): Tab => ({
+  id: s.id,
+  assetId: s.assetId ?? '',
+  kind: s.kind ?? '',
+  node: s.node,
+  peer: s.peer,
+  opener: s.opener,
+  title: s.title,
+  path: s.path,
+  pathName: s.pathName ?? '',
+  transport: s.transport ?? '',
+  via: s.via ?? '',
+  state: 'connecting',
+  detail: '',
+})
+// 这个浏览器标签页从会话列表里主动打开过的、另一台 Agent 打开的本机终端。别的不自动开标签。
+let hostedOpened = readOpened(sessionStorage)
 async function loadSessions() {
   try {
     const { sessions } = await api.sessions()
     for (const s of sessions) {
-      if (!tabs.value.some((t) => t.id === s.id)) {
-        tabs.value.push({
-          id: s.id,
-          assetId: s.assetId ?? '',
-          kind: s.kind ?? '',
-          node: s.node,
-          peer: s.peer,
-          title: s.title,
-          path: s.path,
-          pathName: s.pathName ?? '',
-          transport: s.transport ?? '',
-          via: s.via ?? '',
-          state: 'connecting',
-          detail: '',
-        })
-      }
+      if (!tabs.value.some((t) => t.id === s.id) && autoOpens(s, hostedOpened)) tabs.value.push(tabOf(s))
     }
     applyMates()
     applyStored(tabs.value, storedPanes(), isTerm, tabKey)
@@ -978,8 +985,24 @@ const localViews = computed(() => {
   return out
 })
 const termTab = (id: string) => tabs.value.find((t) => t.id === id && isTerm(t))
-function gotoSession(id: string) {
-  const t = termTab(id)
+// 另一台 Agent 打开的本机终端没有自动开标签：从列表里点它的时候现开。take 为真时附着上
+// 之后马上接管。返回有没有开出来。
+async function openHosted(id: string, take: boolean): Promise<boolean> {
+  try {
+    const { sessions } = await api.sessions()
+    const s = sessions.find((x) => x.id === id && x.opener && x.kind !== FILES)
+    if (!s) return false
+    hostedOpened = rememberOpened(sessionStorage, id, sessions.map((x) => x.id))
+    if (!tabs.value.some((t) => t.id === id)) tabs.value.push({ ...tabOf(s), takeOnAttach: take })
+    return true
+  } catch (e) {
+    report(e)
+    return false
+  }
+}
+async function gotoSession(id: string) {
+  let t = termTab(id)
+  if (!t && (await openHosted(id, false))) t = termTab(id)
   if (!t) return void message.info('这个会话还没有在这个浏览器里打开，稍等一下再试')
   const host = hostOf(tabs.value, t)
   activeTab.value = host.id
@@ -987,12 +1010,35 @@ function gotoSession(id: string) {
   sessionsOpen.value = false
   peerNode.value = null
 }
-function takeSession(id: string) {
-  panes.get(id)?.take()
+async function takeSession(id: string) {
+  if (termTab(id)) return void panes.get(id)?.take()
+  // 还没有标签（另一台 Agent 打开的本机终端）：开出来，附着上之后接管。
+  if (await openHosted(id, true)) gotoSession(id)
 }
-function closeSession(id: string) {
+// 面板得知自己的角色。从列表里点"接管"开出来的标签，附着上是旁观端时接管一次。
+function onRole(p: Tab, control: boolean) {
+  p.role = control ? 'control' : 'view'
+  if (p.takeOnAttach) {
+    p.takeOnAttach = false
+    if (!control) panes.get(p.id)?.take()
+  }
+}
+async function closeSession(id: string) {
   const t = termTab(id)
-  if (t) closeTab(t)
+  if (t) return void closeTab(t)
+  // 这个浏览器里没有它的标签。只有另一台 Agent 打开的本机终端会这样（它不自动开标签）：
+  // 问过之后直接结束会话。别的会话没有标签时不动，和原来一样。
+  try {
+    if (!(await api.sessions()).sessions.some((s) => s.id === id && s.opener)) return
+  } catch (e) {
+    return void report(e)
+  }
+  if (!(await confirm({ title: '关闭这个会话？', content: '这会结束这个终端，里面正在运行的程序会中断。打开它的那台 Agent 上的标签会显示会话已结束。', confirmText: '关闭会话', danger: true }))) return
+  try {
+    await api.closeSession(id)
+  } catch (e) {
+    report(e)
+  }
 }
 
 // ---- 终端分屏 ----
@@ -1048,7 +1094,7 @@ async function connectRemote(node: string, mateOf?: number, replace?: Tab) {
   try {
     const { cols, rows } = estimateSize()
     const { session } = await api.openRemoteSession(node, cols, rows)
-    land({ id: session.id, assetId: '', kind: 'remote', title: session.title, path: session.path, pathName: session.pathName ?? '', transport: session.transport ?? '', via: '', state: 'connecting', detail: '' }, mateOf, replace)
+    land({ id: session.id, assetId: '', kind: 'remote', peer: session.peer, title: session.title, path: session.path, pathName: session.pathName ?? '', transport: session.transport ?? '', via: '', state: 'connecting', detail: '' }, mateOf, replace)
     if (session.transport === 'tailscale') window.setTimeout(refreshVia, 1500)
     if (narrow.value && !mateOf && !replace) drawerOpen.value = false
   } catch (e) {
@@ -1094,7 +1140,18 @@ async function closeTab(tab: Tab) {
     // 接入着另一台 Agent 上的会话：关掉只是不再接入，那边的会话继续，不用问。
     tab.kind !== PEER &&
     tab.state === 'open' &&
-    !(await confirm({ title: `关闭"${tab.title}"？`, content: '这会结束这个 SSH 会话。', confirmText: '关闭会话', danger: true }))
+    !(await confirm({
+      title: `关闭"${tab.title}"？`,
+      // 另一台 Agent 的终端（新方式）是那台机器自己的会话：那边有人在用时关掉这里只是离开。
+      content:
+        tab.kind === 'remote' && tab.peer
+          ? '那台机器上没有别人在用这个终端时，它会随之结束；有人在用时留给那边继续使用。'
+          : tab.opener
+            ? '这会结束这个终端。它是另一台 Agent 打开的，那台 Agent 上的标签也会显示会话已结束。'
+            : '这会结束这个 SSH 会话。',
+      confirmText: '关闭会话',
+      danger: true,
+    }))
   )
     return
   const at = shownTabs.value.indexOf(tab)
@@ -1713,7 +1770,7 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
                   :active="t.id === activeTab"
                   :focused="t.id === activeTab && focusedOf(t) === p"
                   @focus="t.focus = p.id"
-                  @role="(control) => (p.role = control ? 'control' : 'view')"
+                  @role="(control) => onRole(p, control)"
                   @state="(s, d, abnormal) => onPaneState(p, s, d, abnormal)"
                   @net="(s) => onNet(p, s)"
                 >

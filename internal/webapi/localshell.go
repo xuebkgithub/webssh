@@ -72,11 +72,23 @@ func (s *Server) createLocalSession(w http.ResponseWriter, r *http.Request, cols
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	link, err := s.spawnHolder(ctx)
+	sess, err := s.startLocalSession(ctx, cols, rows, "")
 	if err != nil {
 		return err
 	}
-	meta := session.Meta{Title: localTitle(), Path: pathLocal, Kind: "local", Cols: cols, Rows: rows}
+	s.authLog.Info("已打开本机终端", "session", sess.Info().ID, "remote", r.RemoteAddr)
+	writeJSON(w, http.StatusCreated, map[string]any{"session": sess.Info()})
+	return nil
+}
+
+// startLocalSession 起一个会话进程持有本机终端，并登记成本机的会话。opener 不为空时，它是
+// 另一台 Agent 经隧道打开的（见 peerOpen）。要不要允许由调用方先判断。
+func (s *Server) startLocalSession(ctx context.Context, cols, rows int, opener string) (*session.Session, error) {
+	link, err := s.spawnHolder(ctx)
+	if err != nil {
+		return nil, err
+	}
+	meta := session.Meta{Title: localTitle(), Path: pathLocal, Kind: "local", Opener: opener, Cols: cols, Rows: rows}
 	reply, err := link.request(ctx, ipc.Msg{T: "start", Local: true, Cols: cols, Rows: rows, Meta: &meta}, "started")
 	if err != nil || !reply.OK {
 		link.Close()
@@ -88,12 +100,10 @@ func (s *Server) createLocalSession(w http.ResponseWriter, r *http.Request, cols
 		if err != nil {
 			msg += "：" + err.Error()
 		}
-		return &apiError{Status: http.StatusBadGateway, Code: "SHELL_FAILED", Message: msg}
+		return nil, &apiError{Status: http.StatusBadGateway, Code: "SHELL_FAILED", Message: msg}
 	}
 	link.markStarted()
 	sess := s.sessions.AddWithID(link.id, time.Now(), link, meta)
 	link.send(ipc.Msg{T: "resume"})
-	s.authLog.Info("已打开本机终端", "session", link.id, "remote", r.RemoteAddr)
-	writeJSON(w, http.StatusCreated, map[string]any{"session": sess.Info()})
-	return nil
+	return sess, nil
 }

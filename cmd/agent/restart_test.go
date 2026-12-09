@@ -468,6 +468,11 @@ func TestPeerAttachSurvivesRestart(t *testing.T) {
 	pid := away.must("POST", "/sessions", map[string]any{"kind": "peer", "node": nodeID, "session": sid, "cols": 80, "rows": 24})["session"].(map[string]any)["id"].(string)
 	aw := away.stream(pid)
 	defer func() { _ = aw.CloseNow() }()
+	// away 再打开一个 home 的终端：它是 home 的会话，记着由谁打开。重启之后这一项要还在。
+	opened := away.must("POST", "/sessions", map[string]any{"kind": "remote", "node": nodeID, "cols": 80, "rows": 24})["session"].(map[string]any)
+	if opened["peer"] == nil || opened["peer"] == "" {
+		t.Fatalf("两台都是新版本，远程终端应是 home 的一个会话: %v", opened)
+	}
 
 	// 读 away 的数据流：输出攒起来，记下出现过的提示。连接不该结束。
 	var out strings.Builder
@@ -561,4 +566,96 @@ func TestPeerAttachSurvivesRestart(t *testing.T) {
 		}
 	}
 	away.must("DELETE", "/sessions/"+pid, nil)
+
+	// away 打开的那个终端：away 这边没有结束；home 重启两次之后仍记着它是别的 Agent 打开的。
+	if m := away.session(opened["id"].(string)); m == nil || m["exited"] != false {
+		t.Fatalf("away 打开的远程终端不该结束: %v", m)
+	}
+	home.must("POST", "/login", map[string]any{"password": password})
+	hs := home.session(opened["peer"].(string))
+	if hs == nil || hs["kind"] != "local" || hs["opener"] == nil || hs["opener"] == "" {
+		t.Fatalf("home 重启后应仍记着这个终端由谁打开: %v", hs)
+	}
+}
+
+// 别的 Agent 打开的本机终端，在本机关着"允许其他 Agent 查看和接入本机的终端会话"时也能用
+// （打开者的接入由"允许其他 Agent 打开本机终端"放行），本机的主进程重启之后打开者能重新接上。
+// 这是端到端的核对。重启期间"说不准是不是打开者"的那一小段窗口这里碰不碰得上看时序，
+// 那个判断本身由 internal/webapi 的 TestPeerOpenedNotReady 和 internal/tunnel 的
+// TestOpenerBypassAndEndIfUnused 覆盖。
+func TestOpenedTerminalSurvivesRestartWithAttachOff(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	base := vaulttest.LocalServer(t)
+	const password = "master password 开关关着也不断"
+	email := vaulttest.Register(t, base, password)
+	const token = "relay-token-0123456789"
+	rs := relay.New(relay.Config{Token: token}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	rts := httptest.NewServer(rs.Handler())
+	defer rts.Close()
+
+	home, away := newAgentProc(t, "home"), newAgentProc(t, "away")
+	for _, a := range []*agentProc{home, away} {
+		a.start()
+		a.must("POST", "/setup", map[string]any{"serverUrl": base, "email": email})
+		a.must("POST", "/login", map[string]any{"password": password})
+	}
+	home.must("PUT", "/transport", map[string]any{"transport": "relay"})
+	home.must("PUT", "/relay", map[string]any{"url": rts.URL, "token": token})
+	nodeID := home.must("POST", "/nodes/enroll", map[string]any{"name": "家里"})["node"].(map[string]any)["id"].(string)
+	home.must("PUT", "/settings", map[string]any{"remoteShell": true, "peerSessions": false})
+	away.must("POST", "/sync", nil)
+	away.waitFor("节点上线", 20*time.Second, func() bool {
+		list := away.must("GET", "/nodes", nil)["nodes"].([]any)
+		return len(list) == 1 && list[0].(map[string]any)["online"] == true
+	})
+
+	opened := away.must("POST", "/sessions", map[string]any{"kind": "remote", "node": nodeID, "cols": 80, "rows": 24})["session"].(map[string]any)
+	sid := opened["id"].(string)
+	if opened["peer"] == nil || opened["peer"] == "" {
+		t.Fatalf("应是新方式的远程终端: %v", opened)
+	}
+	aw := away.stream(sid)
+	defer func() { _ = aw.CloseNow() }()
+	typeIn(t, aw, "i=0; while :; do i=$((i+1)); echo \"n-$i-\"; sleep 0.2; done\n")
+
+	var out strings.Builder
+	readTo := func(want string, limit time.Duration) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), limit)
+		defer cancel()
+		for !strings.Contains(out.String(), want) {
+			typ, data, err := aw.Read(ctx)
+			if err != nil {
+				t.Fatalf("等待 %q 时 away 的数据流结束了: %v\naway 日志:\n%s", want, err, away.log())
+			}
+			if typ == websocket.MessageBinary && len(data) > 0 {
+				out.Write(data[1:])
+				continue
+			}
+			var m map[string]any
+			_ = json.Unmarshal(data, &m)
+			if m["t"] == "exit" {
+				t.Fatalf("远程终端不该结束: %v\naway 日志:\n%s", m, away.log())
+			}
+		}
+	}
+	readTo("n-5-", 20*time.Second)
+
+	// 强杀和正常退出各一次：正常退出时主进程会先清空会话表再关隧道，那一小段也说不准。
+	for _, stop := range []func(){home.kill, home.stop} {
+		last := 0
+		for _, f := range strings.Split(out.String(), "n-") {
+			if n, err := strconv.Atoi(strings.SplitN(f, "-", 2)[0]); err == nil && n > last {
+				last = n
+			}
+		}
+		stop()
+		time.Sleep(2 * time.Second)
+		home.start()
+		readTo(fmt.Sprintf("n-%d-", last+20), 90*time.Second)
+	}
+	if m := away.session(sid); m == nil || m["exited"] != false {
+		t.Fatalf("远程终端不该结束: %v", m)
+	}
+	away.must("DELETE", "/sessions/"+sid, nil)
 }

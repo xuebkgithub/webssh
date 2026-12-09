@@ -101,8 +101,10 @@ func TestRemoteShell(t *testing.T) {
 	send(t, ws, "stty size\n")
 	readUntil(t, ws, "40 120")
 
-	// 隧道被掐断：终端还在，断开期间的输入不丢。
+	// 隧道被掐断：终端还在，自己重新接上，之后照常使用。断开期间的输入不补发
+	// （和接入另一台 Agent 的会话是同一条规则，见 TestRemoteShellHostDirect）。
 	tracked.killAll()
+	waitReattached(t, ws, 30*time.Second)
 	send(t, ws, "echo sur-$((1+1))vived\n")
 	readUntilWithin(t, ws, "sur-2vived", 30*time.Second)
 

@@ -239,19 +239,103 @@ func (d *Dialer) Sessions(ctx context.Context, nodeID, from string) ([]byte, err
 
 // EndSession 结束指定节点上的一个终端会话。
 func (d *Dialer) EndSession(ctx context.Context, nodeID, id, from string) error {
-	_, err := d.sessionsRequest(ctx, nodeID, endSessionRequest, sessionsQuery{ID: id, From: from})
-	return err
+	return d.endSession(ctx, nodeID, id, from, false)
 }
 
-// sessionsRequest 向节点发一个会话相关的请求。只为这一问而建的隧道，问完就关掉。
+// EndSessionIfUnused 让指定的节点在会话除本机之外没有别的连接附着时结束它，否则不动。
+// 只用于本机用 OpenShell 打开的会话，所以对端版本不够时返回的也是那一组错误：低于 6 是
+// ErrSessionsUnsupported，6 是 ErrOpenShellUnsupported，都不发请求。
+func (d *Dialer) EndSessionIfUnused(ctx context.Context, nodeID, id, from string) error {
+	return d.endSession(ctx, nodeID, id, from, true)
+}
+
+func (d *Dialer) endSession(ctx context.Context, nodeID, id, from string, ifUnused bool) error {
+	var reply sessionsReply
+	err := d.request(ctx, nodeID, 6, ErrSessionsUnsupported, endSessionRequest, func(proto int) ([]byte, error) {
+		if proto >= 7 {
+			return ssh.Marshal(&endQuery{ID: id, From: from, IfUnused: ifUnused}), nil
+		}
+		if ifUnused {
+			return nil, ErrOpenShellUnsupported
+		}
+		return ssh.Marshal(&sessionsQuery{ID: id, From: from}), nil
+	}, nil, &reply)
+	if err != nil {
+		return err
+	}
+	return sessionsError(reply.Error)
+}
+
+// OpenShell 让指定的节点在它那边新建一个本机终端会话，返回会话 ID；随后用 DialAttach 接入它。
+// from 是本机自报的节点 ID，对端把它记为会话的打开者。对端没有允许时返回 ErrShellDisabled，
+// 版本低于 7 或没有这项功能时返回 ErrOpenShellUnsupported（调用方退回 DialShell），
+// 打不开终端时返回 *TargetError。
+func (d *Dialer) OpenShell(ctx context.Context, nodeID string, cols, rows int, from string) (string, error) {
+	var reply openShellReply
+	err := d.request(ctx, nodeID, 7, ErrOpenShellUnsupported, openShellRequest, func(int) ([]byte, error) {
+		return ssh.Marshal(&openShellQuery{Cols: uint32(max(cols, 0)), Rows: uint32(max(rows, 0)), From: from}), nil
+	}, func(payload []byte) {
+		// 本机已经不等了，对端才答复说建好了：这个会话没人会用，让对端收掉。
+		var late openShellReply
+		if json.Unmarshal(payload, &late) != nil || late.ID == "" {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := d.endSession(ctx, nodeID, late.ID, from, true); err != nil {
+			d.nodeLog(nodeID).Warn("没能让对端收掉没人用的终端，它会按保留时长回收", "session", late.ID, "err", err)
+		}
+	}, &reply)
+	if err != nil {
+		return "", err
+	}
+	switch {
+	case reply.Error == shellDisabled:
+		return "", ErrShellDisabled
+	case reply.Error == openShellUnsupported:
+		return "", ErrOpenShellUnsupported
+	case reply.Error != "":
+		return "", &TargetError{Reason: reply.Error}
+	case reply.ID == "":
+		return "", ErrOpenShellUnsupported
+	}
+	return reply.ID, nil
+}
+
+// sessionsRequest 向节点发 sessions@webssh 请求。
 func (d *Dialer) sessionsRequest(ctx context.Context, nodeID, typ string, q sessionsQuery) (sessionsReply, error) {
 	var reply sessionsReply
+	err := d.request(ctx, nodeID, 6, ErrSessionsUnsupported, typ, func(int) ([]byte, error) { return ssh.Marshal(&q), nil }, nil, &reply)
+	if err != nil {
+		return reply, err
+	}
+	return reply, sessionsError(reply.Error)
+}
+
+// sessionsError 把会话请求应答里的错误码变成错误。
+func sessionsError(code string) error {
+	switch code {
+	case "":
+		return nil
+	case sessionsDisabled:
+		return ErrSessionsDisabled
+	case sessionGone:
+		return ErrSessionGone
+	}
+	return fmt.Errorf("tunnel: 对端拒绝了请求（%s）", code)
+}
+
+// request 向节点发一个要应答的全局请求，应答（JSON）解到 out 里。隧道协商下来的版本低于
+// minProto、对端不认识这个请求或应答看不懂时返回 unsupported。payload 按协商的版本给出内容。
+// 只为这一问而建的隧道，问完就关掉。late 不为 nil 时，本机因为 ctx 结束不再等之后对端才到的
+// 肯定应答交给它处理（在另一个 goroutine 里）。
+func (d *Dialer) request(ctx context.Context, nodeID string, minProto int, unsupported error, typ string, payload func(proto int) ([]byte, error), late func(payload []byte), out any) error {
 	d.mu.Lock()
 	existed := d.tunnels[nodeID] != nil
 	d.mu.Unlock()
 	t, err := d.tunnel(ctx, nodeID)
 	if err != nil {
-		return reply, err
+		return err
 	}
 	d.mu.Lock()
 	if !existed {
@@ -267,8 +351,12 @@ func (d *Dialer) sessionsRequest(ctx context.Context, nodeID, typ string, q sess
 			d.drop(nodeID, t)
 		}
 	}()
-	if t.proto < 6 {
-		return reply, ErrSessionsUnsupported
+	if t.proto < minProto {
+		return unsupported
+	}
+	body, err := payload(t.proto)
+	if err != nil {
+		return err
 	}
 	type result struct {
 		ok      bool
@@ -277,29 +365,28 @@ func (d *Dialer) sessionsRequest(ctx context.Context, nodeID, typ string, q sess
 	}
 	done := make(chan result, 1)
 	go func() {
-		ok, payload, err := t.client.SendRequest(typ, true, ssh.Marshal(&q))
+		ok, payload, err := t.client.SendRequest(typ, true, body)
 		done <- result{ok, payload, err}
 	}()
 	select {
 	case r := <-done:
 		if r.err != nil {
-			return reply, r.err
+			return r.err
 		}
-		if !r.ok || json.Unmarshal(r.payload, &reply) != nil {
-			return reply, ErrSessionsUnsupported
+		if !r.ok || json.Unmarshal(r.payload, out) != nil {
+			return unsupported
 		}
 	case <-ctx.Done():
-		return reply, ctx.Err()
+		if late != nil {
+			go func() {
+				if r := <-done; r.err == nil && r.ok {
+					late(r.payload)
+				}
+			}()
+		}
+		return ctx.Err()
 	}
-	switch reply.Error {
-	case "":
-		return reply, nil
-	case sessionsDisabled:
-		return reply, ErrSessionsDisabled
-	case sessionGone:
-		return reply, ErrSessionGone
-	}
-	return reply, fmt.Errorf("tunnel: 对端拒绝了请求（%s）", reply.Error)
+	return nil
 }
 
 // Caps 问指定的节点现在允许哪些可选功能。旧版本的节点什么都不允许。
