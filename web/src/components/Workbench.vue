@@ -41,7 +41,9 @@ import { adopt, applyStored, canAdd, detach, hostOf, keepUnseen, membersOf, swap
 import FilePane from './FilePane.vue'
 import IconBtn from './IconBtn.vue'
 import LoginForm from './LoginForm.vue'
-import SessionsPanel, { type LocalView } from './SessionsPanel.vue'
+import { LOCAL_TARGET } from '../sessionsNav'
+import SessionsDialog from './SessionsDialog.vue'
+import type { LocalView } from './SessionsPanel.vue'
 import SettingsDialog, { type SettingsSection } from './SettingsDialog.vue'
 import TerminalPane, { type PaneState } from './TerminalPane.vue'
 
@@ -934,10 +936,10 @@ function openMate(t: Tab, target: Asset | RemoteTerminal | 'local' | { tab: stri
 // 接入之后的断线重连在 Agent 里做（对方重启、网络中断都自己接上），这里不用管。
 
 const PEER = 'peer'
-// 正在看哪一台 Agent 的会话列表；null 是没在看。
-const peerNode = ref<RemoteTerminal | null>(null)
-const peerView = sticky(peerNode)
-const peerPanel = ref<InstanceType<typeof SessionsPanel>>()
+// 会话管理窗口正在看谁的会话：LOCAL_TARGET 是本机，否则是另一台 Agent 的节点 ID；null 是窗口关着。
+const sessionsTarget = ref<string | null>(null)
+const sessionsView = sticky(sessionsTarget)
+const sessionsDlg = ref<InstanceType<typeof SessionsDialog>>()
 async function attachPeer(node: string, sessionId: string) {
   if (connecting.value) return
   connecting.value = 'peer:' + sessionId
@@ -953,13 +955,13 @@ async function attachPeer(node: string, sessionId: string) {
       activeTab.value = session.id
       if (session.transport === 'tailscale') window.setTimeout(refreshVia, 1500)
     }
-    peerNode.value = null
+    sessionsTarget.value = null
     if (narrow.value) drawerOpen.value = false
   } catch (e) {
     const err = e as ApiError
     if (err.code === 'UNAUTHORIZED' || err.code === 'VAULT_LOCKED') emit('refresh')
     else message.error(err.message, { duration: 8000, closable: true })
-    peerPanel.value?.load()
+    sessionsDlg.value?.load()
   } finally {
     connecting.value = ''
   }
@@ -972,12 +974,11 @@ async function endPeer(node: string, sessionId: string, title: string) {
   } catch (e) {
     message.error((e as ApiError).message, { duration: 8000, closable: true })
   }
-  peerPanel.value?.load()
+  sessionsDlg.value?.load()
 }
 
 // ---- 会话列表 ----
 
-const sessionsOpen = ref(false)
 // 列表里每个会话在这个浏览器里的情况：角色和路径文字。
 const localViews = computed(() => {
   const out: Record<string, LocalView> = {}
@@ -1007,8 +1008,7 @@ async function gotoSession(id: string) {
   const host = hostOf(tabs.value, t)
   activeTab.value = host.id
   focusPane(host, t)
-  sessionsOpen.value = false
-  peerNode.value = null
+  sessionsTarget.value = null
 }
 async function takeSession(id: string) {
   if (termTab(id)) return void panes.get(id)?.take()
@@ -1567,8 +1567,8 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
                   :key="r.node"
                   :class="{ busy: connecting === 'remote:' + r.node }"
                   tabindex="0"
-                  @dblclick="r.shell ? connectRemote(r.node) : (peerNode = r)"
-                  @keydown.enter.self="r.shell ? connectRemote(r.node) : (peerNode = r)"
+                  @dblclick="r.shell ? connectRemote(r.node) : (sessionsTarget = r.node)"
+                  @keydown.enter.self="r.shell ? connectRemote(r.node) : (sessionsTarget = r.node)"
                 >
                   <span class="avatar" :class="{ live: liveRemotes.has(r.node) }">
                     <LoaderCircle v-if="connecting === 'remote:' + r.node" :size="15" class="spin" />
@@ -1579,7 +1579,7 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
                     <div class="addr">{{ r.shell ? `另一台 Agent 所在机器的 shell${r.files ? '和文件' : ''}` : '另一台 Agent，可以查看和接入它的会话' }}</div>
                   </div>
                   <span class="row-actions" @dblclick.stop>
-                    <IconBtn label="查看这台 Agent 的会话" small @click="peerNode = r"><List :size="13" /></IconBtn>
+                    <IconBtn label="查看这台 Agent 的会话" small @click="sessionsTarget = r.node"><List :size="13" /></IconBtn>
                     <IconBtn v-if="r.shell && r.files" label="打开这台机器的文件" small :disabled="!!connecting" @click="connectNodeFiles(r.node)"><FolderOpen :size="13" /></IconBtn>
                     <IconBtn v-if="r.shell" label="打开" small :disabled="!!connecting" @click="connectRemote(r.node)"><Play :size="13" /></IconBtn>
                   </span>
@@ -1700,13 +1700,7 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
           </div>
         </div>
         <IconBtn v-if="activeTerminal" label="复制选中内容" @click="copyTermSelection"><Copy :size="16" /></IconBtn>
-        <NPopover v-if="status.unlocked" v-model:show="sessionsOpen" trigger="click" placement="bottom-end" :show-arrow="false" style="padding: 0">
-          <template #trigger>
-            <!-- 弹出层要直接挂在一个元素上，所以这里不用带悬停说明的 IconBtn。 -->
-            <button type="button" class="icon-btn" :class="{ accent: sessionsOpen }" aria-label="会话列表" title="会话列表"><List :size="16" /></button>
-          </template>
-          <SessionsPanel :local="localViews" @goto="gotoSession" @take="takeSession" @close="closeSession" />
-        </NPopover>
+        <IconBtn v-if="status.unlocked" label="会话管理" :accent="!!sessionsTarget" @click="sessionsTarget = LOCAL_TARGET"><List :size="16" /></IconBtn>
         <IconBtn v-if="activeTerminal" label="分屏：在右边再开一个终端" :accent="!!activeHost?.split" @click="splitTerm"><Columns2 :size="16" /></IconBtn>
         <IconBtn v-if="activeAsset" label="打开这台主机的文件" :disabled="!!connecting" @click="connect(activeAsset.asset, undefined, activeAsset.path, true)">
           <LoaderCircle v-if="connecting === activeAsset.asset.id" :size="16" class="spin" />
@@ -1933,24 +1927,20 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
       @changed="emit('refresh')"
     />
 
-    <NModal :show="!!peerNode" :auto-focus="false" @update:show="(v: boolean) => v || (peerNode = null)">
-      <div class="dialog" role="dialog" aria-modal="true" :aria-label="`${peerView?.name ?? ''} 上的终端会话`">
-        <SessionsPanel
-          v-if="peerView"
-          ref="peerPanel"
-          :key="peerView.node"
-          :node="peerView.node"
-          :node-name="peerView.name"
-          :local="localViews"
-          @goto="gotoSession"
-          @attach="(sid) => attachPeer(peerView!.node, sid)"
-          @end="(sid, title) => endPeer(peerView!.node, sid, title)"
-        />
-        <footer>
-          <NButton @click="peerNode = null">关闭</NButton>
-        </footer>
-      </div>
-    </NModal>
+    <SessionsDialog
+      ref="sessionsDlg"
+      :show="!!sessionsTarget"
+      :target="sessionsView ?? LOCAL_TARGET"
+      :remotes="remotes"
+      :local="localViews"
+      @update:target="(id) => sessionsTarget && (sessionsTarget = id)"
+      @close="sessionsTarget = null"
+      @goto="gotoSession"
+      @take="takeSession"
+      @close-session="closeSession"
+      @attach="attachPeer"
+      @end="endPeer"
+    />
 
     <NModal v-model:show="folderDlg.show" :auto-focus="false" @after-enter="focusFolderInput">
       <div class="dialog narrow" role="dialog" aria-modal="true"><form @submit.prevent="submitFolder">

@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { NButton } from 'naive-ui'
 import { api, type ApiError, type PeerSession, type SessionInfo } from '../api'
 
-// 会话列表：这台 Agent 上这个浏览器能附着的全部终端会话。
+// 会话列表：这台 Agent 上这个浏览器能附着的全部终端会话。放在会话管理窗口（SessionsDialog）的右侧。
 // 每 3 秒取一次。本端的角色和路径文字由工作台给（它们来自各个面板自己的数据流）。
 //
 // 给了 node 时列的是另一台 Agent 上的会话：数据从那台 Agent 取，操作换成"接入"和"结束会话"。
@@ -72,7 +72,6 @@ defineExpose({ load })
 
 <template>
   <div v-if="node" class="sessions">
-    <div class="head">"{{ nodeName || node }}"上的终端会话</div>
     <p class="lead">接入之后可以旁观，也可以接管控制。关闭接入的标签只是不再接入，那边的会话继续运行；"结束会话"才会让它结束。</p>
     <p v-if="failed" class="callout warn">{{ failed }}</p>
     <p v-else-if="loaded && !peers.length" class="empty">那台 Agent 上现在没有终端会话。</p>
@@ -102,7 +101,6 @@ defineExpose({ load })
     </table>
   </div>
   <div v-else class="sessions">
-    <div class="head">这台 Agent 上的终端会话</div>
     <p v-if="failed" class="callout warn">取不到会话列表：{{ failed }}</p>
     <p v-else-if="loaded && !rows.length" class="empty">没有终端会话。</p>
     <table v-else-if="rows.length">
@@ -135,8 +133,8 @@ defineExpose({ load })
 </template>
 
 <style scoped>
-.sessions { min-width: 520px; max-width: 760px; max-height: 60vh; overflow: auto; padding: 12px 14px; font-size: 13px; }
-.head { font-weight: 600; margin-bottom: 8px; }
+/* 宽度跟着会话管理窗口，表格太宽时自己横向滚动。 */
+.sessions { overflow-x: auto; font-size: 13px; }
 .lead { margin: 0 0 10px; color: var(--muted); line-height: 1.6; }
 .empty { color: var(--muted); margin: 8px 0; }
 table { width: 100%; border-collapse: collapse; }
