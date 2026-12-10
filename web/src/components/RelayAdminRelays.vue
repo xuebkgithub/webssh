@@ -142,7 +142,7 @@ async function close(row: RelayRow) {
     <div v-else-if="rows.length" class="ra-scroll">
       <table>
         <thead>
-          <tr><th>种类</th><th>用户</th><th>目标节点</th><th>来源地址</th><th>状态</th><th>开始</th><th>最近有数据</th><th>上行</th><th>下行</th><th></th></tr>
+          <tr><th>种类</th><th>用户</th><th>目标节点</th><th>来源地址</th><th>状态</th><th>会话</th><th>开始</th><th>最近有数据</th><th>上行</th><th>下行</th><th></th></tr>
         </thead>
         <tbody>
           <tr v-for="r in rows" :key="r.id" :class="{ off: r.state !== 'active' }">
@@ -151,6 +151,7 @@ async function close(row: RelayRow) {
             <td class="mono clip" :title="r.nodeText">{{ r.nodeText }}</td>
             <td class="mono clip" :title="r.source">{{ r.source }}</td>
             <td :class="{ ok: r.state === 'active' }">{{ r.stateText }}</td>
+            <td class="num">{{ r.sessionsText }}</td>
             <td>{{ r.sinceText }}</td>
             <td>{{ r.lastActiveText }}</td>
             <td class="num">{{ r.upText }}</td>
@@ -163,6 +164,6 @@ async function close(row: RelayRow) {
       </table>
     </div>
     <RelayAdminPager v-if="loaded && total > 0" :info="info" :busy="refreshing" @prev="turn(-1)" @next="turn(1)" />
-    <p class="hint foot">一条隧道是一对 Agent 之间的连接，上面可以有好几个终端、文件和转发的会话；关闭它，这些会话一起断开，Agent 需要时会重连。</p>
+    <p class="hint foot">一条隧道是一对 Agent 之间的连接，上面可以有好几个终端、文件和转发的会话；关闭它，这些会话一起断开，Agent 需要时会重连。会话数是对方的 Agent 自报的，“未上报”表示它的版本较旧，不是没有会话；只想断开其中一个会话的话去“会话”页。</p>
   </div>
 </template>

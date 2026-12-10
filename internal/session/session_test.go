@@ -1156,3 +1156,73 @@ func TestSkipWrapsRingCorrectly(t *testing.T) {
 		t.Fatalf("绕过一圈之后: %q base=%d", replay, base)
 	}
 }
+
+// CloseWith：带原因的关闭。附着的一方在退出事件里看到这个原因；普通的 Close 不带。
+func TestCloseWithReason(t *testing.T) {
+	m := newMgr()
+	defer m.Shutdown()
+	exitOf := func(sub *Subscriber) *Info {
+		t.Helper()
+		for {
+			select {
+			case ev := <-sub.C:
+				if ev.Exit != nil {
+					return ev.Exit
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("没有收到退出事件")
+			}
+		}
+	}
+	s := m.Add(newFake(), Meta{Cols: 80, Rows: 24})
+	sub, _, _, _ := s.Attach()
+	if err := m.CloseWith(s.ID(), "Relay 管理员断开了这个会话"); err != nil {
+		t.Fatal(err)
+	}
+	// ExitFinal：这不是断线，界面不该自动重新连接。
+	if info := exitOf(sub); !info.Exited || info.ExitError != "Relay 管理员断开了这个会话" || !info.ExitFinal {
+		t.Fatalf("退出事件里的原因：%+v", info)
+	}
+	if _, err := m.Get(s.ID()); !errors.Is(err, ErrGone) {
+		t.Fatalf("关闭之后不该还在：%v", err)
+	}
+	if err := m.CloseWith(s.ID(), "再来一次"); !errors.Is(err, ErrGone) {
+		t.Fatalf("不存在的会话：%v", err)
+	}
+
+	s2 := m.Add(newFake(), Meta{Cols: 80, Rows: 24})
+	sub2, _, _, _ := s2.Attach()
+	if err := m.Close(s2.ID()); err != nil {
+		t.Fatal(err)
+	}
+	if info := exitOf(sub2); info.ExitError != "" || info.ExitFinal {
+		t.Fatalf("用户自己关的不该带原因：%+v", info)
+	}
+}
+
+// WillClose：先记下原因，终端随后自己结束（比如对端先一步收掉了它）时，附着的一方看到的
+// 也是这个原因，不是一个没头没尾的退出码。
+func TestWillCloseReasonSurvivesEarlyExit(t *testing.T) {
+	m := newMgr()
+	defer m.Shutdown()
+	f := newFake()
+	s := m.Add(f, Meta{Cols: 80, Rows: 24})
+	sub, _, _, _ := s.Attach()
+	s.WillClose("Relay 管理员断开了这个会话")
+	_ = f.pw.Close() // 终端自己结束，早于 CloseWith
+	var info *Info
+	for info == nil {
+		select {
+		case ev := <-sub.C:
+			info = ev.Exit
+		case <-time.After(2 * time.Second):
+			t.Fatal("没有收到退出事件")
+		}
+	}
+	if info.ExitError != "Relay 管理员断开了这个会话" || !info.ExitFinal {
+		t.Fatalf("退出事件里的原因：%+v", info)
+	}
+	if err := m.CloseWith(s.ID(), "Relay 管理员断开了这个会话"); err != nil {
+		t.Fatal(err)
+	}
+}

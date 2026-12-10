@@ -348,8 +348,8 @@ func TestRelayAdminProxy(t *testing.T) {
 	}
 
 	// 每条路由都要登录；没有登录时管理端口收不到请求。
-	if len(e.auth) != 12 {
-		t.Fatalf("登记了 %d 条路由，应是 3 条设置加 9 条转交: %v", len(e.auth), e.auth)
+	if len(e.auth) != 14 {
+		t.Fatalf("登记了 %d 条路由，应是 3 条设置加 11 条转交（v0.9.12 起多了会话的两条）: %v", len(e.auth), e.auth)
 	}
 	for pattern, auth := range e.auth {
 		if !auth {

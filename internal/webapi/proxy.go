@@ -49,7 +49,7 @@ func (s *Server) resumeDial(ctx context.Context, sessionID, nodeID, resumeID str
 	}
 	dctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	conn, err := s.dialer.Resume(dctx, nodeID, resumeID)
+	conn, err := s.dialer.Resume(tunnel.WithLabel(dctx, s.sessionLabel(sessionID)), nodeID, resumeID)
 	clog := s.sessionLog(s.connLog, sessionID)
 	if err == nil {
 		clog.Info("已重新拨到出口节点，续传会话", "session", sessionID, "node", nodeID)

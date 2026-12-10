@@ -36,6 +36,7 @@ func (s *Server) handleCloseSession(w http.ResponseWriter, r *http.Request) erro
 	if err := s.sessions.Close(r.PathValue("id")); err != nil {
 		return err
 	}
+	s.relayLabels.Delete(info.ID)
 	if info.Kind == kindFiles {
 		mid, mname := info.Meta.Machine()
 		logx.Machine(s.filesLog, mid, mname).Info("已关闭文件会话", "session", info.ID, "from", r.RemoteAddr)
@@ -358,7 +359,9 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) error {
 						return
 					}
 				case ev.Exit != nil:
-					sendJSON(map[string]any{"t": "exit", "code": ev.Exit.ExitCode, "error": ev.Exit.ExitError})
+					// final：会话是被有意关掉的（例如 Relay 的管理员断开了它），error 是原因；
+					// 界面据此不自动重新连接。
+					_ = sendJSON(map[string]any{"t": "exit", "code": ev.Exit.ExitCode, "error": ev.Exit.ExitError, "final": ev.Exit.ExitFinal})
 					conn.Close(websocket.StatusNormalClosure, "exit")
 					return
 				case ev.Kicked:

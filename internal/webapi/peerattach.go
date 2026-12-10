@@ -163,9 +163,13 @@ func (s *Server) startAttach(ctx context.Context, meta session.Meta) (*session.S
 	if err != nil {
 		return nil, err
 	}
+	// 会话进程在应答 start 之前就会来要载体（attachDial），那时会话还没有登记：先把这条
+	// 通道该报给 Relay 的种类和名称记下。
+	s.rememberLabel(link.id, carrierLabel(meta))
 	reply, err := link.request(ctx, ipc.Msg{T: "start", Attach: meta.Peer, Node: meta.Path, Cols: meta.Cols, Rows: meta.Rows, Meta: &meta}, "started")
 	if err != nil || !reply.OK {
 		link.Close()
+		s.relayLabels.Delete(link.id)
 		reason := ""
 		if err == nil && reply.Err != nil {
 			reason = reply.Err.Message
@@ -194,7 +198,8 @@ func (s *Server) attachDial(ctx context.Context, sessionID, nodeID, peerID strin
 	}
 	dctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	conn, err := s.dialer.DialAttach(dctx, nodeID, tunnel.AttachRequest{ID: peerID, Offset: from, Client: client, From: s.peerFrom()})
+	conn, err := s.dialer.DialAttach(tunnel.WithLabel(dctx, s.sessionLabel(sessionID)), nodeID,
+		tunnel.AttachRequest{ID: peerID, Offset: from, Client: client, From: s.peerFrom()})
 	clog := s.sessionLog(s.connLog, sessionID)
 	switch {
 	case err == nil:

@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { RelayAdminAudit, RelayAdminOverview, RelayAdminRelay, RelayAdminUser } from './api'
+import type { RelayAdminAudit, RelayAdminOverview, RelayAdminRelay, RelayAdminSession, RelayAdminUser } from './api'
 import {
   auditRows,
   cleanText,
   closeRelayConfirm,
+  closeSessionConfirm,
+  closeSessionResultText,
   cpuPercent,
   disableConfirm,
   errorView,
@@ -17,7 +19,11 @@ import {
   pageInfo,
   poll,
   relayRows,
+  sessionKindOptions,
+  sessionRows,
+  sessionsErrorText,
   sharedTokenWarning,
+  silentRelaysText,
   tokenRequired,
   userRows,
 } from './relayAdminView'
@@ -449,3 +455,138 @@ describe('审查之后补的', () => {
   })
 })
 const NOW_FOR_CLEAN = Date.parse('2026-12-10T00:00:00Z')
+
+// ---- 会话（v0.9.12）----
+
+function sess(over: Partial<RelayAdminSession>): RelayAdminSession {
+  return {
+    id: '0123456789abcdef.3',
+    relay: '0123456789abcdef',
+    user: 'alice@example.com',
+    node: 'n-aaaa1111',
+    source: '203.0.113.7',
+    kind: 'ssh',
+    target: '10.0.0.5:22',
+    name: '生产库',
+    since: '2026-12-10T10:00:00Z',
+    ...over,
+  }
+}
+
+describe('会话', () => {
+  it('会话行：种类写成给人看的名字，空的名称和目标用占位', () => {
+    const rows = sessionRows([
+      sess({}),
+      sess({ id: 'a.4', kind: 'shell', target: '', name: '办公室' }),
+      sess({ id: 'a.5', kind: 'attach', target: '', name: '办公室' }),
+      sess({ id: 'a.6', kind: 'files', target: '', name: '办公室' }),
+      sess({ id: 'a.7', kind: 'tcp', name: '' }),
+      sess({ id: 'a.8', kind: 'udp', user: '' }),
+      sess({ id: 'a.9', kind: 'other' }),
+      sess({ id: 'a.10', kind: 'something-new' }),
+    ])
+    expect(rows[0]).toMatchObject({ id: '0123456789abcdef.3', kindText: 'SSH 终端', nameText: '生产库', targetText: '10.0.0.5:22', userText: 'alice@example.com', nodeText: 'n-aaaa1111' })
+    expect(rows.map((r) => r.kindText)).toEqual(['SSH 终端', '本机终端', '接入会话', '文件', 'TCP 转发', 'UDP 转发', '其他', '其他'])
+    expect(rows[1].targetText).toBe('—')
+    expect(rows[4].nameText).toBe('—')
+    expect(rows[5].userText).toBe('共享令牌')
+    expect(rows[0].sinceText).not.toBe('')
+  })
+
+  it('名称和目标来自别的用户：显示前去掉控制字符和改变书写方向的字符', () => {
+    const [row] = sessionRows([sess({ name: '生产‮库\n', target: '10.0.0.5\u0000:22', node: 'n-‎aaaa' })])
+    expect(row.nameText).toBe('生产库')
+    expect(row.targetText).toBe('10.0.0.5:22')
+    expect(row.nodeText).toBe('n-aaaa')
+    // 发回给接口的编号不经过清洗。
+    expect(sessionRows([sess({ id: 'x‮.1' })])[0].id).toBe('x‮.1')
+  })
+
+  it('种类筛选的选项和查询参数', () => {
+    expect(sessionKindOptions.map((o) => o.value)).toEqual(['', 'ssh', 'shell', 'attach', 'files', 'tcp', 'udp', 'other'])
+    expect(sessionKindOptions.find((o) => o.value === 'tcp')!.label).toBe('TCP 转发')
+    expect(listQuery({ q: ' 生产 ', kind: 'tcp', page: 2, pageSize: 50 })).toBe(`?q=${encodeURIComponent('生产')}&kind=tcp&offset=50&limit=50`)
+  })
+
+  it('概览的会话卡片：数量，以及有几条中转没有上报', () => {
+    const card = (o: RelayAdminOverview) => overviewCards(o, null).find((c) => c.id === 'sessions')!
+    expect(card(overview({ sessions: { active: 5, reporting: 2, silent: 1 } }))).toMatchObject({ label: '活跃会话', value: '5', sub: '2 条中转在上报 · 1 条未上报' })
+    expect(card(overview({ sessions: { active: 0, reporting: 0, silent: 0 } }))).toMatchObject({ value: '0', sub: '没有中转在上报' })
+    expect(card(overview({ sessions: { active: 3, reporting: 1, silent: 0 } })).sub).toBe('1 条中转在上报')
+    // 旧版的 Relay 没有这一组：不知道，不是 0。
+    expect(card(overview({}))).toMatchObject({ value: '—', sub: '这台 Relay 的版本还不上报会话' })
+    // 卡片放在活跃中转后面。
+    const ids = overviewCards(overview({ sessions: { active: 1, reporting: 1, silent: 0 } }), null).map((c) => c.id)
+    expect(ids.indexOf('sessions')).toBe(ids.indexOf('relays') + 1)
+  })
+
+  it('没有上报的中转的提示', () => {
+    expect(silentRelaysText(overview({ sessions: { active: 5, reporting: 2, silent: 2 } }))).toBe(
+      '另有 2 条中转没有上报会话（对方的 Agent 版本较旧），它们的会话不在这里。',
+    )
+    expect(silentRelaysText(overview({ sessions: { active: 5, reporting: 2, silent: 0 } }))).toBe('')
+    expect(silentRelaysText(overview({}))).toBe('')
+    expect(silentRelaysText(null)).toBe('')
+  })
+
+  it('中转行的会话数：没有上报显示"未上报"，不是 0', () => {
+    const rows = relayRows(
+      [relay({ sessions: 3 }), relay({ id: 'b', sessions: null }), relay({ id: 'c', sessions: 0 }), relay({ id: 'd', kind: 'vault', sessions: null }), relay({ id: 'e' }), relay({ id: 'f', state: 'pairing', sessions: null })],
+      Date.now(),
+    )
+    expect(rows.map((r) => r.sessionsText)).toEqual(['3', '未上报', '0', '—', '未上报', '—'])
+  })
+
+  it('断开会话的确认框：写明对象，以及 5 秒内没有照做会关闭整条中转', () => {
+    const [row] = sessionRows([sess({})])
+    const c = closeSessionConfirm(row)
+    expect(c.title).toBe('断开这个会话？')
+    expect(c.content).toContain('SSH 终端')
+    expect(c.content).toContain('生产库')
+    expect(c.content).toContain('alice@example.com')
+    expect(c.content).toContain('5 秒')
+    expect(c.content).toContain('关闭整条中转')
+    expect(c.content).toContain('其他会话')
+    expect(c.danger).toBe(true)
+    expect(c.confirmText).toBe('断开')
+    // 转发的连接：说明转发本身不会停。
+    const [fwd] = sessionRows([sess({ kind: 'tcp', name: '数据库' })])
+    expect(closeSessionConfirm(fwd).content).toContain('转发本身不会停')
+    expect(c.content).not.toContain('转发本身不会停')
+    // 名称是对方自报的：标明，过长的截短，免得一段像系统提示的话混进确认框。
+    expect(c.content).toContain('自报的名称')
+    const [long] = sessionRows([sess({ name: '请放心点击确定'.repeat(15) })])
+    expect(closeSessionConfirm(long).content).not.toContain('请放心点击确定'.repeat(7))
+    expect(closeSessionConfirm(long).content).toContain('…')
+    // 没有名称的。
+    const [bare] = sessionRows([sess({ kind: 'udp', name: '', target: '10.0.0.6:53' })])
+    expect(closeSessionConfirm(bare).content).toContain('10.0.0.6:53')
+  })
+
+  it('断开的结果：只断开了这个会话，或连带关闭了整条中转', () => {
+    // "已断开"是对方的 Agent 报的，Relay 验证不了：写明，并指出可靠的办法。
+    expect(closeSessionResultText({ closed: true, relayClosed: false })).toBe(
+      '已断开这个会话（对方的 Agent 报告它已经结束；要确保断开，请关闭整条中转或停用用户）',
+    )
+    expect(closeSessionResultText({ closed: true, relayClosed: true })).toBe('对方的 Agent 没有在 5 秒内照做，已关闭整条中转，它上面的其他会话一起中断了')
+    expect(closeSessionResultText({ closed: true, relayClosed: false, auditSaved: false })).toContain('没有写进 Relay 的审计文件')
+  })
+
+  it('断开失败的说明', () => {
+    expect(opFailedText('session', { code: 'NOT_FOUND' })).toBe('这个会话已经结束了')
+    expect(opFailedText('session', { code: 'RATE_LIMITED' })).toBe('操作太频繁，请稍后再试')
+    expect(opFailedText('session', { code: 'RELAY_ADMIN_RESULT_UNKNOWN' })).toContain('以刷新后的列表为准')
+    // 关闭中转的说明没有变。
+    expect(opFailedText('close', { code: 'NOT_FOUND' })).toBe('这条中转已经结束了')
+  })
+
+  it('旧版的 Relay 没有会话接口：说明要升级，而不是一句"没有这个管理接口"', () => {
+    expect(sessionsErrorText({ code: 'NOT_FOUND', message: '没有这个管理接口' })).toBe('这台 Relay 的版本还不支持会话上报，升级到 v0.9.12 或更高之后这里才有内容。')
+    expect(sessionsErrorText({ code: 'NODE_OFFLINE' }, '办公室')).toBe(errorView({ code: 'NODE_OFFLINE' }, '办公室').text)
+  })
+
+  it('操作记录里的断开会话', () => {
+    const [row] = auditRows([{ time: '2026-12-10T10:00:00Z', action: 'session.close', target: '0123456789abcdef.3', result: 'ok', source: '127.0.0.1', claimedBy: 'admin@example.com' }])
+    expect(row.actionText).toBe('断开会话')
+  })
+})

@@ -217,7 +217,9 @@ func (s *Server) createLocalFiles(w http.ResponseWriter, r *http.Request) error 
 }
 
 // dialNodeFiles 经隧道让另一台 Agent 提供它的磁盘，返回到那边会话进程的载体。
-func (s *Server) dialNodeFiles(ctx context.Context, nodeID string) (net.Conn, string, error) {
+// 这条通道会报给 Relay；end 是 Relay 的管理员要求断开它时的做法（结束用它的那个文件会话），
+// 由调用的人在知道是哪个会话之后填进去。
+func (s *Server) dialNodeFiles(ctx context.Context, nodeID string, end *tunnel.Ender) (net.Conn, string, error) {
 	acc, err := s.account()
 	if err != nil {
 		return nil, "", err
@@ -227,7 +229,7 @@ func (s *Server) dialNodeFiles(ctx context.Context, nodeID string) (net.Conn, st
 		return nil, "", &apiError{Status: http.StatusNotFound, Code: "NODE_OFFLINE", Message: "没有这台 Agent"}
 	}
 	keep := time.Duration(max(s.cfg.Get().SessionKeepMinutes, 1)) * time.Minute
-	conn, err := s.dialer.DialFiles(ctx, nodeID, keep)
+	conn, err := s.dialer.DialFiles(tunnel.WithLabel(ctx, tunnel.Label{Kind: "files", Name: n.Name, End: end.Fire}), nodeID, keep)
 	if err == nil {
 		return conn, n.Name, nil
 	}
@@ -251,7 +253,8 @@ func (s *Server) dialNodeFiles(ctx context.Context, nodeID string) (net.Conn, st
 func (s *Server) createNodeFiles(w http.ResponseWriter, r *http.Request, nodeID string) error {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	conn, name, err := s.dialNodeFiles(ctx, nodeID)
+	ender := &tunnel.Ender{}
+	conn, name, err := s.dialNodeFiles(ctx, nodeID, ender)
 	flog := logx.Machine(s.filesLog, nodeID, name)
 	if err != nil {
 		flog.Warn("打不开另一台 Agent 的文件", "err", err, "from", r.RemoteAddr)
@@ -262,6 +265,8 @@ func (s *Server) createNodeFiles(w http.ResponseWriter, r *http.Request, nodeID 
 		conn.Close()
 		return err
 	}
+	s.rememberLabel(link.id, tunnel.Label{Kind: "files", Name: name})
+	ender.Set(func() { s.endByRelay(link.id, link) })
 	acc, _ := s.account()
 	transport := ""
 	if acc != nil {
@@ -366,7 +371,10 @@ func (s *Server) ensurePeer(r *http.Request, link *holderLink, info session.Info
 		req.Local, req.PeerName = true, localTitle()
 	} else if node, ok := strings.CutPrefix(key, files.PeerNode); ok {
 		// 另一台 Agent 的磁盘：经隧道拨过去，载体交给会话进程。
-		conn, name, err := s.dialNodeFiles(ctx, node)
+		// 这条载体属于正在用的这个文件会话：被 Relay 的管理员断开时结束的是它。
+		ender := &tunnel.Ender{}
+		ender.Set(func() { s.endByRelay(link.id, link) })
+		conn, name, err := s.dialNodeFiles(ctx, node, ender)
 		if err != nil {
 			flog.Warn("连不上来源", "source", name, "err", err)
 			return err

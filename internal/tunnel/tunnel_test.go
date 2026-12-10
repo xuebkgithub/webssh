@@ -55,6 +55,7 @@ func echoServer(t *testing.T) string {
 }
 
 type env struct {
+	relay     *relay.Server
 	relayCfg  RelayConfig
 	srv       *httptest.Server
 	node      ssh.Signer
@@ -70,7 +71,7 @@ func setup(t *testing.T) *env {
 	rs.Version = "1.2.3"
 	srv := httptest.NewServer(rs.Handler())
 	t.Cleanup(srv.Close)
-	e := &env{srv: srv, node: newSigner(t), tunnelKey: newSigner(t)}
+	e := &env{relay: rs, srv: srv, node: newSigner(t), tunnelKey: newSigner(t)}
 	e.relayCfg = RelayConfig{URL: "ws" + strings.TrimPrefix(srv.URL, "http"), Token: "secret-token"}
 	e.exit = &Exit{NodeID: "office", Relay: e.relayCfg, HostKey: e.node, TunnelPub: e.tunnelKey.PublicKey(), Version: "t", Log: quiet}
 	ctx, cancel := context.WithCancel(context.Background())

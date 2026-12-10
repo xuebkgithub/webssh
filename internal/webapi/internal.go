@@ -704,6 +704,11 @@ func (l *holderLink) release(terminate bool) {
 		l.s.internal.ended[l.id] = true
 	}
 	l.s.internal.mu.Unlock()
+	if terminate {
+		// 会话到此为止：拨号时为它记下的标签（relayreport.go）一并清掉。只是放下联系、
+		// 会话还在跑的不清，接回来之后续传还要用。
+		l.s.relayLabels.Delete(l.id)
+	}
 	if conn == nil {
 		return
 	}

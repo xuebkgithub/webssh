@@ -54,7 +54,7 @@ func (s *Server) initForwards() {
 			if spec.ExitNode == s.node.NodeID() {
 				return s.dialDirect(ctx, addr, 5*time.Second)
 			}
-			return s.dialer.Dial(ctx, spec.ExitNode, addr)
+			return s.dialer.Dial(tunnel.WithLabel(ctx, forwardLabel("tcp", spec, addr)), spec.ExitNode, addr)
 		},
 		DialUDP: func(ctx context.Context, spec forward.Spec, addr string) (forward.PacketConn, error) {
 			if spec.ExitNode == s.node.NodeID() {
@@ -68,7 +68,7 @@ func (s *Server) initForwards() {
 				}
 				return forward.DirectUDP(c), nil
 			}
-			return s.dialer.DialUDP(ctx, spec.ExitNode, addr)
+			return s.dialer.DialUDP(tunnel.WithLabel(ctx, forwardLabel("udp", spec, addr)), spec.ExitNode, addr)
 		},
 		Probe: func(ctx context.Context, spec forward.Spec) error {
 			if spec.ExitNode == s.node.NodeID() {

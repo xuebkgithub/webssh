@@ -47,6 +47,9 @@ type relayRec struct {
 	state      atomic.Int32
 	lastActive atomic.Int64 // UnixNano
 	up, down   atomic.Int64
+
+	// sess 是发起端报上来的会话，见 sessions.go。
+	sess relaySessions
 }
 
 func (r *relayRec) touch() { r.lastActive.Store(time.Now().UnixNano()) }
@@ -64,6 +67,8 @@ type RelayStat struct {
 	LastActive time.Time `json:"lastActive"`
 	BytesUp    int64     `json:"bytesUp"`
 	BytesDown  int64     `json:"bytesDown"`
+	// Sessions 是这条中转最近一次上报的会话数。没有报过时是 nil：不知道，不是零。
+	Sessions *int `json:"sessions"`
 }
 
 func (r *relayRec) stat() RelayStat {
@@ -71,8 +76,12 @@ func (r *relayRec) stat() RelayStat {
 	if r.state.Load() == relayActive {
 		state = "active"
 	}
-	return RelayStat{ID: r.id, Kind: r.kind, User: r.scope, Node: r.node, Source: r.source, State: state,
+	st := RelayStat{ID: r.id, Kind: r.kind, User: r.scope, Node: r.node, Source: r.source, State: state,
 		Since: r.since, LastActive: time.Unix(0, r.lastActive.Load()), BytesUp: r.up.Load(), BytesDown: r.down.Load()}
+	if total, _, reported := r.sess.snapshot(false); reported {
+		st.Sessions = &total
+	}
+	return st
 }
 
 // addRelay 登记一条中转。cancel 是它的处理函数的取消函数：取消后两端都断开。

@@ -110,6 +110,8 @@ type Server struct {
 	audit *auditLog
 	// flushMu 让统计的落盘一次只有一个在做：取快照和改名之间不被另一次落盘插进来。
 	flushMu sync.Mutex
+	// sessionCloseWait 是请 Agent 断开会话之后等多久，0 表示 5 秒。测试里改短。
+	sessionCloseWait time.Duration
 }
 
 // principal 是通过认证的请求属于谁。scope 是用户的邮箱，用共享令牌的是空串。
@@ -833,8 +835,16 @@ func (s *Server) pipe(parent context.Context, a, b *websocket.Conn, rec *relayRe
 	b.SetReadLimit(1 << 20)
 	lastActive := &rec.lastActive
 	lastActive.Store(time.Now().UnixNano())
+	// 请发起端断开会话时往它那边写文本帧。只在它报过会话之后才会用到，见 relaySessions.beginClose。
+	rec.sess.setSender(func(data []byte) error {
+		wctx, wc := context.WithTimeout(ctx, 5*time.Second)
+		defer wc()
+		return a.Write(wctx, websocket.MessageText, data)
+	})
+	defer rec.sess.end()
 
-	copyFrames := func(dst, src *websocket.Conn, n *atomic.Int64) {
+	// onText 处理 src 一端发来的文本帧，nil 表示丢弃。文本帧不转发、不计流量、不算"有数据"。
+	copyFrames := func(dst, src *websocket.Conn, n *atomic.Int64, onText func([]byte)) {
 		defer cancel()
 		for {
 			typ, data, err := src.Read(ctx)
@@ -842,6 +852,9 @@ func (s *Server) pipe(parent context.Context, a, b *websocket.Conn, rec *relayRe
 				return
 			}
 			if typ != websocket.MessageBinary {
+				if typ == websocket.MessageText && onText != nil {
+					onText(data)
+				}
 				continue
 			}
 			lastActive.Store(time.Now().UnixNano())
@@ -856,8 +869,9 @@ func (s *Server) pipe(parent context.Context, a, b *websocket.Conn, rec *relayRe
 	}
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); copyFrames(b, a, &rec.up) }()
-	go func() { defer wg.Done(); copyFrames(a, b, &rec.down) }()
+	// 会话上报只认发起端的：出口节点一端发来的文本帧照旧丢弃。
+	go func() { defer wg.Done(); copyFrames(b, a, &rec.up, func(data []byte) { rec.report(data, time.Now()) }) }()
+	go func() { defer wg.Done(); copyFrames(a, b, &rec.down, nil) }()
 	go keepalive(ctx, cancel, a)
 	go keepalive(ctx, cancel, b)
 	go func() {

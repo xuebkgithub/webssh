@@ -4,7 +4,7 @@
 // 这里经手的字符串有一部分来自别的用户（邮箱、备注、节点 ID、版本号、来源地址）。
 // 它们只会被原样放进返回的文字里，由界面当文本显示，这里不拼 HTML。
 
-import type { RelayAdminAudit, RelayAdminOpResult, RelayAdminOverview, RelayAdminRelay, RelayAdminUser } from './api'
+import type { RelayAdminAudit, RelayAdminOpResult, RelayAdminOverview, RelayAdminRelay, RelayAdminSession, RelayAdminUser } from './api'
 import { fmtBytes } from './forwardsView'
 import type { ConfirmOptions } from './ui'
 
@@ -92,6 +92,7 @@ export function overviewCards(o: RelayAdminOverview, cpu: number | null): Overvi
     { id: 'users', label: '用户', value: String(o.users.total), sub: `在线 ${o.users.online} · 停用 ${o.users.disabled}` },
     { id: 'nodes', label: '在线节点', value: String(o.nodesOnline) },
     { id: 'relays', label: '活跃中转', value: String(o.relays.active), sub: `配对中 ${o.relays.pairing} · 上限 ${o.relays.max}` },
+    sessionsCard(o),
     o.vault.mode
       ? { id: 'vault', label: '保险库中转', value: String(o.vault.active), sub: `${vaultModes[o.vault.mode] ?? o.vault.mode} · 上限 ${o.vault.max}` }
       : { id: 'vault', label: '保险库中转', value: '没有开启' },
@@ -106,6 +107,22 @@ export function overviewCards(o: RelayAdminOverview, cpu: number | null): Overvi
       sub: `向系统申请 ${fmtBytes(o.resources.sysBytes)} · ${o.resources.goroutines} 个协程`,
     },
   ]
+}
+
+// 会话数是各台 Agent 自报的；没有上报的中转（对方的 Agent 版本较旧）里有多少会话不知道。
+function sessionsCard(o: RelayAdminOverview): OverviewCard {
+  const s = o.sessions
+  if (!s) return { id: 'sessions', label: '活跃会话', value: '—', sub: '这台 Relay 的版本还不上报会话' }
+  const parts: string[] = []
+  if (s.reporting > 0) parts.push(`${s.reporting} 条中转在上报`)
+  if (s.silent > 0) parts.push(`${s.silent} 条未上报`)
+  return { id: 'sessions', label: '活跃会话', value: String(s.active), sub: parts.join(' · ') || '没有中转在上报' }
+}
+
+// 有中转没有上报会话时，会话页上的提示。
+export function silentRelaysText(o: RelayAdminOverview | null) {
+  const n = o?.sessions?.silent ?? 0
+  return n > 0 ? `另有 ${n} 条中转没有上报会话（对方的 Agent 版本较旧），它们的会话不在这里。` : ''
 }
 
 // 有用户、同时还接受共享令牌：被停用的用户换回共享令牌仍然能连，要提醒。
@@ -169,6 +186,8 @@ export interface RelayRow {
   lastActiveText: string
   upText: string
   downText: string
+  // 会话数。没有上报的是"未上报"，不是 0；保险库中转和还在配对的没有会话可言。
+  sessionsText: string
 }
 
 export function relayRows(items: RelayAdminRelay[], now: number): RelayRow[] {
@@ -184,6 +203,48 @@ export function relayRows(items: RelayAdminRelay[], now: number): RelayRow[] {
     lastActiveText: fmtAgo(r.lastActive, now),
     upText: fmtBytes(r.bytesUp),
     downText: fmtBytes(r.bytesDown),
+    sessionsText: typeof r.sessions === 'number' ? String(r.sessions) : r.kind === 'vault' || r.state !== 'active' ? '—' : '未上报',
+  }))
+}
+
+// ---- 会话 ----
+
+const sessionKinds: [string, string][] = [
+  ['ssh', 'SSH 终端'],
+  ['shell', '本机终端'],
+  ['attach', '接入会话'],
+  ['files', '文件'],
+  ['tcp', 'TCP 转发'],
+  ['udp', 'UDP 转发'],
+  ['other', '其他'],
+]
+const sessionKindTexts = new Map(sessionKinds)
+
+export const sessionKindOptions = [{ value: '', label: '全部种类' }, ...sessionKinds.map(([value, label]) => ({ value, label }))]
+
+export interface SessionRow {
+  // 原样的编号，发回给接口用。
+  id: string
+  kind: string
+  kindText: string
+  nameText: string
+  targetText: string
+  userText: string
+  nodeText: string
+  sinceText: string
+}
+
+// 种类、名称、目标、开始时间是别的用户的 Agent 自报的：只当文本显示。
+export function sessionRows(items: RelayAdminSession[]): SessionRow[] {
+  return items.map((s) => ({
+    id: s.id,
+    kind: s.kind,
+    kindText: sessionKindTexts.get(s.kind) ?? '其他',
+    nameText: cleanText(s.name) || '—',
+    targetText: cleanText(s.target) || '—',
+    userText: cleanText(s.user) || SHARED_LABEL,
+    nodeText: cleanText(s.node) || '—',
+    sinceText: fmtTime(s.since),
   }))
 }
 
@@ -201,6 +262,7 @@ export interface AuditRow {
 
 const actionTexts: Record<string, string> = {
   'relay.close': '关闭中转',
+  'session.close': '断开会话',
   'user.kick': '断开连接',
   'user.disable': '停用用户',
   'user.enable': '启用用户',
@@ -314,7 +376,28 @@ export function closeRelayConfirm(r: Pick<RelayRow, 'kindText' | 'userText' | 'n
   }
 }
 
-export type AdminOp = UserAction | 'close'
+// 断开一个会话。Relay 是请对方的 Agent 去断的；对方 5 秒内没有照做，它会关掉整条中转。
+export function closeSessionConfirm(r: Pick<SessionRow, 'kind' | 'kindText' | 'nameText' | 'targetText' | 'userText' | 'nodeText'>): ConfirmOptions {
+  // 名称和目标是对方的 Agent 自报的：截短，并和 Relay 自己知道的用户、节点分开写。
+  const clip = (s: string) => ([...s].length > 40 ? `${[...s].slice(0, 40).join('')}…` : s)
+  const what = r.nameText !== '—' ? `，自报的名称是"${clip(r.nameText)}"` : r.targetText !== '—' ? `，自报的目标是 ${clip(r.targetText)}` : ''
+  const where = r.nodeText !== '—' ? `（经 ${r.nodeText}）` : ''
+  let content = `${r.userText} 的${r.kindText}${where}会被断开${what}。`
+  if (r.kind === 'tcp' || r.kind === 'udp') content += '断开的只是这一条连接，转发本身不会停，对方再连就是一条新的。'
+  else content += '这个会话会结束，不会自己接回来；对方可以重新打开。'
+  content += 'Relay 是请对方的 Agent 去断开的：它在 5 秒内没有照做的话，Relay 会关闭整条中转，这个用户到那个节点的其他会话会一起中断。'
+  return { title: '断开这个会话？', content, confirmText: '断开', danger: true }
+}
+
+export function closeSessionResultText(r: RelayAdminOpResult) {
+  let text = r.relayClosed
+    ? '对方的 Agent 没有在 5 秒内照做，已关闭整条中转，它上面的其他会话一起中断了'
+    : '已断开这个会话（对方的 Agent 报告它已经结束；要确保断开，请关闭整条中转或停用用户）'
+  if (r.auditSaved === false) text += '（这次操作没有写进 Relay 的审计文件，只在它的日志里）'
+  return text
+}
+
+export type AdminOp = UserAction | 'close' | 'session'
 
 export function opResultText(op: AdminOp, label: string, r: RelayAdminOpResult) {
   const n = typeof r.closed === 'number' ? r.closed : 0
@@ -343,6 +426,7 @@ interface ErrLike {
 
 export function opFailedText(op: AdminOp, e: ErrLike) {
   if (op === 'close' && e.code === 'NOT_FOUND') return '这条中转已经结束了'
+  if (op === 'session' && e.code === 'NOT_FOUND') return '这个会话已经结束了'
   if (e.code === 'RATE_LIMITED') return '操作太频繁，请稍后再试'
   if (e.code === 'RELAY_ADMIN_RESULT_UNKNOWN')
     return '请求发出去之后连接断开了，没有等到应答。操作多半已经执行（它可能正好断开了管理连接自己），请以刷新后的列表为准。'
@@ -378,6 +462,12 @@ export function errorView(e: ErrLike, nodeName = ''): ErrorView {
       return { text: e.message ?? '', toSetup: false, fatal: true }
   }
   return { text: e.message || `请求没有成功（${e.code ?? '未知'}）`, toSetup: false, fatal: false }
+}
+
+// 会话页取不到数据时显示什么。旧版的 Relay 没有这个接口，答的是 404。
+export function sessionsErrorText(e: ErrLike, nodeName = '') {
+  if (e.code === 'NOT_FOUND') return '这台 Relay 的版本还不支持会话上报，升级到 v0.9.12 或更高之后这里才有内容。'
+  return errorView(e, nodeName).text
 }
 
 // ---- 定时刷新 ----

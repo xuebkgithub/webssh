@@ -28,7 +28,9 @@ type nodePair struct {
 	homeID, awayID string
 	homeAuth       *lockedBuffer // home 的"登录与账号"日志
 	homeConn       *lockedBuffer // home 的连接日志
+	awayConn       *lockedBuffer // away 的连接日志
 	relay          *gateListener
+	rs             *relay.Server
 }
 
 // gateListener 是 Relay 的监听器：能掐断已有的全部连接，也能暂时不让新连接进来，
@@ -70,7 +72,8 @@ func newNodePairWith(t *testing.T, password string, prepareHome func(*Server)) *
 	const token = "relay-token-0123456789"
 	rs := relay.New(relay.Config{Token: token}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	rts := httptest.NewUnstartedServer(rs.Handler())
-	p := &nodePair{homeAuth: &lockedBuffer{}, homeConn: &lockedBuffer{}, relay: &gateListener{trackingListener: trackingListener{Listener: rts.Listener}}}
+	p := &nodePair{homeAuth: &lockedBuffer{}, homeConn: &lockedBuffer{}, awayConn: &lockedBuffer{}, rs: rs,
+		relay: &gateListener{trackingListener: trackingListener{Listener: rts.Listener}}}
 	rts.Listener = p.relay
 	rts.Start()
 	t.Cleanup(rts.Close)
@@ -82,7 +85,9 @@ func newNodePairWith(t *testing.T, password string, prepareHome func(*Server)) *
 			prepareHome(s)
 		}
 	})
-	p.away = harnessAt(t, t.TempDir())
+	p.away = harnessBuild(t, t.TempDir(), func(s *Server) {
+		s.connLog = slog.New(slog.NewTextHandler(p.awayConn, nil))
+	})
 	for _, h := range []*harness{p.home, p.away} {
 		h.must("POST", "/setup", map[string]any{"serverUrl": base, "email": email})
 		h.must("POST", "/login", map[string]any{"password": password})

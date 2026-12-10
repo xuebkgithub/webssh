@@ -63,9 +63,15 @@ func adminErr(w http.ResponseWriter, status int, code, msg string) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"code": code, "message": msg})
 }
 
+// adminJSON 写出一个 JSON 应答。先编好再写：编不出来时回 500，不留一个空的 200。
 func adminJSON(w http.ResponseWriter, v any) {
+	body, err := json.Marshal(v)
+	if err != nil {
+		adminErr(w, http.StatusInternalServerError, "INTERNAL", "应答编不出来")
+		return
+	}
 	adminHeaders(w)
-	_ = json.NewEncoder(w).Encode(v)
+	_, _ = w.Write(append(body, '\n'))
 }
 
 // AdminHandler 返回管理接口的处理器。没有配置管理令牌时它拒绝一切请求。
@@ -76,6 +82,8 @@ func (s *Server) AdminHandler() http.Handler {
 	mux.HandleFunc("GET /admin/v1/users/{email}", s.adminUser)
 	mux.HandleFunc("GET /admin/v1/relays", s.adminRelays)
 	mux.HandleFunc("GET /admin/v1/audit", s.adminAudit)
+	mux.HandleFunc("GET /admin/v1/sessions", s.adminSessions)
+	mux.HandleFunc("POST /admin/v1/sessions/{id}/close", s.limitOps(s.adminCloseSession))
 	mux.HandleFunc("POST /admin/v1/relays/{id}/close", s.limitOps(s.adminCloseRelay))
 	mux.HandleFunc("POST /admin/v1/users/{email}/kick", s.limitOps(s.adminKick))
 	mux.HandleFunc("POST /admin/v1/users/{email}/disable", s.limitOps(s.adminDisable))
@@ -329,6 +337,18 @@ func (s *Server) adminOverview(w http.ResponseWriter, r *http.Request) {
 			pairing++
 		}
 	}
+	// 会话数是各条中转自报的 total 之和。reporting 和 silent 只数已经对接的隧道：
+	// 还在配对的没有机会报，保险库中转里没有会话。
+	var sessions, reporting, silent int
+	for _, rl := range snap.relays {
+		switch {
+		case rl.Sessions != nil:
+			sessions += *rl.Sessions
+			reporting++
+		case rl.Kind == relayTunnel && rl.State == "active":
+			silent++
+		}
+	}
 	var up, down int64
 	for _, t := range snap.traffic {
 		up += t.BytesUp
@@ -339,6 +359,7 @@ func (s *Server) adminOverview(w http.ResponseWriter, r *http.Request) {
 		"users":       map[string]any{"total": len(users), "online": online, "disabled": disabled},
 		"nodesOnline": len(snap.nodes),
 		"relays":      map[string]any{"active": active, "pairing": pairing, "max": s.cfg.MaxConnections},
+		"sessions":    map[string]any{"active": sessions, "reporting": reporting, "silent": silent},
 		"vault":       map[string]any{"mode": s.VaultMode(), "active": int(s.vaultActive.Load()), "max": s.cfg.VaultMaxConnections},
 		"traffic":     map[string]any{"bytesUp": up, "bytesDown": down},
 		"sharedToken": !s.cfg.SharedTokenOff,
@@ -463,6 +484,62 @@ func (s *Server) adminRelays(w http.ResponseWriter, r *http.Request) {
 		out = append(out, rl)
 	}
 	adminJSON(w, map[string]any{"items": slice(out, offset, limit), "total": len(out)})
+}
+
+// adminSessions 列出各条中转报上来的会话。内容是 Agent 自报的。
+func (s *Server) adminSessions(w http.ResponseWriter, r *http.Request) {
+	offset, limit, ok := page(r)
+	qv := r.URL.Query()
+	kind := qv.Get("kind")
+	if !ok || (kind != "" && kind != sessionKindOther && !sessionKinds[kind]) {
+		badParams(w)
+		return
+	}
+	user, byUser := "", qv.Get("user") != ""
+	if byUser {
+		scope, _, _ := s.adminScope(qv.Get("user"))
+		if qv.Get("user") != adminSharedName && scope == "" {
+			badParams(w) // 写法不对的邮箱
+			return
+		}
+		user = scope
+	}
+	node := qv.Get("node")
+	q := strings.ToLower(strings.TrimSpace(qv.Get("q")))
+	has := func(v string) bool { return strings.Contains(strings.ToLower(v), q) }
+	out := []SessionStat{}
+	for _, ss := range s.Sessions() {
+		if (byUser && ss.User != user) || (node != "" && ss.Node != node) || (kind != "" && ss.Kind != kind) {
+			continue
+		}
+		if q != "" && !has(ss.User) && !has(ss.Node) && !has(ss.Target) && !has(ss.Name) {
+			continue
+		}
+		out = append(out, ss)
+	}
+	adminJSON(w, map[string]any{"items": slice(out, offset, limit), "total": len(out)})
+}
+
+// adminCloseSession 断开一个会话，等到有结果才应答（最长是 sessionCloseWait）。
+func (s *Server) adminCloseSession(w http.ResponseWriter, r *http.Request) {
+	const gone = "没有这个会话，可能已经结束了"
+	id := r.PathValue("id")
+	relayID, _, ok := parseSessionID(id)
+	if !ok {
+		s.finish(w, r, "session.close", adminInvalidTarget, "not_found", http.StatusNotFound, "NOT_FOUND", gone, nil)
+		return
+	}
+	found, relayClosed, mine := s.closeSession(id)
+	if !found {
+		s.finish(w, r, "session.close", id, "not_found", http.StatusNotFound, "NOT_FOUND", gone, nil)
+		return
+	}
+	if relayClosed && mine {
+		// Agent 没有照做，整条中转被关了：这是另一件事，单独记一条。几个请求同时断开同一个
+		// 会话时只由真正关掉它的那一个记。
+		s.audit.record(auditEntry{Action: "relay.close", Target: relayID, Result: "ok", Source: adminSource(r), ClaimedBy: claimedBy(r)})
+	}
+	s.finish(w, r, "session.close", id, "ok", http.StatusOK, "", "", map[string]any{"closed": true, "relayClosed": relayClosed})
 }
 
 func (s *Server) adminAudit(w http.ResponseWriter, r *http.Request) {

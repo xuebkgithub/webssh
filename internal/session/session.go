@@ -84,6 +84,9 @@ type Info struct {
 	Exited    bool      `json:"exited"`
 	ExitCode  int       `json:"exitCode"`
 	ExitError string    `json:"exitError,omitempty"`
+	// ExitFinal 为真表示会话是被别人有意关掉的（CloseWith），不是连接中断：ExitError 是原因，
+	// 界面不该替用户自动重新连接。
+	ExitFinal bool `json:"exitFinal,omitempty"`
 	// Notice 是会话当前的提示（例如"到出口节点的连接中断，正在重新接上"），没有时为空。
 	Notice string `json:"notice,omitempty"`
 	// Controlled 表示会话当前有没有控制端。
@@ -159,6 +162,8 @@ type Session struct {
 	exited   bool
 	exitCode int
 	exitErr  string
+	// closeWhy 是会话被别人关掉的原因（CloseWith），附着的一方在退出信息里看到它。
+	closeWhy string
 	notice   string
 	closed   bool
 	// released 为真表示已经用 Detach 放下了终端：终端归别的进程，此后不得再 Close 它。
@@ -213,7 +218,8 @@ func (s *Session) Info() Info {
 
 func (s *Session) infoLocked() Info {
 	return Info{ID: s.id, Meta: s.meta, CreatedAt: s.created, Attached: len(s.subs),
-		Exited: s.exited, ExitCode: s.exitCode, ExitError: s.exitErr, Notice: s.notice, Controlled: s.controlledLocked()}
+		Exited: s.exited, ExitCode: s.exitCode, ExitError: s.exitErr, ExitFinal: s.exited && s.closeWhy != "",
+		Notice: s.notice, Controlled: s.controlledLocked()}
 }
 
 // AttachedExcept 返回此刻附着的订阅者数，不算 skip 为真的那些。已经分离或被踢掉的订阅者
@@ -266,6 +272,10 @@ func (s *Session) readLoop() {
 	s.exited, s.exitCode = true, code
 	if err != nil {
 		s.exitErr = err.Error()
+	}
+	if s.closeWhy != "" {
+		// 被别人关掉的（CloseWith）：告诉附着的一方是谁关的，不是终端自己报的错。
+		s.exitErr = s.closeWhy
 	}
 	info := s.infoLocked()
 	for sub := range s.subs {
@@ -834,6 +844,29 @@ func (m *Manager) Active() int {
 
 // Close 结束并移除一个会话（用户关闭）。
 func (m *Manager) Close(id string) error { return m.remove(id, "用户关闭") }
+
+// WillClose 记下这个会话马上要被别人关掉的原因。用在"关掉之前还有别的事要做、那件事
+// 可能让终端先一步自己结束"的时候：先记原因，免得附着的一方只看到一个退出码。
+func (s *Session) WillClose(reason string) {
+	s.mu.Lock()
+	if !s.exited {
+		s.closeWhy = reason
+	}
+	s.mu.Unlock()
+}
+
+// CloseWith 结束一个不是用户自己关的会话。reason 除了写进日志，还会出现在附着的一方收到的
+// 退出信息里（Info.ExitError），界面上据此说明会话为什么没了。
+func (m *Manager) CloseWith(id, reason string) error {
+	m.mu.Lock()
+	s, ok := m.sessions[id]
+	m.mu.Unlock()
+	if !ok {
+		return ErrGone
+	}
+	s.WillClose(reason)
+	return m.remove(id, reason)
+}
 
 func (m *Manager) remove(id, reason string) error {
 	m.mu.Lock()

@@ -500,20 +500,3 @@ func (c *prefixConn) Read(p []byte) (int, error) {
 	}
 	return c.Conn.Read(p)
 }
-
-// wsNetConn 把 WebSocket 包成字节流。Close 立即断开，不等对端的关闭握手。
-func wsNetConn(c *websocket.Conn) net.Conn {
-	ctx, cancel := context.WithCancel(context.Background())
-	return &wsConn{Conn: websocket.NetConn(ctx, c, websocket.MessageBinary), ws: c, cancel: cancel}
-}
-
-type wsConn struct {
-	net.Conn
-	ws     *websocket.Conn
-	cancel context.CancelFunc
-}
-
-func (c *wsConn) Close() error {
-	c.cancel()
-	return c.ws.CloseNow()
-}

@@ -176,6 +176,8 @@ func (s *Server) connectAssetOn(ctx context.Context, on *holderLink, a asset.Ass
 	try := func(nodeID string, timeout time.Duration) error {
 		started := time.Now()
 		var err error
+		var ender *tunnel.Ender
+		var label tunnel.Label
 		step := diagStep{Path: "direct", Name: "直连"}
 		req := ipc.Msg{T: "connect", Addr: a.Addr(), TimeoutMs: int(timeout / time.Millisecond), User: a.Username, Password: a.Password,
 			PrivateKey: a.PrivateKey, Passphrase: a.Passphrase, KnownHostKey: known, AcceptFingerprint: accept}
@@ -185,7 +187,11 @@ func (s *Server) connectAssetOn(ctx context.Context, on *holderLink, a asset.Ass
 			// 出口节点支持时，目标连接由它那边的会话进程持有，隧道断了可以续传。
 			var conn net.Conn
 			keep := time.Duration(max(s.cfg.Get().SessionKeepMinutes, 1)) * time.Minute
-			if conn, req.Resumable, err = s.dialer.DialProxy(ctx, nodeID, a.Addr(), keep); err == nil {
+			// 这条通道会报给 Relay（种类、地址、资产名称）。持有它的会话进程此刻可能还没起来，
+			// "结束这个会话"的做法等连通之后再填。
+			ender = &tunnel.Ender{}
+			label = tunnel.Label{Kind: "ssh", Target: a.Addr(), Name: a.Name, End: ender.Fire}
+			if conn, req.Resumable, err = s.dialer.DialProxy(tunnel.WithLabel(ctx, label), nodeID, a.Addr(), keep); err == nil {
 				req.Ticket, req.Node = s.putTicket(conn), nodeID
 			}
 		}
@@ -215,6 +221,14 @@ func (s *Server) connectAssetOn(ctx context.Context, on *holderLink, a asset.Ass
 		res.steps = append(res.steps, step)
 		clog.Info("连接成功", "path", step.Path, "took", time.Since(started), "total", time.Since(began))
 		res.link, res.presented, res.node = link, presented, nodeID
+		if ender != nil {
+			held := link
+			if on == nil {
+				// 文件会话的进程替别的主机连过来时（on 不为 nil），不拿这条连接的标签盖掉它自己的。
+				s.rememberLabel(held.id, label)
+			}
+			ender.Set(func() { s.endByRelay(held.id, held) })
+		}
 		if nodeID != "" {
 			res.nodeName, res.transport = nodeName(nodeID), acc.Mode()
 		}

@@ -58,7 +58,8 @@ func dialRelayAdmin(ctx context.Context, self, nodeID, addr string,
 	if self != "" && nodeID == self {
 		return direct(ctx, addr, 5*time.Second)
 	}
-	return viaTunnel(ctx, nodeID, addr)
+	// 管理窗口自己的请求也是隧道里的一条通道，照样报给 Relay。
+	return viaTunnel(tunnel.WithLabel(ctx, tunnel.Label{Kind: "tcp", Target: addr, Name: "Relay 管理"}), nodeID, addr)
 }
 
 // vaultRelayAdminStore 把设置放在保险库的配置条目里。
@@ -315,7 +316,16 @@ func (a *relayAdmin) register(api func(pattern string, auth bool, h func(http.Re
 			if err != nil {
 				lvl = slog.LevelWarn
 			}
-			a.log.Log(r.Context(), lvl, "Relay 管理操作", "action", action, "target", target, "result", errCode(err), "via", cfg.Node, "from", r.RemoteAddr)
+			attrs := []any{"action", action, "target", target, "result", errCode(err), "via", cfg.Node, "from", r.RemoteAddr}
+			if action == "session.close" && err == nil {
+				// 对方的 Agent 没有照做时 Relay 会关掉整条中转：这比"断开了一个会话"重得多，写明。
+				var res struct {
+					RelayClosed bool `json:"relayClosed"`
+				}
+				_ = json.Unmarshal(body, &res)
+				attrs = append(attrs, "relayClosed", res.RelayClosed)
+			}
+			a.log.Log(r.Context(), lvl, "Relay 管理操作", attrs...)
 			if err != nil {
 				return err
 			}
@@ -353,6 +363,15 @@ func (a *relayAdmin) register(api func(pattern string, auth bool, h func(http.Re
 	}))
 	api("GET /relay-admin/relays", true, query(fixed("/admin/v1/relays")))
 	api("GET /relay-admin/audit", true, query(fixed("/admin/v1/audit")))
+	api("GET /relay-admin/sessions", true, query(fixed("/admin/v1/sessions")))
+	// 断开会话：Relay 要等那台 Agent 照做或者等满 5 秒才应答，在这边的超时之内。
+	api("POST /relay-admin/sessions/{id}/close", true, op("session.close", func(r *http.Request) (string, string, string, error) {
+		id, err := seg(r, "id", 64)
+		if err != nil {
+			return "", "", "", err
+		}
+		return clipText(id), "/admin/v1/sessions/" + id + "/close", "/admin/v1/sessions/" + url.PathEscape(id) + "/close", nil
+	}))
 	api("POST /relay-admin/relays/{id}/close", true, op("relay.close", func(r *http.Request) (string, string, string, error) {
 		id, err := seg(r, "id", 64)
 		if err != nil {

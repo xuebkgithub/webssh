@@ -169,7 +169,8 @@ async function remove(n: NodeInfo) {
   <div>
     <p class="hint">
       连不到的内网主机，可以经另一台装了 Agent 的机器（出口节点）转发。两台 Agent 之间的内容是端到端加密的，
-      途经的 Tailscale 或 Relay 看不到目标地址、用户名和终端内容。
+      途经的 Tailscale 或 Relay 看不到用户名、凭据和终端内容。走自建 Relay 时，本机会把每条连接的目标地址和资产名称报给 Relay，
+      它的管理员看得到；走 Tailscale 时不经过 Relay，不上报。
     </p>
 
     <div class="line">
@@ -270,7 +271,7 @@ async function remove(n: NodeInfo) {
       <p v-if="relay?.configured" class="hint">
         你是这台 Relay 的管理员的话：
         <button type="button" class="link" @click="emit('relayAdmin')">Relay 管理</button>
-        里可以看用户、流量和中转，关闭中转，断开或停用用户。
+        里可以看用户、流量、中转和会话，关闭中转，断开会话，断开或停用用户。
       </p>
       <p v-if="relay?.updateAvailable" class="callout">
         <CircleArrowUp :size="15" />

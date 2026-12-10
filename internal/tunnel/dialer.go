@@ -49,6 +49,8 @@ type Dialer struct {
 	Log *slog.Logger
 	// NodeName 返回出口节点的名称，日志里用；可为 nil，查不到时返回空。
 	NodeName func(nodeID string) string
+	// OnRelayClose 在 Relay 的管理员要求断开一条通道、这边照做之前调用，可为 nil。见 report.go。
+	OnRelayClose func(nodeID string, ch ChannelInfo)
 	// Locked 报告保险库现在是不是锁着。锁着的时候查不到节点名单，已经建好的隧道照常使用
 	// （建的时候核对过对端的身份），只是不能新建。可为 nil。
 	Locked func() bool
@@ -68,6 +70,8 @@ type clientTunnel struct {
 	lastUsed time.Time
 	// rtt 是最近一次保活或探测的往返时间（纳秒），没有量过为 0。
 	rtt atomic.Int64
+	// chans 是这条隧道里的通道和向 Relay 的上报，见 report.go。
+	chans *channels
 }
 
 // clientKeepalive 是发起端隧道的保活间隔。
@@ -108,7 +112,7 @@ func (d *Dialer) nodeLog(nodeID string) *slog.Logger {
 // Dial 经指定的出口节点连到 addr（host:port）。连接由出口节点的主进程直接转发，
 // 隧道断开它就断开。
 func (d *Dialer) Dial(ctx context.Context, nodeID, addr string) (net.Conn, error) {
-	conn, _, err := d.open(ctx, nodeID, func(t *clientTunnel) (net.Conn, bool, error) {
+	conn, _, err := d.open(ctx, nodeID, Label{Kind: "tcp", Target: addr}, func(t *clientTunnel) (net.Conn, bool, error) {
 		conn, err := t.client.DialContext(ctx, "tcp", addr)
 		return conn, false, err
 	})
@@ -125,7 +129,7 @@ func (d *Dialer) DialProxy(ctx context.Context, nodeID, addr string, keep time.D
 	if err != nil || perr != nil || port < 1 || port > 65535 {
 		return nil, false, &TargetError{Reason: "目标地址无效"}
 	}
-	return d.open(ctx, nodeID, func(t *clientTunnel) (net.Conn, bool, error) {
+	return d.open(ctx, nodeID, Label{Kind: "ssh", Target: addr}, func(t *clientTunnel) (net.Conn, bool, error) {
 		if t.proto < 2 {
 			conn, err := t.client.DialContext(ctx, "tcp", addr)
 			return conn, false, err
@@ -143,7 +147,7 @@ func (d *Dialer) DialUDP(ctx context.Context, nodeID, addr string) (*DatagramCon
 	if err != nil || perr != nil || port < 1 || port > 65535 {
 		return nil, &TargetError{Reason: "目标地址无效"}
 	}
-	conn, _, err := d.open(ctx, nodeID, func(t *clientTunnel) (net.Conn, bool, error) {
+	conn, _, err := d.open(ctx, nodeID, Label{Kind: "udp", Target: addr}, func(t *clientTunnel) (net.Conn, bool, error) {
 		if t.proto < 5 {
 			return nil, false, ErrUDPUnsupported
 		}
@@ -159,7 +163,7 @@ func (d *Dialer) DialUDP(ctx context.Context, nodeID, addr string) (*DatagramCon
 // DialShell 让指定的节点打开它自己机器上的终端。返回的是到那边会话进程的载体，
 // 上面跑续传协议，断开后同样用 Resume 重新取。
 func (d *Dialer) DialShell(ctx context.Context, nodeID string, cols, rows int, keep time.Duration) (net.Conn, error) {
-	conn, _, err := d.open(ctx, nodeID, func(t *clientTunnel) (net.Conn, bool, error) {
+	conn, _, err := d.open(ctx, nodeID, Label{Kind: "shell"}, func(t *clientTunnel) (net.Conn, bool, error) {
 		if t.proto < 3 {
 			return nil, false, ErrShellUnsupported
 		}
@@ -180,7 +184,7 @@ func (d *Dialer) DialShell(ctx context.Context, nodeID string, cols, rows int, k
 // DialFiles 让指定的节点在一条续传流上提供它自己磁盘的 SFTP 服务。返回的载体和
 // DialShell 的一样用。对端没有允许时返回 ErrShellDisabled。
 func (d *Dialer) DialFiles(ctx context.Context, nodeID string, keep time.Duration) (net.Conn, error) {
-	conn, _, err := d.open(ctx, nodeID, func(t *clientTunnel) (net.Conn, bool, error) {
+	conn, _, err := d.open(ctx, nodeID, Label{Kind: "files"}, func(t *clientTunnel) (net.Conn, bool, error) {
 		if t.proto < 4 {
 			return nil, false, ErrFilesUnsupported
 		}
@@ -202,7 +206,7 @@ func (d *Dialer) DialFiles(ctx context.Context, nodeID string, keep time.Duratio
 // 对端版本太旧返回 ErrSessionsUnsupported，没有允许返回 ErrSessionsDisabled，
 // 没有这个会话返回 ErrSessionGone。
 func (d *Dialer) DialAttach(ctx context.Context, nodeID string, req AttachRequest) (net.Conn, error) {
-	conn, _, err := d.open(ctx, nodeID, func(t *clientTunnel) (net.Conn, bool, error) {
+	conn, _, err := d.open(ctx, nodeID, Label{Kind: "attach"}, func(t *clientTunnel) (net.Conn, bool, error) {
 		if t.proto < 6 {
 			return nil, false, ErrSessionsUnsupported
 		}
@@ -520,7 +524,8 @@ func (d *Dialer) Retire(ctx context.Context, nodeID string) error {
 // Resume 重新取一条到出口端某条连接的载体。id 是续传协议握手时对方给出的名字。
 // 出口端已经没有这条连接时返回 ErrResumeGone。
 func (d *Dialer) Resume(ctx context.Context, nodeID, id string) (net.Conn, error) {
-	conn, _, err := d.open(ctx, nodeID, func(t *clientTunnel) (net.Conn, bool, error) {
+	// 续传没有地址：是哪个会话的载体，要调用的人经 WithLabel 说明。
+	conn, _, err := d.open(ctx, nodeID, Label{Kind: "tcp"}, func(t *clientTunnel) (net.Conn, bool, error) {
 		if t.proto < 2 {
 			return nil, false, ErrResumeGone
 		}
@@ -568,7 +573,8 @@ func openChannel(ctx context.Context, client *ssh.Client, typ string, payload []
 }
 
 // open 在到某个节点的隧道里开一条连接。隧道本身断了就重建一次再试。
-func (d *Dialer) open(ctx context.Context, nodeID string, dial func(*clientTunnel) (net.Conn, bool, error)) (net.Conn, bool, error) {
+// def 是这条通道默认的种类和目标，调用的人经 WithLabel 给的优先。
+func (d *Dialer) open(ctx context.Context, nodeID string, def Label, dial func(*clientTunnel) (net.Conn, bool, error)) (net.Conn, bool, error) {
 	for attempt := 0; ; attempt++ {
 		t, err := d.tunnel(ctx, nodeID)
 		if err != nil {
@@ -579,7 +585,12 @@ func (d *Dialer) open(ctx context.Context, nodeID string, dial func(*clientTunne
 		d.mu.Unlock()
 		conn, flag, err := dial(t)
 		if err == nil {
-			return &trackedConn{Conn: conn, release: func() { d.release(t) }}, flag, nil
+			tc := &trackedConn{Conn: conn}
+			t.chans.add(labelFrom(ctx, def), func(id uint32) interface{ Close() error } {
+				tc.release = func() { t.chans.remove(id); d.release(t) }
+				return tc
+			})
+			return tc, flag, nil
 		}
 		d.release(t)
 		var oce *ssh.OpenChannelError
@@ -686,7 +697,8 @@ func (d *Dialer) tunnel(ctx context.Context, nodeID string) (*clientTunnel, erro
 		}
 		return nil, fmt.Errorf("%w: 请先更新%s的 Agent", ErrProtoMismatch, who)
 	}
-	t := &clientTunnel{client: ssh.NewClient(conn, chans, reqs), proto: proto, stop: make(chan struct{}), open: 1, lastUsed: time.Now()}
+	t := &clientTunnel{client: ssh.NewClient(conn, chans, reqs), proto: proto, stop: make(chan struct{}), open: 1, lastUsed: time.Now(),
+		chans: newChannels()}
 	var replyTimeout time.Duration
 	if proto >= 2 {
 		replyTimeout = keepaliveReply
@@ -707,6 +719,13 @@ func (d *Dialer) tunnel(ctx context.Context, nodeID string) (*clientTunnel, erro
 		return existing, nil
 	}
 	d.tunnels[nodeID] = t
+	// 经 Relay 的隧道：向它上报这条隧道里的通道，并听它的断开请求。
+	if tc, ok := nc.(textConn); ok {
+		t.chans.text = tc
+		tc.OnText(t.chans.onText)
+		go t.chans.reportLoop(t.stop)
+		go d.closeLoop(nodeID, t.chans, t.stop)
+	}
 	d.mu.Unlock()
 	d.nodeLog(nodeID).Info("到出口节点的隧道已建立", "proto", proto, "transport", transportTook, "total", time.Since(started))
 	go d.watch(nodeID, t)

@@ -29,6 +29,7 @@ import {
 } from '@lucide/vue'
 import { ApiError, fileApi, streamURL, type ConflictChoice, type FileEntry, type FileJob, type JobAction, type JobConflict } from '../api'
 import { DRAG_TYPE, fileClip, fileDrag, type FileClip } from '../fileClip'
+import { exitAbnormal } from '../exitState'
 import { useConfirm } from '../ui'
 import IconBtn from './IconBtn.vue'
 import type { PaneState } from './TerminalPane.vue'
@@ -99,7 +100,7 @@ function attach() {
       notice.value = ''
       const detail = msg.error ? msg.error : '已关闭'
       banner.value = `文件会话已结束（${detail}）`
-      emit('state', 'exited', detail, !!msg.error)
+      emit('state', 'exited', detail, exitAbnormal(msg))
     }
   }
   sock.onclose = (ev) => {

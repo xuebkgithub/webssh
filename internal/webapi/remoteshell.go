@@ -161,7 +161,12 @@ func (s *Server) openRemoteAsSession(ctx context.Context, nodeID, name, mode str
 // 本机没有别的连接附着时结束它，否则留给那边的人用。通知不到时对方按保留时长回收。
 func (s *Server) releaseRemote(nodeID, name, peerID string) {
 	// 关标签的请求在等这一步：对方连不上时不让它等太久。
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	s.releaseRemoteWithin(nodeID, name, peerID, 5*time.Second)
+}
+
+// releaseRemoteWithin 和 releaseRemote 一样，最多等 limit。
+func (s *Server) releaseRemoteWithin(nodeID, name, peerID string, limit time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	if err := s.dialer.EndSessionIfUnused(ctx, nodeID, peerID, s.peerFrom()); err != nil && !errors.Is(err, tunnel.ErrSessionGone) {
 		logx.Machine(s.connLog, nodeID, name).Warn("没能通知对方本机不再使用远程终端，它会按保留时长回收", "peerSession", peerID, "err", err)
@@ -191,7 +196,9 @@ func (s *Server) createRemoteSession(w http.ResponseWriter, r *http.Request, nod
 		return nil
 	}
 	keep := time.Duration(max(s.cfg.Get().SessionKeepMinutes, 1)) * time.Minute
-	conn, err := s.dialer.DialShell(ctx, nodeID, cols, rows, keep)
+	ender := &tunnel.Ender{}
+	label := tunnel.Label{Kind: "shell", Name: n.Name, End: ender.Fire}
+	conn, err := s.dialer.DialShell(tunnel.WithLabel(ctx, label), nodeID, cols, rows, keep)
 	if err != nil {
 		return s.remoteShellError(err, nodeID, n.Name)
 	}
@@ -200,6 +207,8 @@ func (s *Server) createRemoteSession(w http.ResponseWriter, r *http.Request, nod
 		conn.Close()
 		return err
 	}
+	s.rememberLabel(link.id, label)
+	ender.Set(func() { s.endByRelay(link.id, link) })
 	meta := session.Meta{Title: "终端 · " + n.Name, Path: nodeID, PathName: n.Name, Transport: acc.Mode(), Kind: "remote", Cols: cols, Rows: rows}
 	reply, err := link.request(ctx, ipc.Msg{T: "start", Remote: true, Ticket: s.putTicket(conn), Node: nodeID, Cols: cols, Rows: rows, Meta: &meta}, "started")
 	if err != nil || !reply.OK {

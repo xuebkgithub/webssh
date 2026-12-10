@@ -6,6 +6,7 @@ import { FitAddon } from '@xterm/addon-fit'
 import { streamURL, type ConnStats } from '../api'
 import { copyOutcome, type CopyOutcome } from '../clipboard'
 import { clientId, initialControl, reduceControl } from '../control'
+import { exitAbnormal } from '../exitState'
 import { MONO, terminalTheme } from '../theme'
 
 // 一个终端标签页：把 xterm.js 附着到 Agent 里的会话。
@@ -155,7 +156,7 @@ function attach() {
         notice.value = ''
         const detail = msg.error ? msg.error : `退出码 ${msg.code}`
         banner.value = `会话已结束（${detail}）`
-        emit('state', 'exited', detail, !!msg.error)
+        emit('state', 'exited', detail, exitAbnormal(msg))
       } else if (msg.t === 'error') {
         banner.value = msg.message ?? msg.code
       }

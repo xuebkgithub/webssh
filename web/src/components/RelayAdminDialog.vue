@@ -8,16 +8,17 @@ import { errorView } from '../relayAdminView'
 import RelayAdminAudit from './RelayAdminAudit.vue'
 import RelayAdminOverview from './RelayAdminOverview.vue'
 import RelayAdminRelays from './RelayAdminRelays.vue'
+import RelayAdminSessions from './RelayAdminSessions.vue'
 import RelayAdminSetup from './RelayAdminSetup.vue'
 import RelayAdminUsers from './RelayAdminUsers.vue'
 
-// Relay 管理：看这台 Relay 上有谁在用、用了多少流量、有哪些中转，并能关闭中转、断开或停用用户。
+// Relay 管理：看这台 Relay 上有谁在用、用了多少流量、有哪些中转和会话，并能关闭中转、断开会话、断开或停用用户。
 // 数据都来自 Relay 的管理端口，由 Agent 经一台和 Relay 在一起的节点去取（见 internal/webapi/relayadmin.go）。
 //
 // 结构和会话管理窗口一样：左边选页，右边是那一页。右边按选中的页重建，所以只有看着的那一页在刷新。
 // 连接还没有设置好（或管理令牌不对）时，右边是设置表单。
 //
-// 这里显示的邮箱、备注、节点 ID、版本号、来源地址有一部分来自别的用户，一律用 {{ }} 当文本显示。
+// 这里显示的邮箱、备注、节点 ID、版本号、来源地址、会话的名称和目标有一部分来自别的用户，一律用 {{ }} 当文本显示。
 type Page = 'overview' | 'users' | 'relays' | 'audit' | 'sessions'
 const props = defineProps<{ show: boolean }>()
 const emit = defineEmits<{ close: []; refresh: [] }>()
@@ -203,12 +204,7 @@ function onNavKey(ev: KeyboardEvent) {
               <RelayAdminUsers v-else-if="page === 'users'" :key="`u${pageKey}`" :shared-token="sharedToken" :own-nodes="ownNodes" @problem="onProblem" @relays="showRelays" />
               <RelayAdminRelays v-else-if="page === 'relays'" :key="`r${pageKey}`" v-model:user="relayUser" @problem="onProblem" />
               <RelayAdminAudit v-else-if="page === 'audit'" :key="`a${pageKey}`" @problem="onProblem" />
-              <div v-else class="ra-sessions">
-                <p>这个版本的 Relay 看不到隧道里的会话：一对 Agent 之间只有一条加密的隧道，终端、文件和转发的会话都在它里面，Relay 只转发密文，分不清里面有几个会话。</p>
-                <p>所以这里没有会话的数量和列表，也不能断开单个会话。</p>
-                <p>能做的是在“中转”页关闭一条中转：这条隧道上的会话会一起断开。</p>
-                <NButton size="small" @click="go('relays')">去“中转”页</NButton>
-              </div>
+              <RelayAdminSessions v-else :key="`s${pageKey}`" @problem="onProblem" @relays="go('relays')" />
             </template>
           </template>
         </div>
@@ -220,8 +216,6 @@ function onNavKey(ev: KeyboardEvent) {
 <style scoped>
 .relay-admin-dlg { width: min(1040px, calc(100vw - 32px)); height: min(680px, calc(100vh - 48px)); }
 .via { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ra-sessions { max-width: 560px; font-size: 13px; line-height: 1.7; }
-.ra-sessions p { margin: 0 0 10px; }
 @media (max-width: 720px) {
   .relay-admin-dlg { height: calc(100vh - 32px); }
   .via { display: none; }

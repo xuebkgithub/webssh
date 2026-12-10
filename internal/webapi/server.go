@@ -71,7 +71,9 @@ type Server struct {
 	// vroute 是本机记着的 Relay 副本，经它访问保险库时用。
 	vroute  vaultRouteState
 	connLog *slog.Logger
-	sessLog *slog.Logger
+	// relayLabels 见 relayreport.go。
+	relayLabels relayLabels
+	sessLog     *slog.Logger
 	// filesLog 记文件操作。有 FileLogs 时写进它（files.log），否则和别的日志在一起。
 	filesLog *slog.Logger
 	// adoptMu 让"挑出没人管的任务交给新的文件会话"一次只做一个。
@@ -159,7 +161,8 @@ func New(cfg *config.Store, static fs.FS, log *slog.Logger) *Server {
 	s.node.AgentPort = func() int { return s.cfg.Get().Port }
 	s.node.User = func() string { return s.cfg.Get().Email }
 	s.setTailnet(tsnode.Open(cfg.Path("tailscale"), logx.Component(log, "tailscale")))
-	s.dialer = &tunnel.Dialer{Transport: s.dialNode, TunnelKey: s.tunnelSigner, NodeKey: s.nodeHostKey, Log: logx.Component(log, "tunnel")}
+	s.dialer = &tunnel.Dialer{Transport: s.dialNode, TunnelKey: s.tunnelSigner, NodeKey: s.nodeHostKey, Log: logx.Component(log, "tunnel"),
+		OnRelayClose: s.logRelayClose}
 	s.dialer.NodeName = s.nodeName
 	s.dialer.Locked = func() bool {
 		v := s.v()

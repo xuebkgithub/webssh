@@ -538,6 +538,9 @@ export interface RelayAdminOverview {
   users: { total: number; online: number; disabled: number }
   nodesOnline: number
   relays: { active: number; pairing: number; max: number }
+  // 各条中转报上来的会话（v0.9.12 起，旧版的 Relay 没有）：active 是会话数，reporting 是在上报的
+  // 中转数，silent 是已经连上但没有上报的中转数（对方的 Agent 版本较旧）。
+  sessions?: { active: number; reporting: number; silent: number }
   vault: { mode: string; active: number; max: number }
   traffic: { bytesUp: number; bytesDown: number }
   sharedToken: boolean
@@ -579,6 +582,23 @@ export interface RelayAdminRelay {
   lastActive: string
   bytesUp: number
   bytesDown: number
+  // 最近一次上报的会话数。null 是没有上报过（不知道，不是 0）；旧版的 Relay 没有这一项。
+  sessions?: number | null
+}
+
+// 一条中转里的一个会话。kind、target、name、since 是那台 Agent 自报的，Relay 不验证。
+export interface RelayAdminSession {
+  // 中转的 id、一个点和这个会话在上报里的编号。
+  id: string
+  relay: string
+  user: string
+  node: string
+  source: string
+  // ssh、shell、attach、files、tcp、udp、other。
+  kind: string
+  target: string
+  name: string
+  since: string
 }
 
 export interface RelayAdminUserDetail extends RelayAdminUser {
@@ -606,6 +626,8 @@ export interface RelayAdminOpResult {
   closed?: number | boolean
   sharedToken?: boolean
   auditSaved?: boolean
+  // 断开会话时：对方的 Agent 没有照做，Relay 关闭了整条中转。
+  relayClosed?: boolean
 }
 
 export class ApiError extends Error {
@@ -709,6 +731,9 @@ export const api = {
   relayAdminRelays: (query: string) => call<RelayAdminPage<RelayAdminRelay>>('GET', `/relay-admin/relays${query}`),
   relayAdminAudit: (query: string) => call<RelayAdminPage<RelayAdminAudit>>('GET', `/relay-admin/audit${query}`),
   relayAdminCloseRelay: (id: string) => call<RelayAdminOpResult>('POST', `/relay-admin/relays/${encodeURIComponent(id)}/close`),
+  relayAdminSessions: (query: string) => call<RelayAdminPage<RelayAdminSession>>('GET', `/relay-admin/sessions${query}`),
+  // 要等 Relay 有了结果才应答：对方的 Agent 照做了，或者 5 秒到了、Relay 关闭了整条中转。
+  relayAdminCloseSession: (id: string) => call<RelayAdminOpResult>('POST', `/relay-admin/sessions/${encodeURIComponent(id)}/close`),
   relayAdminUserOp: (target: string, op: 'kick' | 'disable' | 'enable') =>
     call<RelayAdminOpResult>('POST', `/relay-admin/users/${encodeURIComponent(target)}/${op}`),
   // 这个浏览器能打开的终端：本机的，以及在线并且允许了的其他 Agent。
