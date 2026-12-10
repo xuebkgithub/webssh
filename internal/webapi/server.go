@@ -592,6 +592,7 @@ func (s *Server) toAPIError(err error) *apiError {
 	var ve *vault.APIError
 	var tooBig *http.MaxBytesError
 	var te *tunnel.TargetError
+	var certErr *tunnel.CertError
 	switch {
 	case errors.As(err, &ae):
 		return ae
@@ -607,6 +608,14 @@ func (s *Server) toAPIError(err error) *apiError {
 		return &apiError{Status: http.StatusBadGateway, Code: "TUNNEL_AUTH_FAILED", Message: strings.TrimPrefix(err.Error(), "tunnel: ")}
 	case errors.Is(err, tunnel.ErrProtoMismatch):
 		return &apiError{Status: http.StatusBadGateway, Code: "PROTO_MISMATCH", Message: strings.TrimPrefix(err.Error(), "tunnel: ")}
+	case errors.As(err, &certErr) && errors.Is(err, tunnel.ErrCertMismatch):
+		return &apiError{Status: http.StatusBadGateway, Code: "RELAY_CERT_MISMATCH",
+			Message: "Relay 证书的指纹与设置里固定的不一致，已停止连接，没有发送令牌：证书可能被换过，也可能有人在中间冒充",
+			Extra:   map[string]any{"pin": certErr.Pin}}
+	case errors.As(err, &certErr):
+		return &apiError{Status: http.StatusBadGateway, Code: "RELAY_CERT_UNTRUSTED",
+			Message: "Relay 的证书不受系统信任（多半是自签证书），没有发送令牌。请核对证书指纹后确认",
+			Extra:   map[string]any{"pin": certErr.Pin}}
 	case errors.Is(err, tunnel.ErrRelayUnavailable):
 		return &apiError{Status: http.StatusBadGateway, Code: "RELAY_UNAVAILABLE", Message: strings.TrimPrefix(err.Error(), "tunnel: ")}
 	case errors.As(err, &te):

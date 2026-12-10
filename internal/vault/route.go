@@ -18,6 +18,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/xuebkgithub/webssh/internal/relay"
+	"github.com/xuebkgithub/webssh/internal/relaypin"
 )
 
 // 到 Vaultwarden 有两条线路：直连，和经 Relay 中转（见 docs/端口转发与保险库中转方案.md 第 5 节）。
@@ -44,6 +45,8 @@ type RelayRoute struct {
 	URL     string            `json:"url"`
 	Token   string            `json:"token"`
 	Headers map[string]string `json:"headers,omitempty"`
+	// Pin 是固定的 Relay 证书公钥指纹（见 internal/relaypin），空表示按系统信任的 CA 校验。
+	Pin string `json:"pin,omitempty"`
 	// User 是本机配置的登录邮箱，随请求报给 Relay（X-WebSSH-User）。不落盘。
 	User string `json:"-"`
 }
@@ -51,7 +54,8 @@ type RelayRoute struct {
 // Configured 报告这份信息够不够用。
 func (r RelayRoute) Configured() bool { return r.URL != "" && r.Token != "" }
 
-func (r RelayRoute) key() string { return r.URL + "\x00" + r.Token }
+// key 区分不同的 Relay 设置：变了就不再沿用问到的中转方式和已有的连接。
+func (r RelayRoute) key() string { return r.URL + "\x00" + r.Token + "\x00" + r.Pin }
 
 // RelayError 是 Relay 自己答的错误，不是 Vaultwarden 答的。
 type RelayError struct {
@@ -115,14 +119,28 @@ type router struct {
 	until    time.Time // 粘在 Relay 上到什么时候
 	probing  bool
 	kindKey  string // 下面两项是哪份 Relay 设置的
-	kind     string
-	kindAt   time.Time
+	// connKey 是 hop、pipe 里的空闲连接按哪份 Relay 设置（包括指纹）建立的。forgetKind 不清它：
+	// 设置变了就要关掉这些连接，不能让按旧指纹握手的连接被新设置复用。
+	connKey string
+	kind    string
+	kindAt  time.Time
 }
 
 func newRouter(c *Client, direct *http.Transport) *router {
 	r := &router{c: c, direct: direct, via: ViaDirect}
-	r.hop, _ = newTransport(func() time.Duration { return c.tuning().Connect })
+	var hopDialer *dialer
+	r.hop, hopDialer = newTransport(func() time.Duration { return c.tuning().Connect })
 	r.hop.IdleConnTimeout = relayIdleKeep
+	// 到 Relay 本身的 TLS 按 Relay 设置里的指纹校验，和 Agent 连 Relay 的其他地方一致。
+	hopDialer.tlsFor = func() *tls.Config {
+		_, rr, _ := r.settings()
+		return relaypin.ClientConfig(rr.Pin)
+	}
+	// 经代理时标准库自己握手，不走上面的 dialer，只用 TLSClientConfig：同样按当前的指纹校验。
+	r.hop.TLSClientConfig = relaypin.DynamicConfig(func() string {
+		_, rr, _ := r.settings()
+		return rr.Pin
+	}, nil)
 	r.pipe = &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return nil, &RelayError{Code: "VAULT_NEEDS_TLS", Message: "盲管道只能用于 https 的保险库地址"}
@@ -385,7 +403,8 @@ func (r *router) relayKind(ctx context.Context, rr RelayRoute) (string, error) {
 		r.mu.Unlock()
 		return k, nil
 	}
-	changed := r.kindKey != "" && r.kindKey != rr.key()
+	changed := r.connKey != "" && r.connKey != rr.key()
+	r.connKey = rr.key()
 	r.mu.Unlock()
 	if changed {
 		r.pipe.CloseIdleConnections()

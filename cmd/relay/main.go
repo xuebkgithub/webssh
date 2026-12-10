@@ -8,6 +8,7 @@
 //	webssh-relay token rotate    更换令牌，立即生效
 //	webssh-relay user ...        管理用户：每个用户一个邮箱和一个令牌（见 admin.go）
 //	webssh-relay config check    检查配置，列出生效的值和来源
+//	webssh-relay cert generate   生成中继端口用的自签证书；cert show 显示证书和指纹（见 cert.go）
 //	webssh-relay install         装成 systemd 系统服务，可以带配置项（见 service.go）
 //	webssh-relay install-info    这台机器上的安装记录（见 record.go）
 //	webssh-relay update          更新到最新版本（见 update.go）
@@ -20,6 +21,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"flag"
@@ -61,12 +63,18 @@ type settings struct {
 	// 管理端口的监听地址（空表示不开）和管理令牌。管理接口只在这个端口上。
 	AdminListen string
 	AdminToken  string
+	// 中继端口的证书和私钥文件。两项都有时中继端口只接受 TLS，都没有时是明文。
+	TLSCert string
+	TLSKey  string
 }
 
 // validate 检查各项之间的关系。单项的写法由 apply 查。
 func (s *settings) validate() error {
 	if len(s.Token) < 16 {
 		return errors.New("令牌太短，至少 16 个字符")
+	}
+	if (s.TLSCert == "") != (s.TLSKey == "") {
+		return errors.New("tls_cert 和 tls_key 要同时配置（证书和私钥文件），只写一项不行")
 	}
 	if s.AdminListen != "" {
 		if len(s.AdminToken) < 16 {
@@ -106,6 +114,10 @@ func (s *settings) apply(key, val string) error {
 		s.AdminListen = val
 	case "admin_token":
 		s.AdminToken = val
+	case "tls_cert":
+		s.TLSCert = val
+	case "tls_key":
+		s.TLSKey = val
 	case "max_connections":
 		s.MaxConnections, err = strconv.Atoi(val)
 	case "max_connections_per_source":
@@ -155,7 +167,7 @@ func newToken() string {
 }
 
 // settingKeys 是全部配置项，按显示顺序。
-var settingKeys = []string{"listen", "token", "shared_token", "max_connections", "max_connections_per_source", "idle_minutes", "trusted_proxy", "check_update", "update_mirrors", "update_proxy", "vault_upstream", "vault_max_connections", "admin_listen", "admin_token"}
+var settingKeys = []string{"listen", "token", "shared_token", "max_connections", "max_connections_per_source", "idle_minutes", "trusted_proxy", "check_update", "update_mirrors", "update_proxy", "vault_upstream", "vault_max_connections", "admin_listen", "admin_token", "tls_cert", "tls_key"}
 
 // 配置项的来源。
 const (
@@ -237,13 +249,21 @@ func probeAddr(listen string) (string, error) {
 	return net.JoinHostPort(host, port), nil
 }
 
-func healthcheck(listen string) error {
+// healthcheck 探测本机的中继端口。useTLS 时用 https，并且不校验证书：探的是本机自己的
+// 端口，只看 /healthz 是否应答，不带任何令牌；自签证书的主机名常常对不上 127.0.0.1。
+func healthcheck(listen string, useTLS bool) error {
 	addr, err := probeAddr(listen)
 	if err != nil {
 		return err
 	}
 	c := http.Client{Timeout: 3 * time.Second}
-	resp, err := c.Get("http://" + addr + "/healthz")
+	scheme := "http://"
+	if useTLS {
+		scheme = "https://"
+		// 每次新建，用完不留连接（update 之后会循环探测）。
+		c.Transport = &http.Transport{DisableKeepAlives: true, TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // 见上面的说明
+	}
+	resp, err := c.Get(scheme + addr + "/healthz")
 	if err != nil {
 		return err
 	}
@@ -265,6 +285,8 @@ func main() {
 			os.Exit(runService(args[0], args[1:]))
 		case "update":
 			os.Exit(runUpdate(args[1:]))
+		case "cert":
+			os.Exit(runCert(args[1:], os.Stdout, os.Stderr))
 		case "healthcheck":
 			sub, args = args[0], args[1:]
 		}
@@ -281,11 +303,12 @@ func main() {
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	if sub == "healthcheck" {
 		listen := cmp(os.Getenv("WEBSSH_RELAY_LISTEN"), defaults().Listen)
+		useTLS := os.Getenv("WEBSSH_RELAY_TLS_CERT") != ""
 		// 不用 load：健康检查不该在数据目录里生成配置文件。
 		if s, _, _, err := loadFrom(*dataDir, false); err == nil {
-			listen = s.Listen
+			listen, useTLS = s.Listen, s.TLSCert != ""
 		}
-		if err := healthcheck(listen); err != nil {
+		if err := healthcheck(listen, useTLS); err != nil {
 			fmt.Fprintln(os.Stderr, "unhealthy:", err)
 			os.Exit(1)
 		}
@@ -300,6 +323,11 @@ func main() {
 	if created {
 		// 只在生成时打印这一次。
 		log.Info("首次启动，已生成令牌并写入 relay.toml。把它填到 Agent 的 Relay 设置里", "token", s.Token)
+	}
+	tlsCfg, err := tlsSetup(*dataDir, s, log, time.Now())
+	if err != nil {
+		log.Error("中继端口的证书有问题，没有启动", "err", err)
+		os.Exit(1)
 	}
 	srv, err := newServer(*dataDir, s, log)
 	if err != nil {
@@ -356,14 +384,20 @@ func main() {
 		defer stopAdmin()
 	}
 
-	hs := &http.Server{Addr: s.Listen, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	ln, err := relayListener(s.Listen, tlsCfg)
+	if err != nil {
+		log.Error("中继端口监听失败", "listen", s.Listen, "err", err)
+		flushStats() // os.Exit 不执行 defer
+		os.Exit(1)
+	}
+	hs := &http.Server{Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		hs.Shutdown(sctx)
 	}()
-	log.Info("WebSSH Relay 已启动", "version", version, "listen", s.Listen, "maxConnections", s.MaxConnections,
+	log.Info("WebSSH Relay 已启动", "version", version, "listen", s.Listen, "tls", tlsCfg != nil, "maxConnections", s.MaxConnections,
 		"idleMinutes", s.IdleMinutes, "trustedProxy", s.TrustedProxy, "checkUpdate", s.CheckUpdate,
 		"users", srv.Stats().Users, "sharedToken", s.SharedToken)
 	switch st := srv.Stats(); {
@@ -378,7 +412,7 @@ func main() {
 	case relay.VaultHTTP:
 		log.Warn("保险库中转已开启：反向代理，这个 Relay 能看到 Agent 和 Vaultwarden 之间的 HTTP 内容", "upstream", s.VaultUpstream)
 	}
-	if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := hs.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Error("服务退出", "err", err)
 		flushStats() // os.Exit 不执行 defer
 		os.Exit(1)

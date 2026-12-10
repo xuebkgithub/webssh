@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { NButton } from 'naive-ui'
 import { api, ApiError, type Diag, type DiagPeer, type PingResult, type Probe } from '../api'
+import { certIssueText } from '../relayCert'
 
 // 网络诊断。内容随"节点与中继"里选的传输方式不同：Tailscale 时是内嵌节点自己的探测结果，
 // 自建 Relay 时是到 Relay 的分段探测。到 Vaultwarden 的探测两种方式都有。
@@ -47,6 +48,11 @@ onBeforeUnmount(() => window.clearInterval(timer))
 const mode = computed(() => report.value?.transport)
 const vault = computed(() => report.value?.vault)
 const relay = computed(() => report.value?.relay)
+// 证书问题另外写清楚怎么核对指纹。
+const relayCert = computed(() => {
+  const p = relay.value?.probe
+  return p?.certIssue ? certIssueText(p.certIssue, p.certPin ?? '') : null
+})
 const tsState = computed(() => report.value?.tailnet?.status.state)
 const diag = computed(() => report.value?.tailnet?.diag ?? null)
 const nodes = computed(() => report.value?.nodes ?? [])
@@ -202,8 +208,14 @@ function syncText() {
         </div>
         <p v-if="!relay.configured" class="callout">还没有配置 Relay。在"节点与中继"里填好地址和令牌后，这里才有内容。</p>
         <template v-else>
-          <p v-if="relay.probe" class="callout" :class="relay.probe.kind">{{ relay.probe.verdict }}</p>
+          <p v-if="relayCert" class="callout error">{{ relayCert.title }}</p>
+          <p v-else-if="relay.probe" class="callout" :class="relay.probe.kind">{{ relay.probe.verdict }}</p>
           <p v-else class="hint">{{ probing.relay ? '正在探测…' : '还没有探测过。' }}</p>
+          <div v-if="relayCert" class="hint">
+            <p v-for="line in relayCert.detail" :key="line">{{ line }}</p>
+            <p v-if="relayCert.pin">Relay 证书的指纹：<span class="mono">{{ relayCert.pin }}</span></p>
+            <p>核对一致后，在"节点与中继"里重新保存 Relay 设置并确认指纹。</p>
+          </div>
           <dl>
             <dt>地址</dt>
             <dd class="mono">{{ relay.url }}</dd>

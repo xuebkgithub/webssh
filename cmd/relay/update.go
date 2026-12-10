@@ -210,7 +210,7 @@ func waitHealthy(dataDir, want string, timeout time.Duration) error {
 	for {
 		s, _, _, err := loadFrom(dataDir, false)
 		if err == nil {
-			err = healthcheck(s.Listen)
+			err = healthcheck(s.Listen, s.TLSCert != "")
 		}
 		if err == nil {
 			var st relay.Stats

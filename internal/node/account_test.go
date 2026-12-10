@@ -79,3 +79,81 @@ func TestAccountRelayAdminRoundTrip(t *testing.T) {
 		t.Fatalf("坏的 JSON: %v", err)
 	}
 }
+
+const testPin = "SHA256:lAhFeu/Qcc7BJ8H5hTmTCGGtG6lMlA25dclywJ/Gi2g"
+
+// 指纹写在配置条目的顶层 relayPin，relay 对象里没有 pin；读回来在 Relay.Pin 里。
+func TestAccountRelayPinTopLevel(t *testing.T) {
+	a, _ := decodeAccount(`{"version":1,"relay":{"url":"wss://192.0.2.10:8443","token":"tok-0123456789abcdef"},"tunnelKey":"K","nodes":[]}`)
+	a.Relay.Pin = testPin
+	out, err := a.encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var shape struct {
+		RelayPin string                     `json:"relayPin"`
+		Relay    map[string]json.RawMessage `json:"relay"`
+	}
+	if json.Unmarshal(out, &shape) != nil || shape.RelayPin != testPin {
+		t.Fatalf("顶层应有 relayPin:\n%s", out)
+	}
+	if _, ok := shape.Relay["pin"]; ok {
+		t.Fatalf("relay 对象里不该有 pin:\n%s", out)
+	}
+	b, err := decodeAccount(string(out))
+	if err != nil || b.Relay.Pin != testPin {
+		t.Fatalf("读回来的指纹不对: %+v %v", b.Relay, err)
+	}
+	if again, _ := b.encode(); strings.Count(string(again), testPin) != 1 {
+		t.Fatalf("再写一次指纹应只出现一次:\n%s", again)
+	}
+	// 没有指纹时不写 relayPin。
+	b.Relay.Pin = ""
+	if out, _ := b.encode(); strings.Contains(string(out), "relayPin") {
+		t.Fatalf("没有指纹时不该写出 relayPin:\n%s", out)
+	}
+	// relay 对象里混进来的 pin 不算数：指纹只认顶层的。
+	c, _ := decodeAccount(`{"version":1,"relay":{"url":"wss://x","token":"t","pin":"` + testPin + `"},"nodes":[]}`)
+	if c.Relay.Pin != "" {
+		t.Fatalf("relay 对象里的 pin 不该被读成指纹: %q", c.Relay.Pin)
+	}
+}
+
+// 『证书指纹的保存与同步』的"旧版 Agent 改写后指纹还在"：旧版只认识它那时的字段，
+// 别的顶层字段原样写回。
+func TestOldAgentKeepsRelayPin(t *testing.T) {
+	a, _ := decodeAccount(`{"version":1,"relay":{"url":"wss://192.0.2.10:8443","token":"tok-0123456789abcdef"},"tunnelKey":"K","nodes":[]}`)
+	a.Relay.Pin = testPin
+	saved, _ := a.encode()
+
+	// 模拟旧版 Agent：认识的字段读进结构体，其余顶层字段放进 extra；登记一个节点后写回。
+	oldKeys := []string{"version", "transport", "relay", "tunnelKey", "nodes", "relayAdmin"}
+	var extra map[string]json.RawMessage
+	if err := json.Unmarshal(saved, &extra); err != nil {
+		t.Fatal(err)
+	}
+	var known struct {
+		Version   int             `json:"version"`
+		Relay     json.RawMessage `json:"relay"`
+		TunnelKey string          `json:"tunnelKey"`
+		Nodes     []Entry         `json:"nodes"`
+	}
+	if err := json.Unmarshal(saved, &known); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range oldKeys {
+		delete(extra, k)
+	}
+	known.Nodes = append(known.Nodes, Entry{ID: "n-0123456789ab", Name: "新节点"})
+	written := map[string]any{}
+	for k, v := range extra {
+		written[k] = v
+	}
+	written["version"], written["relay"], written["tunnelKey"], written["nodes"] = known.Version, known.Relay, known.TunnelKey, known.Nodes
+	rewritten, _ := json.Marshal(written)
+
+	b, err := decodeAccount(string(rewritten))
+	if err != nil || b.Relay.Pin != testPin || len(b.Nodes) != 1 {
+		t.Fatalf("旧版 Agent 改写之后指纹应还在: %+v %v\n%s", b.Relay, err, rewritten)
+	}
+}

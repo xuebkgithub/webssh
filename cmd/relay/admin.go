@@ -195,6 +195,11 @@ func printHelp(w io.Writer) {
   webssh-relay user remove <邮箱>
                                删除用户并断开他的全部连接
   webssh-relay config check    检查 relay.toml 和环境变量，列出生效的值和来源
+  webssh-relay cert generate [-host 主机名或IP,...] [-days 天数] [-force]
+                               在数据目录里生成中继端口用的自签证书 tls.crt 和私钥 tls.key，
+                               打印证书公钥的指纹和要写进 relay.toml 的两行。不需要 Relay 在运行
+  webssh-relay cert show       显示证书（tls_cert 指向的，没有配置时是数据目录里的 tls.crt）的
+                               主机名、有效期和指纹，Agent 确认指纹时拿它核对
   webssh-relay install         装成 systemd 系统服务并启动（Linux，要 root）。可以重复运行，
                                升级、改配置都是它：没写的参数不动已有的配置
   webssh-relay install-info    安装记录：版本、数据目录、install 建了什么、每次改了什么
@@ -209,7 +214,7 @@ install 的参数:
   -admin-listen  -admin-token
   -token  -shared-token  -max-connections  -max-connections-per-source  -idle-minutes
   -trusted-proxy  -check-update  -update-mirrors  -update-proxy
-  -vault-upstream  -vault-max-connections
+  -vault-upstream  -vault-max-connections  -tls-cert  -tls-key
   -config <文件>               把文件里的项合并进 relay.toml（格式相同）；参数优先于它
   -data <目录>                 数据目录。不写沿用上一次安装的
   -reset-unit                  服务配置被手工改过时也重写（先备份）；默认留着不动
@@ -510,6 +515,7 @@ func (c *relayCLI) configCheck() error {
 		"update_mirrors": strings.Join(s.UpdateMirrors, ","), "update_proxy": update.RedactProxy(s.UpdateProxy),
 		"vault_upstream": s.VaultUpstream, "vault_max_connections": s.VaultMaxConnections,
 		"admin_listen": s.AdminListen, "admin_token": maskAdmin(s.AdminToken),
+		"tls_cert": s.TLSCert, "tls_key": s.TLSKey,
 	}
 	if src["max_connections_per_source"] == srcDefault {
 		values["max_connections_per_source"] = 16

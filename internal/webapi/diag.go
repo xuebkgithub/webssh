@@ -14,6 +14,7 @@ import (
 
 	"github.com/xuebkgithub/webssh/internal/netprobe"
 	"github.com/xuebkgithub/webssh/internal/node"
+	"github.com/xuebkgithub/webssh/internal/relaypin"
 	"github.com/xuebkgithub/webssh/internal/tsnode"
 	"github.com/xuebkgithub/webssh/internal/tunnel"
 	"github.com/xuebkgithub/webssh/internal/vault"
@@ -184,16 +185,34 @@ func (s *Server) probeRelay(ctx context.Context) (*relayProbe, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &relayProbe{Result: netprobe.Do(req, nil, 1<<20)}
+	// 和 Agent 连 Relay 的其他地方用同一份 TLS 设置（带证书指纹）。
+	p := &relayProbe{Result: netprobe.Do(req, cfg.Transport(), 1<<20)}
 	body := p.Body
 	p.Body = nil
 	// 地址里可能带着路径上的密钥，只留到主机。
 	if u, err := url.Parse(p.URL); err == nil {
 		p.URL = u.Scheme + "://" + u.Host
 	}
+	judgeRelay(p, body)
+	s.diag.mu.Lock()
+	s.diag.relay = p
+	s.diag.mu.Unlock()
+	s.log.Info("探测 Relay", "ok", p.OK, "status", p.Status, "stage", p.Stage, "err", p.Error, "certIssue", p.CertIssue,
+		"dnsMs", int(p.DNSMs), "connectMs", int(p.ConnectMs), "tlsMs", int(p.TLSMs), "firstByteMs", int(p.FirstByteMs), "totalMs", int(p.TotalMs))
+	return p, nil
+}
+
+// judgeRelay 按探测结果给出诊断页上的结论。body 是 Relay 的应答体。
+func judgeRelay(p *relayProbe, body []byte) {
 	var rs tunnel.RelayStatus
 	refusal, refused := relayRefusal(p.Status, body)
 	switch slow := slowest(p.Result); {
+	case p.CertIssue == relaypin.Mismatch:
+		p.Verdict, p.Kind = "Relay 证书的指纹与设置里固定的不一致，已停止连接，没有发送令牌：证书可能被换过，也可能有人在中间冒充。"+
+			"对方证书的指纹是 "+p.CertPin+"，到 Relay 那台机器上用 webssh-relay cert show 核对，一致的话在“节点与中继”里重新保存 Relay 设置并确认它", "error"
+	case p.CertIssue == relaypin.Untrusted:
+		p.Verdict, p.Kind = "Relay 的证书不受系统信任（多半是自签证书），没有发送令牌。对方证书的指纹是 "+p.CertPin+
+			"，到 Relay 那台机器上用 webssh-relay cert show 核对，一致的话在“节点与中继”里重新保存 Relay 设置并确认它", "error"
 	case !p.OK:
 		p.Verdict, p.Kind = "连不上 Relay，停在"+stageName(p.Stage)+"："+p.Error, "error"
 	case p.Status != http.StatusOK && refused:
@@ -210,12 +229,6 @@ func (s *Server) probeRelay(ctx context.Context) (*relayProbe, error) {
 			p.Verdict, p.Kind = "Relay 连得上，共 "+fmtMs(p.TotalMs), "ok"
 		}
 	}
-	s.diag.mu.Lock()
-	s.diag.relay = p
-	s.diag.mu.Unlock()
-	s.log.Info("探测 Relay", "ok", p.OK, "status", p.Status, "stage", p.Stage, "err", p.Error,
-		"dnsMs", int(p.DNSMs), "connectMs", int(p.ConnectMs), "tlsMs", int(p.TLSMs), "firstByteMs", int(p.FirstByteMs), "totalMs", int(p.TotalMs))
-	return p, nil
 }
 
 // relayRefusal 认出 Relay 自己答的错误（JSON 里有 code 和 message），给出诊断页上的说法。

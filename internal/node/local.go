@@ -411,8 +411,9 @@ func (m *Manager) SyncTailnetAddr(ctx context.Context, v *vault.Vault, acc *Acco
 	return false, nil
 }
 
+// sameRelay 报告两份 Relay 设置是否相同。证书指纹也算：指纹变了要按新的指纹重新连接。
 func sameRelay(a, b tunnel.RelayConfig) bool {
-	if a.URL != b.URL || a.Token != b.Token || len(a.Headers) != len(b.Headers) {
+	if a.URL != b.URL || a.Token != b.Token || a.Pin != b.Pin || len(a.Headers) != len(b.Headers) {
 		return false
 	}
 	for k, v := range a.Headers {

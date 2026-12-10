@@ -2,8 +2,9 @@ package webapi
 
 import (
 	"context"
+	"maps"
 	"net/http"
-	"net/url"
+	neturl "net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/xuebkgithub/webssh/internal/node"
+	"github.com/xuebkgithub/webssh/internal/relaypin"
 	"github.com/xuebkgithub/webssh/internal/tunnel"
 	"github.com/xuebkgithub/webssh/internal/update"
 	"github.com/xuebkgithub/webssh/internal/vault"
@@ -158,66 +160,119 @@ func (s *Server) handleGetRelay(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	writeJSON(w, http.StatusOK, relayView(acc))
+	return nil
+}
+
+// relayView 是 GET /relay 的内容。令牌和附加请求头的值不回给浏览器，只说明是否已设置；
+// 证书指纹不是秘密，原样给出，界面上显示它。
+func relayView(acc *node.Account) map[string]any {
 	names := make([]string, 0, len(acc.Relay.Headers))
 	for k := range acc.Relay.Headers {
 		names = append(names, k)
 	}
 	sort.Strings(names)
-	// 令牌和附加请求头的值不回给浏览器，只说明是否已设置。
-	writeJSON(w, http.StatusOK, map[string]any{"url": acc.Relay.URL, "tokenSet": acc.Relay.Token != "", "headerNames": names})
-	return nil
+	pin := acc.Relay.Pin
+	if !strings.HasPrefix(acc.Relay.URL, "wss://") {
+		pin = "" // 明文地址没有证书，残留的指纹不显示
+	}
+	return map[string]any{"url": acc.Relay.URL, "tokenSet": acc.Relay.Token != "", "headerNames": names, "pin": pin}
 }
 
-// handlePutRelay 保存 Relay 设置到保险库。token 为 null 表示不改；headers 为 null 表示不改。
+// relayInput 是 PUT /relay 的请求体。token、headers、pin 为 null（或不写）表示不改；
+// 但地址变了时 pin 为 null 不沿用旧的指纹：指纹是对一个具体地址的信任。
+type relayInput struct {
+	URL     string             `json:"url"`
+	Token   *string            `json:"token"`
+	Headers *map[string]string `json:"headers"`
+	Pin     *string            `json:"pin"`
+}
+
+// nextRelay 按请求算出新的 Relay 设置，检查写法。不联网，不改 cur。
+func nextRelay(cur tunnel.RelayConfig, in relayInput) (tunnel.RelayConfig, error) {
+	next := cur
+	next.Headers = maps.Clone(cur.Headers)
+	url := strings.TrimRight(strings.TrimSpace(in.URL), "/")
+	// 允许填 https://，统一存成 wss://。
+	url = strings.Replace(strings.Replace(url, "https://", "wss://", 1), "http://", "ws://", 1)
+	var scheme string
+	if url != "" {
+		u, err := neturl.Parse(url)
+		if err != nil || u.Host == "" || (u.Scheme != "wss" && u.Scheme != "ws") {
+			return cur, badRequest("Relay 地址应形如 wss://relay.example.com")
+		}
+		scheme = u.Scheme
+	}
+	next.URL = url
+	if in.Token != nil {
+		next.Token = strings.TrimSpace(*in.Token)
+	}
+	if in.Headers != nil {
+		next.Headers = map[string]string{}
+		for k, val := range *in.Headers {
+			if k = strings.TrimSpace(k); k != "" {
+				next.Headers[k] = val
+			}
+		}
+	}
+	switch {
+	case in.Pin != nil:
+		next.Pin = strings.TrimSpace(*in.Pin)
+		if next.Pin != "" && !relaypin.Valid(next.Pin) {
+			return cur, badRequest("证书指纹应形如 SHA256: 加 43 个字符，和 webssh-relay cert show 显示的一样")
+		}
+	case url != cur.URL, scheme != "wss":
+		// 换了地址；或者地址是 ws://（例如旧版 Agent 改过地址），残留的指纹没有意义。
+		next.Pin = ""
+	}
+	if next.Pin != "" && scheme != "wss" {
+		return cur, badRequest("明文的 ws:// 地址没有证书，不能带证书指纹")
+	}
+	if url == "" {
+		next.Pin = ""
+	}
+	if next.URL != "" && next.Token == "" {
+		return cur, badRequest("请填写 Relay 令牌")
+	}
+	return next, nil
+}
+
+// checkRelay 用这组设置实际查询一次 Relay，连不上就不保存。证书不受信任或指纹不对时返回
+// *tunnel.CertError，应答里带回 Relay 证书的指纹，由界面让管理员核对后再提交。
+func checkRelay(ctx context.Context, cfg tunnel.RelayConfig) error {
+	if !cfg.Configured() {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	_, err := tunnel.QueryRelay(ctx, cfg)
+	return err
+}
+
+// handlePutRelay 保存 Relay 设置到保险库，见 relayInput、nextRelay、checkRelay。
 func (s *Server) handlePutRelay(w http.ResponseWriter, r *http.Request) error {
 	v, err := s.unlockedVault()
 	if err != nil {
 		return err
 	}
-	var in struct {
-		URL     string             `json:"url"`
-		Token   *string            `json:"token"`
-		Headers *map[string]string `json:"headers"`
-	}
+	var in relayInput
 	if err := readJSON(r, &in); err != nil {
 		return err
-	}
-	in.URL = strings.TrimRight(strings.TrimSpace(in.URL), "/")
-	// 允许填 https://，统一存成 wss://。
-	in.URL = strings.Replace(strings.Replace(in.URL, "https://", "wss://", 1), "http://", "ws://", 1)
-	if in.URL != "" {
-		u, err := url.Parse(in.URL)
-		if err != nil || u.Host == "" || (u.Scheme != "wss" && u.Scheme != "ws") {
-			return badRequest("Relay 地址应形如 wss://relay.example.com")
-		}
 	}
 	acc, err := node.LoadAccount(v)
 	if err != nil {
 		return err
 	}
-	acc.Relay.URL = in.URL
-	if in.Token != nil {
-		acc.Relay.Token = strings.TrimSpace(*in.Token)
+	next, err := nextRelay(acc.Relay, in)
+	if err != nil {
+		return err
 	}
-	if in.Headers != nil {
-		acc.Relay.Headers = map[string]string{}
-		for k, val := range *in.Headers {
-			if k = strings.TrimSpace(k); k != "" {
-				acc.Relay.Headers[k] = val
-			}
-		}
+	// 先确认这组设置真的能连上，再写入保险库。
+	if err := checkRelay(r.Context(), next); err != nil {
+		return err
 	}
-	if acc.Relay.URL != "" && acc.Relay.Token == "" {
-		return badRequest("请填写 Relay 令牌")
-	}
+	acc.Relay = next
 	if acc.Relay.Configured() {
-		// 先确认这组设置真的能连上，再写入保险库。
-		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-		_, err := tunnel.QueryRelay(ctx, acc.Relay)
-		cancel()
-		if err != nil {
-			return err
-		}
 		if _, err := acc.EnsureTunnelKey(); err != nil {
 			return err
 		}

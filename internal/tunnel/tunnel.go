@@ -224,6 +224,9 @@ type RelayConfig struct {
 	URL     string            `json:"url"`
 	Token   string            `json:"token"`
 	Headers map[string]string `json:"headers,omitempty"` // 例如 Cloudflare Access 的服务令牌
+	// Pin 是固定的 Relay 证书公钥指纹（见 internal/relaypin），空表示按系统信任的 CA 校验。
+	// 本机节点文件里写在这里；保险库的配置条目里写在顶层的 relayPin（见 internal/node）。
+	Pin string `json:"pin,omitempty"`
 	// User 是本机配置的 Vaultwarden 登录邮箱，随每个请求报给 Relay（X-WebSSH-User）。
 	// 它不属于 Relay 设置本身，不写进保险库和本机文件：读出设置的地方各自填上。
 	User string `json:"-"`
@@ -292,8 +295,11 @@ func dialWS(ctx context.Context, c RelayConfig, path string, query url.Values, n
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	conn, resp, err := websocket.Dial(ctx, target, &websocket.DialOptions{HTTPHeader: c.header(nodeID), CompressionMode: websocket.CompressionDisabled})
+	conn, resp, err := websocket.Dial(ctx, target, &websocket.DialOptions{HTTPClient: c.HTTPClient(), HTTPHeader: c.header(nodeID), CompressionMode: websocket.CompressionDisabled})
 	if err != nil {
+		if ce := certError(err); ce != nil {
+			return nil, ce
+		}
 		return nil, relayError(resp, err)
 	}
 	conn.SetReadLimit(1 << 20)
@@ -350,8 +356,11 @@ func QueryRelay(ctx context.Context, c RelayConfig) (*RelayStatus, error) {
 		return nil, err
 	}
 	req.Header = c.header("")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.HTTPClient().Do(req)
 	if err != nil {
+		if ce := certError(err); ce != nil {
+			return nil, ce
+		}
 		return nil, fmt.Errorf("%w: %v", ErrRelayUnavailable, err)
 	}
 	defer resp.Body.Close()

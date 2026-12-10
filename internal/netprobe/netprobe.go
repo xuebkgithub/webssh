@@ -11,6 +11,8 @@ import (
 	"net/http/httptrace"
 	"strings"
 	"time"
+
+	"github.com/xuebkgithub/webssh/internal/relaypin"
 )
 
 // 请求走到的阶段，从前到后。
@@ -45,6 +47,10 @@ type Result struct {
 	Proxied bool `json:"proxied,omitempty"`
 	// CertExpires 是服务器证书的到期时间。
 	CertExpires *time.Time `json:"certExpires,omitempty"`
+	// CertIssue 是连 Relay 时的证书问题："mismatch"（固定的指纹不一致）、"untrusted"（证书不受
+	// 系统信任），没有时为空；CertPin 是对方证书的指纹。见 internal/relaypin。
+	CertIssue string `json:"certIssue,omitempty"`
+	CertPin   string `json:"certPin,omitempty"`
 
 	// Body 是响应体（最多 limit 字节），不进 JSON。
 	Body []byte `json:"-"`
@@ -111,6 +117,7 @@ func Do(req *http.Request, base *http.Transport, limit int64) Result {
 	res.TotalMs = ms(time.Since(start))
 	if err != nil {
 		res.Error = Explain(err)
+		res.CertIssue, res.CertPin = relaypin.Problem(err)
 		return res
 	}
 	res.OK, res.Stage = true, ""
@@ -121,7 +128,10 @@ func Do(req *http.Request, base *http.Transport, limit int64) Result {
 func Explain(err error) string {
 	var dns *net.DNSError
 	var certErr *tls.CertificateVerificationError
+	var pinErr *relaypin.MismatchError
 	switch {
+	case errors.As(err, &pinErr):
+		return "证书公钥的指纹与设置里的不一致：对方是 " + pinErr.Got
 	case errors.As(err, &dns) && dns.IsNotFound:
 		return "域名不存在"
 	case errors.As(err, &dns):

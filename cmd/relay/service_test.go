@@ -121,13 +121,14 @@ func TestPlanConfig(t *testing.T) {
 		t.Fatalf("%v %v %+v", err, changed, s)
 	}
 
-	// 全部 14 项都能从参数给。
+	// 全部 16 项都能从参数给。
 	all := map[string]string{
 		"listen": "0.0.0.0:9000", "token": "my-own-token-0123456789", "shared_token": "false", "max_connections": "128",
 		"max_connections_per_source": "-1", "idle_minutes": "30", "trusted_proxy": "true", "check_update": "false",
 		"update_mirrors": "https://gh-proxy.com", "update_proxy": "socks5://127.0.0.1:1080",
 		"vault_upstream": "tcp://vw.example.com:443", "vault_max_connections": "8",
 		"admin_listen": "127.0.0.1:8081", "admin_token": "admin-token-0123456789",
+		"tls_cert": "/var/lib/webssh-relay/tls.crt", "tls_key": "/var/lib/webssh-relay/tls.key",
 	}
 	if len(all) != len(settingKeys) {
 		t.Fatal("这个测试要覆盖全部配置项")
@@ -139,7 +140,8 @@ func TestPlanConfig(t *testing.T) {
 	if s.Listen != "0.0.0.0:9000" || s.Token != "my-own-token-0123456789" || s.SharedToken || s.MaxConnections != 128 || s.MaxPerSource != -1 ||
 		s.IdleMinutes != 30 || !s.TrustedProxy || s.CheckUpdate || len(s.UpdateMirrors) != 1 || s.UpdateMirrors[0] != "https://gh-proxy.com/" ||
 		s.UpdateProxy != "socks5://127.0.0.1:1080" || s.VaultUpstream != "tcp://vw.example.com:443" || s.VaultMaxConnections != 8 ||
-		s.AdminListen != "127.0.0.1:8081" || s.AdminToken != "admin-token-0123456789" {
+		s.AdminListen != "127.0.0.1:8081" || s.AdminToken != "admin-token-0123456789" ||
+		s.TLSCert != "/var/lib/webssh-relay/tls.crt" || s.TLSKey != "/var/lib/webssh-relay/tls.key" {
 		t.Fatalf("%+v", s)
 	}
 	if len(changed) != len(settingKeys) {
@@ -209,6 +211,10 @@ func TestPlanConfig(t *testing.T) {
 		if _, _, _, err := planConfig(body, true, c.file, c.o); err == nil {
 			t.Errorf("第 %d 种写法应报错: %+v %q", i, c.o, c.file)
 		}
+	}
+	// 全新安装只给了 tls_cert、没给 tls_key：两项要同时配置。
+	if _, _, _, err := planConfig("", false, "", installOpts{values: map[string]string{"tls_cert": "/x/tls.crt"}}); err == nil {
+		t.Error("只给 tls_cert 应报错")
 	}
 	// 现有的文件本身有错时，install 不往上叠改动。
 	if _, _, _, err := planConfig("token = \"my-own-token-0123456789\"\nbogus = 1\n", true, "", installOpts{}); err == nil {

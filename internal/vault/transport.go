@@ -127,7 +127,10 @@ var (
 type dialer struct {
 	connect func() time.Duration
 	tls     *tls.Config // 为空用默认设置；测试里用它信任自签证书
-	lookup  func(ctx context.Context, host string) ([]net.IPAddr, error)
+	// tlsFor 不为空时每次握手前调用，它给的设置优先于 tls（为 nil 时用 tls）。连 Relay 的
+	// 传输用它带上 Relay 证书的指纹：Relay 设置会在运行中改变。
+	tlsFor func() *tls.Config
+	lookup func(ctx context.Context, host string) ([]net.IPAddr, error)
 
 	mu  sync.Mutex
 	bad map[string]time.Time
@@ -305,8 +308,14 @@ func (d *dialer) dialOne(ctx context.Context, host string, ip net.IPAddr, port s
 	}
 	r.stage = StageTLS
 	cfg := &tls.Config{}
-	if d.tls != nil {
-		cfg = d.tls.Clone()
+	base := d.tls
+	if d.tlsFor != nil {
+		if c := d.tlsFor(); c != nil {
+			base = c
+		}
+	}
+	if base != nil {
+		cfg = base.Clone()
 	}
 	if cfg.ServerName == "" {
 		cfg.ServerName = host

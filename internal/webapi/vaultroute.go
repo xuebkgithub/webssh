@@ -87,7 +87,7 @@ func (s *Server) setVaultRelay(rr vault.RelayRoute, source string) error {
 		}
 		return err
 	}
-	if s.vroute.source == source && s.vroute.relay.URL == rr.URL && s.vroute.relay.Token == rr.Token && maps.Equal(s.vroute.relay.Headers, rr.Headers) {
+	if s.vroute.source == source && s.vroute.relay.URL == rr.URL && s.vroute.relay.Token == rr.Token && s.vroute.relay.Pin == rr.Pin && maps.Equal(s.vroute.relay.Headers, rr.Headers) {
 		return nil
 	}
 	b, err := json.MarshalIndent(vaultRelayFile{Version: 1, Source: source, SavedAt: time.Now().UTC(), Relay: rr}, "", "  ")
@@ -103,7 +103,7 @@ func (s *Server) setVaultRelay(rr vault.RelayRoute, source string) error {
 
 // refreshVaultRelay 在解锁或同步之后让本机的副本跟上保险库里的 Relay 设置。
 func (s *Server) refreshVaultRelay(acc *node.Account) {
-	rr := vault.RelayRoute{URL: acc.Relay.URL, Token: acc.Relay.Token, Headers: maps.Clone(acc.Relay.Headers)}
+	rr := vault.RelayRoute{URL: acc.Relay.URL, Token: acc.Relay.Token, Headers: maps.Clone(acc.Relay.Headers), Pin: acc.Relay.Pin}
 	s.vroute.mu.RLock()
 	source := s.vroute.source
 	s.vroute.mu.RUnlock()

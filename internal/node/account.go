@@ -68,7 +68,10 @@ type RelayAdmin struct {
 }
 
 // accountKeys 是这个版本认识的字段。别的字段留在 extra 里，写回时原样保留。
-var accountKeys = []string{"version", "transport", "relay", "tunnelKey", "nodes", "relayAdmin"}
+//
+// Relay 证书的指纹（Relay.Pin）写在顶层的 relayPin，不写进 relay 对象：v0.9.x 的 Agent 认识
+// relay 这个固定结构，写回时会丢掉里面不认识的字段；顶层不认识的字段则原样保留。
+var accountKeys = []string{"version", "transport", "relay", "tunnelKey", "nodes", "relayAdmin", "relayPin"}
 
 // decodeAccount 解析配置条目的内容。空内容是空配置；解析不了的返回 ErrBadConfig。
 func decodeAccount(notes string) (*Account, error) {
@@ -81,6 +84,13 @@ func decodeAccount(notes string) (*Account, error) {
 	}
 	if err := json.Unmarshal([]byte(notes), a); err != nil {
 		return nil, ErrBadConfig
+	}
+	// 指纹只认顶层的 relayPin；relay 对象里混进来的 pin 不算数。
+	a.Relay.Pin = ""
+	if raw, ok := a.extra["relayPin"]; ok {
+		if err := json.Unmarshal(raw, &a.Relay.Pin); err != nil {
+			return nil, ErrBadConfig
+		}
 	}
 	for _, k := range accountKeys {
 		delete(a.extra, k)
@@ -100,7 +110,12 @@ func (a *Account) encode() ([]byte, error) {
 	for k, raw := range a.extra {
 		out[k] = raw
 	}
-	out["version"], out["relay"], out["tunnelKey"], out["nodes"] = a.Version, a.Relay, a.TunnelKey, a.Nodes
+	relay := a.Relay
+	relay.Pin = ""
+	out["version"], out["relay"], out["tunnelKey"], out["nodes"] = a.Version, relay, a.TunnelKey, a.Nodes
+	if a.Relay.Pin != "" {
+		out["relayPin"] = a.Relay.Pin
+	}
 	if a.Transport != "" {
 		out["transport"] = a.Transport
 	}

@@ -144,6 +144,9 @@ export interface Probe {
   addr?: string
   proxied?: boolean
   certExpires?: string
+  // 连 Relay 时的证书问题和对方证书的指纹，见 relayCert.ts。
+  certIssue?: 'mismatch' | 'untrusted'
+  certPin?: string
   verdict: string
   kind: 'ok' | 'warn' | 'error'
 }
@@ -217,6 +220,8 @@ export interface RelaySettings {
   url: string
   tokenSet: boolean
   headerNames: string[]
+  // 固定的 Relay 证书公钥指纹，没有固定时是空串。
+  pin: string
 }
 
 // 连接过程中的一步，用于诊断。
@@ -717,8 +722,9 @@ export const api = {
   setLogsVerbose: (on: boolean) => call<{ verbose: boolean }>('PUT', '/logs/verbose', { on }),
   setTransport: (transport: Transport) => call<{ relay: RelaySummary }>('PUT', '/transport', { transport }),
   relay: () => call<RelaySettings>('GET', '/relay'),
-  saveRelay: (url: string, token: string | null, headers: Record<string, string> | null) =>
-    call<{ relay: RelaySummary }>('PUT', '/relay', { url, token, headers }),
+  // token、headers、pin 为 null 表示不改；地址变了时 pin 为 null 表示不再固定指纹。
+  saveRelay: (url: string, token: string | null, headers: Record<string, string> | null, pin: string | null = null) =>
+    call<{ relay: RelaySummary }>('PUT', '/relay', { url, token, headers, pin }),
   // Relay 管理。query 是 relayAdminView 的 listQuery 拼好的查询串（带问号）。
   relayAdminConfig: () => call<RelayAdminConfig>('GET', '/relay-admin/config'),
   // token 为 null 表示不改。保存之前 Agent 会实际连一次管理端口。

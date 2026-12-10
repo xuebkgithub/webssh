@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { NButton, NInput, NRadioButton, NRadioGroup } from 'naive-ui'
+import { NButton, NCheckbox, NInput, NRadioButton, NRadioGroup } from 'naive-ui'
 import { CircleArrowUp, ExternalLink, TriangleExclamationPoint, X } from '@lucide/vue'
 import { useConfirm } from '../ui'
 import IconBtn from './IconBtn.vue'
 import { api, ApiError, type NodeInfo, type RelaySummary, type TailnetStatus, type Transport } from '../api'
+import { certIssueText, pendingFromError, saveRequest, type PendingPin } from '../relayCert'
 
 defineProps<{ online: boolean }>()
 const emit = defineEmits<{ changed: []; relayAdmin: [] }>()
@@ -24,6 +25,16 @@ const tokenSet = ref(false)
 const headerNames = ref<string[]>([])
 const headersText = ref('')
 const editHeaders = ref(false)
+// Relay 证书的指纹：已经固定的那个，以及保存时得到、等管理员核对的那个。
+const pinned = ref('')
+const pendingPin = ref<PendingPin | null>(null)
+const pinChecked = ref(false)
+// 待确认的指纹只对得到它时的那个地址有效。
+const pinPrompt = computed(() => {
+  const p = pendingPin.value
+  return p && p.url === url.value.trim() ? { ...certIssueText(p.issue, p.pin), issue: p.issue } : null
+})
+const relaySave = computed(() => saveRequest(pendingPin.value, pinChecked.value, url.value))
 const nodeName = ref('')
 const error = ref('')
 const note = ref('')
@@ -36,6 +47,7 @@ async function load() {
     url.value = r.url
     tokenSet.value = r.tokenSet
     headerNames.value = r.headerNames
+    pinned.value = r.pin ?? ''
     nodes.value = n.nodes
     relay.value = n.relay
     tailnet.value = n.relay.tailnet
@@ -131,8 +143,25 @@ function parseHeaders(): Record<string, string> {
 }
 
 function saveRelay() {
+  const req = relaySave.value
+  // 有待核对的指纹而没有勾选时不提交：按钮本来就不可点，这里再挡一次（例如按回车提交）。
+  if (!req.allowed) return
   run(async () => {
-    await api.saveRelay(url.value.trim(), token.value ? token.value.trim() : null, editHeaders.value ? parseHeaders() : null)
+    try {
+      await api.saveRelay(url.value.trim(), token.value ? token.value.trim() : null, editHeaders.value ? parseHeaders() : null, req.pin)
+    } catch (e) {
+      // 证书不受信任或指纹不对：记下对方的指纹，等管理员核对、勾选之后再保存。
+      if (e instanceof ApiError) {
+        const p = pendingFromError(e.code, e.data, url.value)
+        if (p) {
+          pendingPin.value = p
+          pinChecked.value = false
+        }
+      }
+      throw e
+    }
+    pendingPin.value = null
+    pinChecked.value = false
     token.value = ''
     editHeaders.value = false
     note.value = url.value.trim() ? 'Relay 已连通，设置已保存到保险库。' : 'Relay 设置已清除。'
@@ -261,12 +290,27 @@ async function remove(n: NodeInfo) {
           :input-props="{ spellcheck: false }"
         />
       </div>
+      <p v-if="pinned && !pinPrompt" class="hint">
+        Relay 证书的指纹（已固定，只认这张证书的公钥）：<span class="mono">{{ pinned }}</span>
+      </p>
+      <div v-if="pinPrompt" class="callout error pin-prompt">
+        <TriangleExclamationPoint :size="15" />
+        <div>
+          <strong>{{ pinPrompt.title }}</strong>
+          <p v-for="line in pinPrompt.detail" :key="line">{{ line }}</p>
+          <template v-if="pinPrompt.pin">
+            <p>Relay 此刻证书的指纹：</p>
+            <p class="mono pin">{{ pinPrompt.pin }}</p>
+            <NCheckbox v-model:checked="pinChecked">已核对一致，固定这个指纹</NCheckbox>
+          </template>
+        </div>
+      </div>
       <div class="line">
         <span v-if="relay?.connected" class="state"><span class="dot ok" />已连通 · Relay 版本 {{ relay.version || '未知' }}</span>
         <span v-else-if="relay?.configured" class="state error"><span class="dot bad" />连不上：{{ relay.error || '未知原因' }}</span>
         <span v-else class="state muted"><span class="dot" />尚未配置</span>
         <span class="spacer" />
-        <NButton type="primary" attr-type="submit" :loading="busy" :disabled="busy || !online || !loaded">测试并保存</NButton>
+        <NButton type="primary" attr-type="submit" :loading="busy" :disabled="busy || !online || !loaded || !relaySave.allowed">测试并保存</NButton>
       </div>
       <p v-if="relay?.configured" class="hint">
         你是这台 Relay 的管理员的话：
@@ -327,6 +371,8 @@ async function remove(n: NodeInfo) {
 </template>
 
 <style scoped>
+.pin-prompt p { margin: 4px 0; }
+.pin-prompt .pin { font-size: 13px; color: var(--text); }
 .line { display: flex; align-items: center; gap: 8px; margin: 8px 0 12px; }
 .state { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; }
 .nodes { list-style: none; margin: 0 0 12px; padding: 0 12px; border-radius: 10px; background: var(--hover); }
