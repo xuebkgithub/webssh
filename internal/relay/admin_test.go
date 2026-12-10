@@ -352,7 +352,9 @@ func TestAdminRelaysList(t *testing.T) {
 	a, b := pairAs(t, url, alice, "n-aaaa1111", ac)
 	send(t, a, b, 1000)
 	tick()
-	_, _ = pairAs(t, url, bob, "n-bbbb2222", bc)
+	// pairAs 返回时中转可能还没转成 active（handleConnect 拿到节点连接后才转）；发一帧数据保证已经在转发。
+	ba, bb := pairAs(t, url, bob, "n-bbbb2222", bc)
+	send(t, ba, bb, 1)
 	tick()
 	vp := ws(t, url+"/v1/vault/pipe", hdr(tok, "1", ""))
 	tick()
