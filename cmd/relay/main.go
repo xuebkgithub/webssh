@@ -60,9 +60,11 @@ type settings struct {
 	VaultMaxConnections int
 	// 还接不接受共享令牌（Token）。关掉后只认用户表里的令牌。
 	SharedToken bool
-	// 管理端口的监听地址（空表示不开）和管理令牌。管理接口只在这个端口上。
+	// 管理端口的监听地址（空表示不开）和管理令牌。
 	AdminListen string
 	AdminToken  string
+	// 中继端口的 /admin/ 下也提供管理接口。管理令牌要更长，见 validate。
+	AdminOnRelayPort bool
 	// 中继端口的证书和私钥文件。两项都有时中继端口只接受 TLS，都没有时是明文。
 	TLSCert string
 	TLSKey  string
@@ -75,6 +77,15 @@ func (s *settings) validate() error {
 	}
 	if (s.TLSCert == "") != (s.TLSKey == "") {
 		return errors.New("tls_cert 和 tls_key 要同时配置（证书和私钥文件），只写一项不行")
+	}
+	if s.AdminOnRelayPort {
+		// 中继端口可能对公网开放：令牌要经得起暴力尝试（另有认证失败的限流）。
+		if len(s.AdminToken) < 32 {
+			return errors.New("打开了中继端口上的管理接口（admin_on_relay_port），管理令牌 admin_token 至少 32 个字符，例如用 openssl rand -base64 32 生成")
+		}
+		if s.AdminToken == s.Token {
+			return errors.New("管理令牌 admin_token 和令牌 token 不能相同：不然拿到中继令牌的人都能做管理操作")
+		}
 	}
 	if s.AdminListen != "" {
 		if len(s.AdminToken) < 16 {
@@ -114,6 +125,8 @@ func (s *settings) apply(key, val string) error {
 		s.AdminListen = val
 	case "admin_token":
 		s.AdminToken = val
+	case "admin_on_relay_port":
+		s.AdminOnRelayPort, err = strconv.ParseBool(val)
 	case "tls_cert":
 		s.TLSCert = val
 	case "tls_key":
@@ -167,7 +180,7 @@ func newToken() string {
 }
 
 // settingKeys 是全部配置项，按显示顺序。
-var settingKeys = []string{"listen", "token", "shared_token", "max_connections", "max_connections_per_source", "idle_minutes", "trusted_proxy", "check_update", "update_mirrors", "update_proxy", "vault_upstream", "vault_max_connections", "admin_listen", "admin_token", "tls_cert", "tls_key"}
+var settingKeys = []string{"listen", "token", "shared_token", "max_connections", "max_connections_per_source", "idle_minutes", "trusted_proxy", "check_update", "update_mirrors", "update_proxy", "vault_upstream", "vault_max_connections", "admin_listen", "admin_token", "admin_on_relay_port", "tls_cert", "tls_key"}
 
 // 配置项的来源。
 const (
@@ -375,6 +388,7 @@ func main() {
 
 	// 管理端口：单独的网络监听，要管理令牌。默认不开。
 	_, stopAdminPort := startAdminPort(s, srv, log)
+	warnRelayPortAdmin(s, log)
 	defer stopAdminPort()
 
 	// 管理接口：数据目录里的本机套接字，给 status、token rotate 这些命令用。
@@ -431,7 +445,7 @@ func newServer(dataDir string, s settings, log *slog.Logger) (*relay.Server, err
 		IdleTimeout: time.Duration(s.IdleMinutes) * time.Minute, TrustedProxy: s.TrustedProxy,
 		VaultUpstream: s.VaultUpstream, VaultMaxConnections: s.VaultMaxConnections,
 		Users: users, SharedTokenOff: !s.SharedToken,
-		StatsPath: filepath.Join(dataDir, "stats.json"), AdminToken: s.AdminToken,
+		StatsPath: filepath.Join(dataDir, "stats.json"), AdminToken: s.AdminToken, AdminOnRelayPort: s.AdminOnRelayPort,
 		AuditPath: filepath.Join(dataDir, "admin-audit.log"),
 	}, log), nil
 }
@@ -447,6 +461,20 @@ func loopbackListen(addr string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+// warnRelayPortAdmin 在中继端口上开了管理接口时记一条日志；中继端口既没有 TLS 也没有
+// trusted_proxy 时是警告。不拒绝启动：前面也可能是自己配的反向代理在做 TLS，Relay 判断不了。
+func warnRelayPortAdmin(s settings, log *slog.Logger) {
+	if !s.AdminOnRelayPort {
+		return
+	}
+	if s.TLSCert == "" && !s.TrustedProxy {
+		log.Warn("中继端口上开了管理接口，而中继端口既没有 TLS（tls_cert）也没有 trusted_proxy：管理令牌会以明文经过网络。" +
+			"给中继端口开 TLS，或者放在做 HTTPS 的反向代理后面")
+		return
+	}
+	log.Info("中继端口上的 /admin/v1/* 提供管理接口", "trustedProxy", s.TrustedProxy, "tls", s.TLSCert != "")
 }
 
 // startAdminPort 在配了 admin_listen 时监听管理端口，返回实际的地址和停止它的函数。

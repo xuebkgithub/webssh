@@ -530,9 +530,13 @@ export interface Settings {
 // 里面的字符串有一部分来自别的用户（邮箱、备注、节点 ID、版本号、来源地址），只能当文本显示。
 
 export interface RelayAdminConfig {
+  // relay：经 Relay 地址；node：经出口节点。旧版 Agent 的设置没有这一项，Agent 按 node 返回。
+  via: 'relay' | 'node'
   node: string
   addr: string
   tokenSet: boolean
+  // 经 Relay 地址时：保存令牌之后 Relay 设置的地址或证书指纹变了，令牌不能再用。
+  relayChanged?: boolean
 }
 
 export interface RelayAdminOverview {
@@ -728,8 +732,8 @@ export const api = {
   // Relay 管理。query 是 relayAdminView 的 listQuery 拼好的查询串（带问号）。
   relayAdminConfig: () => call<RelayAdminConfig>('GET', '/relay-admin/config'),
   // token 为 null 表示不改。保存之前 Agent 会实际连一次管理端口。
-  saveRelayAdminConfig: (node: string, addr: string, token: string | null) =>
-    call<RelayAdminConfig>('PUT', '/relay-admin/config', { node, addr, token }),
+  saveRelayAdminConfig: (via: 'relay' | 'node', node: string, addr: string, token: string | null) =>
+    call<RelayAdminConfig>('PUT', '/relay-admin/config', { via, node, addr, token }),
   relayAdminLogout: () => call<{ ok: boolean }>('DELETE', '/relay-admin/config/token'),
   relayAdminOverview: () => call<RelayAdminOverview>('GET', '/relay-admin/overview'),
   relayAdminUsers: (query: string) => call<RelayAdminPage<RelayAdminUser>>('GET', `/relay-admin/users${query}`),

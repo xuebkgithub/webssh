@@ -5,6 +5,7 @@ import { Activity, ArrowLeftRight, KeyRound, ScrollText, Server, SquareTerminal,
 import { api, ApiError, type NodeInfo, type RelayAdminConfig } from '../api'
 import { useConfirm } from '../ui'
 import { errorView } from '../relayAdminView'
+import { needsSetup, ownLinkNodes, setActiveVia, setupReason } from '../relayAdminVia'
 import RelayAdminAudit from './RelayAdminAudit.vue'
 import RelayAdminOverview from './RelayAdminOverview.vue'
 import RelayAdminRelays from './RelayAdminRelays.vue'
@@ -13,7 +14,8 @@ import RelayAdminSetup from './RelayAdminSetup.vue'
 import RelayAdminUsers from './RelayAdminUsers.vue'
 
 // Relay 管理：看这台 Relay 上有谁在用、用了多少流量、有哪些中转和会话，并能关闭中转、断开会话、断开或停用用户。
-// 数据都来自 Relay 的管理端口，由 Agent 经一台和 Relay 在一起的节点去取（见 internal/webapi/relayadmin.go）。
+// 数据都来自 Relay 的管理接口，由 Agent 经 Relay 地址直接取，或者经一台和 Relay 在一起的节点去取
+// （见 internal/webapi/relayadmin.go）。
 //
 // 结构和会话管理窗口一样：左边选页，右边是那一页。右边按选中的页重建，所以只有看着的那一页在刷新。
 // 连接还没有设置好（或管理令牌不对）时，右边是设置表单。
@@ -49,17 +51,25 @@ const pageError = ref('')
 const pageKey = ref(0)
 // 是因为 Relay 不认保存着的令牌才回到设置表单的：要填一个新的。
 const tokenRejected = ref(false)
+// Relay 没有在中继端口上开管理接口：设置表单的原因旁边给“改用经出口节点”。
+const offerNode = ref(false)
+// “节点与中继”里的 Relay 地址：决定“经 Relay 地址”能不能选。
+const relayUrl = ref('')
+const via = computed(() => config.value?.via ?? 'node')
+watch(via, (v) => setActiveVia(v), { immediate: true })
 
 async function load() {
   loaded.value = false
   loadError.value = ''
   try {
-    const [c, n] = await Promise.all([api.relayAdminConfig(), api.nodes()])
+    const [c, n, r] = await Promise.all([api.relayAdminConfig(), api.nodes(), api.relay()])
     config.value = c
     nodes.value = n.nodes
-    setup.value = !c.node || !c.addr || !c.tokenSet
-    reason.value = ''
+    relayUrl.value = r.url
+    setup.value = needsSetup(c)
+    reason.value = setupReason(c)
     tokenRejected.value = false
+    offerNode.value = false
     loaded.value = true
   } catch (e) {
     const v = errorView(e as ApiError)
@@ -83,8 +93,10 @@ watch(
 )
 
 const nodeName = computed(() => nodes.value.find((n) => n.id === config.value?.node)?.name ?? '')
-// 管理连接经过的节点：设置里的那台，和本机。
-const ownNodes = computed(() => [config.value?.node, nodes.value.find((n) => n.self)?.id].filter((id): id is string => !!id))
+// 管理连接经过的节点：设置里的那台，和本机。经 Relay 地址时没有：确认框里不需要“这个窗口也会断开”的提示。
+const ownNodes = computed(() => ownLinkNodes(config.value, nodes.value.find((n) => n.self)?.id))
+const viaText = computed(() => (via.value === 'relay' ? '经 Relay 地址' : nodeName.value ? `经 ${nodeName.value}` : ''))
+const viaTitle = computed(() => (via.value === 'relay' ? relayUrl.value : config.value?.addr))
 const title = computed(() => (setup.value ? '连接设置' : (pages.find((p) => p.id === page.value)?.label ?? '')))
 
 // 登录失效、保险库锁了：不是这个窗口能处理的，关掉并让工作台重新取状态。
@@ -99,6 +111,7 @@ function onProblem(e: unknown) {
   if (v.toSetup) {
     reason.value = v.text
     tokenRejected.value = (e as ApiError).code === 'RELAY_ADMIN_UNAUTHORIZED'
+    offerNode.value = !!v.useNode
     setup.value = true
     return
   }
@@ -111,9 +124,10 @@ function retry() {
 watch(page, () => (pageError.value = ''))
 
 function onSaved(c: RelayAdminConfig) {
-  config.value = c
+  config.value = { ...c, relayChanged: false }
   reason.value = ''
   tokenRejected.value = false
+  offerNode.value = false
   setup.value = false
   page.value = 'overview'
   retry()
@@ -121,7 +135,7 @@ function onSaved(c: RelayAdminConfig) {
 async function logout() {
   const ok = await confirm({
     title: '退出登录？',
-    content: '会从保险库里删掉 Relay 的管理令牌，本账号的每台 Agent 都不能再管理这台 Relay，直到重新填写。节点和地址留着。',
+    content: '会从保险库里删掉 Relay 的管理令牌，本账号的每台 Agent 都不能再管理这台 Relay，直到重新填写。连接方式、节点和地址留着。',
     confirmText: '退出登录',
   })
   if (!ok) return
@@ -182,18 +196,28 @@ function onNavKey(ev: KeyboardEvent) {
       <section id="relay-admin-pane" class="dlg-pane" role="tabpanel" :aria-labelledby="`relay-admin-tab-${page}`">
         <header>
           <h2>{{ title }}</h2>
-          <span v-if="!setup && nodeName" class="hint via" :title="config?.addr">经 {{ nodeName }}</span>
+          <span v-if="!setup && viaText" class="hint via" :title="viaTitle">{{ viaText }}</span>
           <template v-if="loaded && !setup">
             <NButton size="tiny" quaternary @click="((reason = ''), (setup = true))"><template #icon><KeyRound :size="13" /></template>连接设置</NButton>
             <NButton size="tiny" quaternary @click="logout">退出登录</NButton>
           </template>
-          <NButton v-else-if="loaded && config?.tokenSet" size="tiny" quaternary @click="setup = false">返回</NButton>
+          <NButton v-else-if="loaded && config && !needsSetup(config) && !tokenRejected" size="tiny" quaternary @click="setup = false">返回</NButton>
           <button type="button" class="icon-btn" aria-label="关闭" @click="emit('close')"><X :size="16" /></button>
         </header>
         <div class="dlg-content">
           <p v-if="loadError" class="callout error" role="alert">{{ loadError }} <button type="button" class="link" @click="load">重试</button></p>
           <p v-else-if="!loaded" class="empty">正在读取…</p>
-          <RelayAdminSetup v-else-if="setup" :config="config" :nodes="nodes" :reason="reason" :token-rejected="tokenRejected" @saved="onSaved" @fatal="fatal" />
+          <RelayAdminSetup
+            v-else-if="setup"
+            :config="config"
+            :nodes="nodes"
+            :relay-url="relayUrl"
+            :reason="reason"
+            :token-rejected="tokenRejected"
+            :offer-node="offerNode"
+            @saved="onSaved"
+            @fatal="fatal"
+          />
           <template v-else>
             <div v-if="pageError" class="callout error" role="alert">
               <span>{{ pageError }}</span>

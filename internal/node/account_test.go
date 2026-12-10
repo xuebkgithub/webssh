@@ -157,3 +157,58 @@ func TestOldAgentKeepsRelayPin(t *testing.T) {
 		t.Fatalf("旧版 Agent 改写之后指纹应还在: %+v %v\n%s", b.Relay, err, rewritten)
 	}
 }
+
+// 经 Relay 地址的管理连接设置写在顶层的 relayAdminDirect：读写往返；没有时不写；
+// 旧版 Agent（v0.9.11 起认识 relayAdmin，不认识 relayAdminDirect）改写配置条目之后它还在。
+func TestAccountRelayAdminDirect(t *testing.T) {
+	a, _ := decodeAccount(`{"version":1,"relay":{"url":"wss://relay.example.com","token":"tok-0123456789abcdef"},"tunnelKey":"K","nodes":[],"relayAdmin":{"node":"n-aaaa1111","addr":"127.0.0.1:8081"}}`)
+	if a.RelayAdminDirect != nil {
+		t.Fatal("没有时应为 nil")
+	}
+	if out, _ := a.encode(); strings.Contains(string(out), "relayAdminDirect") {
+		t.Fatalf("没有设置时不该写出:\n%s", out)
+	}
+	a.Relay.Pin = testPin
+	a.RelayAdminDirect = &RelayAdminDirect{URL: "wss://relay.example.com", Pin: testPin, Token: strings.Repeat("x", 40)}
+	saved, err := a.encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var shape struct {
+		D map[string]string `json:"relayAdminDirect"`
+	}
+	if json.Unmarshal(saved, &shape) != nil || shape.D["url"] != "wss://relay.example.com" || shape.D["pin"] != testPin || len(shape.D["token"]) != 40 || len(shape.D) != 3 {
+		t.Fatalf("relayAdminDirect 的字段不对:\n%s", saved)
+	}
+	b, err := decodeAccount(string(saved))
+	if err != nil || b.RelayAdminDirect == nil || *b.RelayAdminDirect != *a.RelayAdminDirect || b.RelayAdmin == nil || b.RelayAdmin.Node != "n-aaaa1111" {
+		t.Fatalf("读回来不对: %+v %v", b, err)
+	}
+	if again, _ := b.encode(); strings.Count(string(again), `"relayAdminDirect"`) != 1 {
+		t.Fatalf("再写一次应只有一份:\n%s", again)
+	}
+	// 退出登录：令牌为空时不写 token，url、pin 留着。
+	b.RelayAdminDirect.Token = ""
+	if out, _ := b.encode(); strings.Contains(string(out), `"token": ""`) || !strings.Contains(string(out), `"relayAdminDirect"`) {
+		t.Fatalf("删掉令牌之后:\n%s", out)
+	}
+
+	// 模拟 v0.9.11～v0.9.13 的 Agent：认识 relayAdmin，改了它（丢掉不认识的子字段）后写回。
+	oldKeys := []string{"version", "transport", "relay", "tunnelKey", "nodes", "relayAdmin"}
+	var extra map[string]json.RawMessage
+	_ = json.Unmarshal(saved, &extra)
+	for _, k := range oldKeys {
+		delete(extra, k)
+	}
+	written := map[string]any{}
+	for k, v := range extra {
+		written[k] = v
+	}
+	written["version"], written["relay"], written["tunnelKey"], written["nodes"] = 1, map[string]string{"url": "wss://relay.example.com", "token": "tok-0123456789abcdef"}, "K", []Entry{}
+	written["relayAdmin"] = map[string]string{"node": "n-bbbb2222", "addr": "127.0.0.1:8081", "token": "admin-0123456789abcdef"}
+	rewritten, _ := json.Marshal(written)
+	c, err := decodeAccount(string(rewritten))
+	if err != nil || c.RelayAdminDirect == nil || *c.RelayAdminDirect != *a.RelayAdminDirect {
+		t.Fatalf("旧版 Agent 改写之后 relayAdminDirect 应还在: %+v %v\n%s", c.RelayAdminDirect, err, rewritten)
+	}
+}

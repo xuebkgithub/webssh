@@ -50,6 +50,13 @@ check_update = true
 # admin_listen = "127.0.0.1:8081"
 # admin_token = "<另外生成一个，例如 openssl rand -base64 32>"
 
+# 中继端口上也提供管理接口（路径 /admin/v1/*），Agent 的"Relay 管理"可以经 Relay 地址直接管理，
+# 不需要 Relay 旁边的节点。打开时管理令牌至少 32 个字符，不需要写 admin_listen，两者也可以同时开。
+# 中继端口要有 TLS（下面的 tls_cert）或在做 HTTPS 的反向代理后面；经 Cloudflare 时打开 trusted_proxy，
+# 认证失败的限流才按真实来源计数。同一来源 1 分钟失败 10 次、或全体失败 100 次后暂时拒绝。
+# 换回不认识这一项的旧版程序之前先删掉这一行，否则旧版读配置会失败。
+# admin_on_relay_port = true
+
 # 中继端口的 TLS：证书和私钥文件（PEM），两项要同时写，写了之后中继端口只接受 TLS（wss://）。
 # 前面有 cloudflared 或自己的反向代理负责 HTTPS 时不需要开。没有证书时用
 # webssh-relay cert generate -host <域名或 IP> 生成一张自签的，它会打印这两行和证书的指纹；

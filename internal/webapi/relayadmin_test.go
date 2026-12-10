@@ -220,7 +220,7 @@ func TestRelayAdminConfig(t *testing.T) {
 		t.Fatalf("保存: %d %s", code, raw)
 	}
 	code, m, raw := e.do(t, "GET", "/relay-admin/config", "")
-	if code != 200 || m["node"] != "n-relayhost01" || m["addr"] != e.up.addr() || m["tokenSet"] != true || strings.Contains(raw, raAdminToken) || len(m) != 3 {
+	if code != 200 || m["node"] != "n-relayhost01" || m["addr"] != e.up.addr() || m["tokenSet"] != true || strings.Contains(raw, raAdminToken) || len(m) != 4 || m["via"] != "node" {
 		t.Fatalf("读回: %d %s", code, raw)
 	}
 	// 节点和地址都没变时可以不给令牌，沿用保存着的。

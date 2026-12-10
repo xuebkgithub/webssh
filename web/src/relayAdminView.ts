@@ -7,6 +7,7 @@
 import type { RelayAdminAudit, RelayAdminOpResult, RelayAdminOverview, RelayAdminRelay, RelayAdminSession, RelayAdminUser } from './api'
 import { fmtBytes } from './forwardsView'
 import type { ConfirmOptions } from './ui'
+import { activeVia, viaErrorView, type Via } from './relayAdminVia'
 
 export const SHARED_TARGET = 'shared'
 const SHARED_LABEL = '共享令牌'
@@ -422,6 +423,7 @@ export function opResultText(op: AdminOp, label: string, r: RelayAdminOpResult) 
 interface ErrLike {
   code?: string
   message?: string
+  data?: Record<string, unknown>
 }
 
 export function opFailedText(op: AdminOp, e: ErrLike) {
@@ -441,9 +443,14 @@ export interface ErrorView {
   toSetup: boolean
   // 不是这个窗口能处理的：Agent 自己的登录失效了，或者保险库锁了。交给上层。
   fatal: boolean
+  // 给出“改用经出口节点”的按钮：Relay 没有在中继端口上开管理接口。
+  useNode?: boolean
 }
 
-export function errorView(e: ErrLike, nodeName = ''): ErrorView {
+// via 默认是窗口此刻用的方式：经 Relay 地址时，连不上、地址变了、证书不对有另外的说法。
+export function errorView(e: ErrLike, nodeName = '', via: Via = activeVia()): ErrorView {
+  const own = viaErrorView(e, via)
+  if (own) return { ...own, fatal: false }
   const node = nodeName ? `"${nodeName}"` : '设置里的那台节点'
   switch (e.code) {
     case 'RELAY_ADMIN_NOT_CONFIGURED':
@@ -473,7 +480,12 @@ export function sessionsErrorText(e: ErrLike, nodeName = '') {
 // ---- 定时刷新 ----
 
 // 得到这几种答复之后再问也是一样的：没有设置好、令牌不对，或者本机的登录失效了、保险库锁了。
-const finalCodes = ['RELAY_ADMIN_NOT_CONFIGURED', 'RELAY_ADMIN_UNAUTHORIZED', 'UNAUTHORIZED', 'VAULT_LOCKED']
+// 经 Relay 地址时另有三种：Relay 没开、证书不对，再问也一样。
+const finalCodes = ['RELAY_ADMIN_NOT_CONFIGURED', 'RELAY_ADMIN_UNAUTHORIZED', 'UNAUTHORIZED', 'VAULT_LOCKED', 'RELAY_ADMIN_NOT_ENABLED', 'RELAY_CERT_MISMATCH', 'RELAY_CERT_UNTRUSTED']
+
+export function isFinalCode(code: string | undefined) {
+  return finalCodes.includes(code ?? '')
+}
 
 export interface Poll {
   stop: () => void
@@ -510,7 +522,7 @@ export function poll<T>(
       data = await fetch()
     } catch (e) {
       if (stopped || again) return
-      const final = finalCodes.includes((e as ErrLike).code ?? '')
+      const final = isFinalCode((e as ErrLike).code)
       if (final) stop()
       safely(() => on.onError(e, final))
       return

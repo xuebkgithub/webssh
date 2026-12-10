@@ -53,6 +53,8 @@ type Account struct {
 	Nodes     []Entry            `json:"nodes"`
 	// RelayAdmin 是到 Relay 管理端口的连接设置，没有设置过时为 nil。
 	RelayAdmin *RelayAdmin `json:"relayAdmin,omitempty"`
+	// RelayAdminDirect 不为 nil 表示管理连接"经 Relay 地址"，见 RelayAdminDirect。
+	RelayAdminDirect *RelayAdminDirect `json:"relayAdminDirect,omitempty"`
 
 	itemID string
 	extra  map[string]json.RawMessage // 不认识的字段，写回时原样保留
@@ -67,11 +69,23 @@ type RelayAdmin struct {
 	Token string `json:"token,omitempty"`
 }
 
+// RelayAdminDirect 是"经 Relay 地址"的管理连接设置：直接请求 Relay 地址上的 /admin/v1/*。
+// URL、Pin 是保存时 Relay 设置里的地址和证书指纹，令牌只发给它们；之后 Relay 设置变了，
+// 令牌就不再能用，要重新填写。令牌为空表示退出登录了。
+//
+// 它写在顶层而不是 relayAdmin 里：v0.9.11 起的 Agent 认识 relayAdmin，写回时会丢掉里面
+// 不认识的子字段；顶层不认识的字段则原样保留。
+type RelayAdminDirect struct {
+	URL   string `json:"url"`
+	Pin   string `json:"pin"`
+	Token string `json:"token,omitempty"`
+}
+
 // accountKeys 是这个版本认识的字段。别的字段留在 extra 里，写回时原样保留。
 //
 // Relay 证书的指纹（Relay.Pin）写在顶层的 relayPin，不写进 relay 对象：v0.9.x 的 Agent 认识
 // relay 这个固定结构，写回时会丢掉里面不认识的字段；顶层不认识的字段则原样保留。
-var accountKeys = []string{"version", "transport", "relay", "tunnelKey", "nodes", "relayAdmin", "relayPin"}
+var accountKeys = []string{"version", "transport", "relay", "tunnelKey", "nodes", "relayAdmin", "relayPin", "relayAdminDirect"}
 
 // decodeAccount 解析配置条目的内容。空内容是空配置；解析不了的返回 ErrBadConfig。
 func decodeAccount(notes string) (*Account, error) {
@@ -121,6 +135,9 @@ func (a *Account) encode() ([]byte, error) {
 	}
 	if a.RelayAdmin != nil {
 		out["relayAdmin"] = a.RelayAdmin
+	}
+	if a.RelayAdminDirect != nil {
+		out["relayAdminDirect"] = a.RelayAdminDirect
 	}
 	return json.MarshalIndent(out, "", "  ")
 }

@@ -211,7 +211,7 @@ func printHelp(w io.Writer) {
 install 的参数:
   -port <端口>                 只换监听端口，地址部分不变
   -listen <地址:端口>          每个配置项都有同名的参数（下划线写成短横线）：
-  -admin-listen  -admin-token
+  -admin-listen  -admin-token  -admin-on-relay-port
   -token  -shared-token  -max-connections  -max-connections-per-source  -idle-minutes
   -trusted-proxy  -check-update  -update-mirrors  -update-proxy
   -vault-upstream  -vault-max-connections  -tls-cert  -tls-key
@@ -514,7 +514,7 @@ func (c *relayCLI) configCheck() error {
 		"trusted_proxy": s.TrustedProxy, "check_update": s.CheckUpdate,
 		"update_mirrors": strings.Join(s.UpdateMirrors, ","), "update_proxy": update.RedactProxy(s.UpdateProxy),
 		"vault_upstream": s.VaultUpstream, "vault_max_connections": s.VaultMaxConnections,
-		"admin_listen": s.AdminListen, "admin_token": maskAdmin(s.AdminToken),
+		"admin_listen": s.AdminListen, "admin_token": maskAdmin(s.AdminToken), "admin_on_relay_port": s.AdminOnRelayPort,
 		"tls_cert": s.TLSCert, "tls_key": s.TLSKey,
 	}
 	if src["max_connections_per_source"] == srcDefault {

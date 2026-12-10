@@ -261,6 +261,31 @@ func (c RelayConfig) endpoint(path string, query url.Values) (string, error) {
 	return u.String(), nil
 }
 
+// AdminURL 是 Relay 地址上管理接口的地址（Relay 打开 admin_on_relay_port 时提供）：wss 换成
+// https、ws 换成 http，保留地址里的路径前缀，去掉地址里的用户信息。path 是解码后的路径，
+// rawPath 是它的编码形式（为空表示与 path 相同）。
+func (c RelayConfig) AdminURL(path, rawPath, rawQuery string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimRight(c.URL, "/"))
+	if err != nil || u.Host == "" {
+		return nil, fmt.Errorf("%w: 地址无效", ErrRelayUnavailable)
+	}
+	switch u.Scheme {
+	case "wss":
+		u.Scheme = "https"
+	case "ws":
+		u.Scheme = "http"
+	default:
+		return nil, fmt.Errorf("%w: 地址应以 wss:// 或 ws:// 开头", ErrRelayUnavailable)
+	}
+	if rawPath == "" {
+		rawPath = path
+	}
+	prefix := u.EscapedPath()
+	u.Path, u.RawPath = u.Path+path, prefix+rawPath
+	u.RawQuery, u.Fragment, u.User = rawQuery, "", nil
+	return u, nil
+}
+
 // relayError 把 Relay 的 HTTP 错误响应转成内部错误。
 func relayError(resp *http.Response, err error) error {
 	if resp == nil {

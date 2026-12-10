@@ -190,3 +190,26 @@ func TestTunnelOverPinnedTLSRelay(t *testing.T) {
 		t.Fatal("指纹不对时不该连上")
 	}
 }
+
+// AdminURL：wss 换成 https，保留路径前缀，去掉用户信息；不是 ws(s) 的报错。
+func TestRelayAdminURL(t *testing.T) {
+	for in, want := range map[string]string{
+		"wss://relay.example.com":           "https://relay.example.com/admin/v1/users/a%2Fb?q=x",
+		"wss://relay.example.com/":          "https://relay.example.com/admin/v1/users/a%2Fb?q=x",
+		"wss://u:p@relay.example.com/relay": "https://relay.example.com/relay/admin/v1/users/a%2Fb?q=x",
+		"ws://192.0.2.10:8080/a%20b/":       "http://192.0.2.10:8080/a%20b/admin/v1/users/a%2Fb?q=x",
+	} {
+		u, err := RelayConfig{URL: in}.AdminURL("/admin/v1/users/a/b", "/admin/v1/users/a%2Fb", "q=x")
+		if err != nil || u.String() != want {
+			t.Errorf("%s: %v %v，期望 %s", in, u, err, want)
+		}
+	}
+	if u, err := (RelayConfig{URL: "wss://r.example.com/p"}).AdminURL("/admin/v1/overview", "", ""); err != nil || u.String() != "https://r.example.com/p/admin/v1/overview" {
+		t.Errorf("没有 rawPath: %v %v", u, err)
+	}
+	for _, bad := range []string{"", "https://r.example.com", "wss://", "::"} {
+		if _, err := (RelayConfig{URL: bad}).AdminURL("/admin/v1/overview", "", ""); err == nil {
+			t.Errorf("%q 应报错", bad)
+		}
+	}
+}

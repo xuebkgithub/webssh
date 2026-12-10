@@ -67,6 +67,9 @@ type Config struct {
 	AuditMaxBytes int64
 	// AdminOpBurst 是管理操作速率限制的突发上限，0 表示 20。见 admin.go 的 allowOp。
 	AdminOpBurst int
+	// AdminOnRelayPort 为真时中继端口（Handler）的 /admin/ 下也提供管理接口，与管理端口
+	// 共用审计和操作限速，另有认证失败的限流，来源地址按 TrustedProxy 取。
+	AdminOnRelayPort bool
 }
 
 // Server 的状态除了用户表都在内存里。
@@ -107,7 +110,9 @@ type Server struct {
 	statsFloor map[string]uint64
 	// 管理接口的状态和审计记录，见 admin.go、audit.go。
 	admin adminState
-	audit *auditLog
+	// adminFails 是中继端口上管理请求的认证失败限流，见 adminlimit.go。
+	adminFails failLimiter
+	audit      *auditLog
 	// flushMu 让统计的落盘一次只有一个在做：取快照和改名之间不被另一次落盘插进来。
 	flushMu sync.Mutex
 	// sessionCloseWait 是请 Agent 断开会话之后等多久，0 表示 5 秒。测试里改短。
@@ -261,6 +266,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/control", s.guard(s.handleControl))
 	mux.HandleFunc("GET /v1/connect", s.guard(s.handleConnect))
 	mux.HandleFunc("GET /v1/accept", s.guard(s.handleAccept))
+	if s.cfg.AdminOnRelayPort {
+		// 只占 /admin/ 前缀：中继端口上别的路径完全不受影响。
+		mux.Handle("/admin/", s.adminHandler(s.relayAdminSource, &s.adminFails))
+	}
 	switch s.VaultMode() {
 	case VaultPipe:
 		mux.HandleFunc("GET "+pathVaultPipe, s.guard(s.handleVaultPipe))

@@ -37,6 +37,10 @@ func (e *CertError) Error() string {
 
 func (e *CertError) Unwrap() []error { return []error{e.Err, ErrRelayUnavailable} }
 
+// AsCertError 把连 Relay 时的错误里的证书问题转成 *CertError；不是证书问题时返回 nil。
+// 给不经本包、自己向 Relay 地址发请求的地方用（例如管理请求）。
+func AsCertError(err error) *CertError { return certError(err) }
+
 // certError 把连接失败里的证书问题转成 *CertError；不是证书问题时返回 nil。
 func certError(err error) *CertError {
 	switch kind, pin := relaypin.Problem(err); kind {

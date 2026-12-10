@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
@@ -15,7 +16,8 @@ import (
 )
 
 // 管理接口：概览、用户、中转的查询，关闭中转、断开和停用用户，以及这些操作的审计。
-// 它只挂在单独的管理端口上（cmd/relay 负责监听），每个请求都要带管理令牌。
+// 它挂在单独的管理端口上（cmd/relay 负责监听）；Config.AdminOnRelayPort 打开时也挂在
+// 中继端口的 /admin/ 下。每个请求都要带管理令牌。
 // 这里不签发、不重置、不返回任何令牌，也不删除用户：那些只能在 Relay 那台机器上
 // 用 webssh-relay user 做。约定见 docs/接口与协议.md 第 5 节。
 
@@ -74,8 +76,18 @@ func adminJSON(w http.ResponseWriter, v any) {
 	_, _ = w.Write(append(body, '\n'))
 }
 
-// AdminHandler 返回管理接口的处理器。没有配置管理令牌时它拒绝一切请求。
+// AdminHandler 返回管理端口上的管理接口处理器。没有配置管理令牌时它拒绝一切请求。
+// 来源地址只取连接的对端地址：管理端口不该在反向代理后面。
 func (s *Server) AdminHandler() http.Handler {
+	return s.adminHandler(remoteHost, nil)
+}
+
+// adminSourceKey 是请求上下文里管理请求来源地址的键，由 adminHandler 按挂载的位置放进去。
+type adminSourceKey struct{}
+
+// adminHandler 是管理接口的处理器。source 取来源地址（审计、认证失败的日志和限流都用它）；
+// fails 不为空时按来源和全体做认证失败的限流（只用于中继端口）。
+func (s *Server) adminHandler(source func(*http.Request) string, fails *failLimiter) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /admin/v1/overview", s.adminOverview)
 	mux.HandleFunc("GET /admin/v1/users", s.adminUsers)
@@ -92,11 +104,28 @@ func (s *Server) AdminHandler() http.Handler {
 		adminErr(w, http.StatusNotFound, "NOT_FOUND", "没有这个管理接口")
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		src := source(r)
+		r = r.WithContext(context.WithValue(r.Context(), adminSourceKey{}, src))
+		// 被限流时不比较令牌、不执行、不记审计：正确的令牌也一样挡住，不让对方一边试一边看。
+		var ticket failTicket
+		if fails != nil {
+			var why string
+			if ticket, why = fails.admit(src, adminNow()); why != "" {
+				adminErr(w, http.StatusTooManyRequests, "RATE_LIMITED", "认证失败太多，请稍后再试")
+				return
+			}
+		}
 		// 认证在路由之前：没有通过的请求一律 401，不透露路径是否存在。
 		if !s.adminAuthorized(r) {
 			s.adminAuthFailed(r)
+			if fails != nil && fails.failed(ticket) {
+				s.log.Warn("中继端口上的管理接口认证失败太多，全体限流到这一分钟结束；管理端口和中继不受影响")
+			}
 			adminErr(w, http.StatusUnauthorized, "UNAUTHORIZED", "管理令牌不正确")
 			return
+		}
+		if fails != nil {
+			fails.release(ticket)
 		}
 		// 管理接口都不需要请求体。太大的直接拒绝，其余的读掉丢弃。
 		if r.ContentLength > adminBodyLimit {
@@ -123,12 +152,30 @@ func (s *Server) adminAuthorized(r *http.Request) bool {
 	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
 }
 
-// adminSource 是管理请求的来源地址。管理端口不该在反向代理后面，不看转发头。
+// adminSource 是管理请求的来源地址，由 adminHandler 按挂载的位置取好放在上下文里。
 func adminSource(r *http.Request) string {
+	if src, ok := r.Context().Value(adminSourceKey{}).(string); ok {
+		return src
+	}
+	return remoteHost(r)
+}
+
+// remoteHost 是连接的对端地址，不带端口。管理端口上只用它，不看转发头。
+func remoteHost(r *http.Request) string {
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 		return host
 	}
 	return r.RemoteAddr
+}
+
+// relayAdminSource 是中继端口上管理请求的来源地址：和中继端口的其他请求一样，
+// trusted_proxy 打开时取 CF-Connecting-IP（写不出合法地址时取对端地址），不带端口。
+func (s *Server) relayAdminSource(r *http.Request) string {
+	ip := s.clientIP(r)
+	if host, _, err := net.SplitHostPort(ip); err == nil {
+		return host
+	}
+	return ip
 }
 
 // adminAuthFailed 把失败的认证记进日志，同一个来源每 10 秒最多一条。不记对方给的令牌和路径。
