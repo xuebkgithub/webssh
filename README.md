@@ -129,7 +129,7 @@ docker run -d --name webssh-dev-vaultwarden -p 127.0.0.1:18480:80 \
 | `internal/webapi` | 本地 HTTP / WebSocket 接口、登录、安全校验、选路、终端的三个开关 |
 | `internal/tunnel` | Agent 间隧道：出口节点（服务端）、发起端拨号与复用、协议版本协商、UDP 通道 |
 | `internal/tsnode` | 内嵌的 Tailscale 节点：入网、登出、监听和拨号、路径查询、网络诊断 |
-| `internal/relay` | Relay 服务端：节点登记、配对转发、令牌、多人共用时的用户表和按用户隔离（`users.go`）、限额、心跳、保险库中转 |
+| `internal/relay` | Relay 服务端：节点登记、配对转发、令牌、多人共用时的用户表和按用户隔离（`users.go`）、中转和流量统计（`stats.go`）、管理端口的接口和审计（`admin.go`、`audit.go`）、限额、心跳、保险库中转 |
 | `internal/node` | 保险库里的配置条目 `webssh:config`、本机出口节点的登记与启动 |
 | `internal/config` | 本机配置文件 |
 | `internal/logx` | 统一日志：写文件并轮转、内存里保留最近一段供界面读取 |

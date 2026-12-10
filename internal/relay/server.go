@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"log/slog"
+	"net"
 	"net/http"
 	"sort"
 	"strconv"
@@ -56,6 +57,16 @@ type Config struct {
 	Users *Users
 	// SharedTokenOff 为真时不再接受共享令牌（Token），只认用户表里的令牌。
 	SharedTokenOff bool
+	// StatsPath 是每用户累计流量的文件，空表示只放在内存里。
+	StatsPath string
+	// AdminToken 是管理接口（AdminHandler）的令牌，空表示管理接口拒绝一切请求。
+	AdminToken string
+	// AuditPath 是管理操作审计的文件，空表示只放在日志和内存里。AuditMaxBytes 是它
+	// 轮换的大小，0 表示 5 MiB。
+	AuditPath     string
+	AuditMaxBytes int64
+	// AdminOpBurst 是管理操作速率限制的突发上限，0 表示 20。见 admin.go 的 allowOp。
+	AdminOpBurst int
 }
 
 // Server 的状态除了用户表都在内存里。
@@ -88,6 +99,17 @@ type Server struct {
 	conns   map[string]map[uint64]context.CancelFunc
 	epoch   map[string]uint64
 	connSeq uint64
+	// relays 是正在进行的中转，键是它公开的编号，由 mu 保护。见 stats.go。
+	relays map[string]*relayRec
+	// stats 是每个范围的累计流量。statsFloor 记着用户被删除时他的 epoch：在那之前
+	// 建立的中转结束时不再把流量并进累计值，免得删掉的统计又冒出来。由 mu 保护。
+	stats      *statsStore
+	statsFloor map[string]uint64
+	// 管理接口的状态和审计记录，见 admin.go、audit.go。
+	admin adminState
+	audit *auditLog
+	// flushMu 让统计的落盘一次只有一个在做：取快照和改名之间不被另一次落盘插进来。
+	flushMu sync.Mutex
 }
 
 // principal 是通过认证的请求属于谁。scope 是用户的邮箱，用共享令牌的是空串。
@@ -137,7 +159,21 @@ func New(cfg Config, log *slog.Logger) *Server {
 		cfg.VaultMaxConnections = 16
 	}
 	s := &Server{cfg: cfg, log: log, nodes: map[string]*node{}, waiting: map[string]*pairing{}, started: time.Now(),
-		users: cfg.Users, conns: map[string]map[uint64]context.CancelFunc{}, epoch: map[string]uint64{}}
+		users: cfg.Users, conns: map[string]map[uint64]context.CancelFunc{}, epoch: map[string]uint64{},
+		relays: map[string]*relayRec{}, stats: loadStats(cfg.StatsPath, log), statsFloor: map[string]uint64{},
+		audit: openAudit(cfg.AuditPath, cfg.AuditMaxBytes, log)}
+	if s.users == nil {
+		s.users, _ = LoadUsers("")
+	}
+	// 统计文件里用户表没有的邮箱（用户已被删除，或文件被动过）不要：它们不属于任何人，
+	// 却会一直算在全体的流量里。共享令牌一组（空串）留着。
+	s.stats.keep(func(scope string) bool {
+		if scope == "" {
+			return true
+		}
+		_, ok := s.users.Get(scope)
+		return ok
+	})
 	if s.users == nil {
 		s.users, _ = LoadUsers("")
 	}
@@ -234,11 +270,26 @@ func (s *Server) Handler() http.Handler {
 
 func (s *Server) clientIP(r *http.Request) string {
 	if s.cfg.TrustedProxy {
-		if ip := r.Header.Get("CF-Connecting-IP"); ip != "" {
-			return ip
+		// 只认写得出来的地址：这个头会出现在日志、状态和管理接口里，不能让对方随便填。
+		if ip := net.ParseIP(strings.TrimSpace(r.Header.Get("CF-Connecting-IP"))); ip != nil {
+			return ip.String()
 		}
 	}
 	return r.RemoteAddr
+}
+
+// cleanVersion 检查节点自报的版本号：它会出现在状态和管理接口里。不像版本号的一律当作没有报。
+func cleanVersion(v string) string {
+	if len(v) == 0 || len(v) > 32 {
+		return ""
+	}
+	for _, c := range v {
+		allowed := c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '.' || c == '-' || c == '+' || c == '_'
+		if !allowed {
+			return ""
+		}
+	}
+	return v
 }
 
 func (s *Server) latest() string {
@@ -291,7 +342,8 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, token, whe
 			writeErr(w, http.StatusUnauthorized, "SHARED_TOKEN_DISABLED", "这个 Relay 不再接受共享令牌，请向 Relay 的管理员要一个发给本账号的令牌")
 			return principal{}, false
 		}
-		return principal{}, true
+		// 共享令牌这一组也有 epoch：管理员断开这一组（kick）之后，要拿到新的值才登记得上。
+		return principal{epoch: s.epochOf("")}, true
 	}
 	s.log.Warn("令牌错误", "ip", s.clientIP(r), "path", where)
 	writeErr(w, http.StatusUnauthorized, "UNAUTHORIZED", "令牌不正确")
@@ -367,11 +419,16 @@ func (s *Server) track(p principal, cancel context.CancelFunc) (untrack func(), 
 		s.conns[p.scope] = map[uint64]context.CancelFunc{}
 	}
 	s.conns[p.scope][id] = cancel
+	s.stats.seen(p.scope)
 	return func() {
 		s.mu.Lock()
 		delete(s.conns[p.scope], id)
 		if len(s.conns[p.scope]) == 0 {
 			delete(s.conns, p.scope)
+		}
+		// 记下这个范围最近一次"有连接"是现在。用户已被删除的不记，免得统计又冒出来。
+		if p.epoch >= s.statsFloor[p.scope] {
+			s.stats.seen(p.scope)
 		}
 		s.mu.Unlock()
 	}, true
@@ -379,12 +436,18 @@ func (s *Server) track(p principal, cancel context.CancelFunc) (untrack func(), 
 
 // kick 断开一个范围现有的全部连接。要在改完用户表之后调用：被断开的连接重连时
 // 已经过不了认证。取消函数在放开锁之后调用。
-func (s *Server) kick(scope string) int {
+func (s *Server) kick(scope string) int { return s.kickAnd(scope, nil) }
+
+// kickAnd 和 kick 一样，另外在 epoch 前进的同一次加锁里执行 also（持有 mu）。
+func (s *Server) kickAnd(scope string, also func()) int {
 	s.mu.Lock()
 	s.epoch[scope]++
 	cancels := make([]context.CancelFunc, 0, len(s.conns[scope]))
 	for _, c := range s.conns[scope] {
 		cancels = append(cancels, c)
+	}
+	if also != nil {
+		also()
 	}
 	s.mu.Unlock()
 	for _, c := range cancels {
@@ -432,12 +495,19 @@ func (s *Server) AddUser(email, note string) (User, string, error) {
 
 // DisableUser 停用用户并断开他的全部连接。
 func (s *Server) DisableUser(email string) error {
+	_, err := s.disableUser(email)
+	return err
+}
+
+// disableUser 是 DisableUser 的完整形式：另外返回断开了多少条连接。
+func (s *Server) disableUser(email string) (closed int, err error) {
 	if err := s.users.SetDisabled(email, true); err != nil {
-		return err
+		return 0, err
 	}
 	email, _ = NormalizeEmail(email)
-	s.log.Info("用户表变更", "action", "disable", "user", email, "closed", s.kick(email))
-	return nil
+	closed = s.kick(email)
+	s.log.Info("用户表变更", "action", "disable", "user", email, "closed", closed)
+	return closed, nil
 }
 
 // EnableUser 重新启用用户，令牌不变。
@@ -467,7 +537,17 @@ func (s *Server) RemoveUser(email string) error {
 		return err
 	}
 	email, _ = NormalizeEmail(email)
-	s.log.Info("用户表变更", "action", "remove", "user", email, "closed", s.kick(email))
+	// 统计跟着用户一起删。"epoch 前进、立下界线、删统计"在同一次加锁里做：被踢掉的中转
+	// 随后结束时不会把流量加回来，这期间重建的同邮箱用户的统计也不会被误删。
+	closed := s.kickAnd(email, func() {
+		s.statsFloor[email] = s.epoch[email]
+		s.stats.remove(email)
+	})
+	// 马上写盘：不然 Relay 在下一次定时写之前崩溃的话，重建的同邮箱用户会继承旧流量。
+	if err := s.FlushStats(); err != nil {
+		s.log.Warn("用户已删除，但他的流量统计暂时没能从文件里去掉，下次定时写时再试", "user", email, "err", err)
+	}
+	s.log.Info("用户表变更", "action", "remove", "user", email, "closed", closed)
 	return nil
 }
 
@@ -580,7 +660,7 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 		switch m.T {
 		case "hello":
 			s.mu.Lock()
-			n.version = m.Version
+			n.version = cleanVersion(m.Version)
 			s.mu.Unlock()
 		case "reject":
 			s.mu.Lock()
@@ -654,6 +734,8 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer untrack()
+	rec := s.addRelay(relayTunnel, who, nodeID, s.sourceOf(r), cancel)
+	defer s.endRelay(rec)
 
 	a, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true, CompressionMode: websocket.CompressionDisabled})
 	if err != nil {
@@ -696,7 +778,8 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	s.log.Info("连接已对接", "node", nodeID, "user", who.scope, "ip", s.clientIP(r))
 	start := time.Now()
-	up, down := s.pipe(ctx, a, b)
+	rec.state.Store(relayActive)
+	up, down := s.pipe(ctx, a, b, rec)
 	s.log.Info("连接结束", "node", nodeID, "user", who.scope, "seconds", int(time.Since(start).Seconds()), "bytes_to_node", up, "bytes_from_node", down)
 }
 
@@ -742,16 +825,16 @@ func (s *Server) handleAccept(w http.ResponseWriter, r *http.Request) {
 }
 
 // pipe 在两条连接之间原样转发二进制帧，任一端关闭则另一端也关闭。
-// 返回两个方向转发的字节数。
-func (s *Server) pipe(parent context.Context, a, b *websocket.Conn) (aToB, bToA int64) {
+// 字节数和最近有数据的时间记在 rec 里（a 是发起端：a 到 b 是上行），返回两个方向的字节数。
+func (s *Server) pipe(parent context.Context, a, b *websocket.Conn, rec *relayRec) (aToB, bToA int64) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	a.SetReadLimit(1 << 20)
 	b.SetReadLimit(1 << 20)
-	var lastActive atomic.Int64
+	lastActive := &rec.lastActive
 	lastActive.Store(time.Now().UnixNano())
 
-	copyFrames := func(dst, src *websocket.Conn, n *int64) {
+	copyFrames := func(dst, src *websocket.Conn, n *atomic.Int64) {
 		defer cancel()
 		for {
 			typ, data, err := src.Read(ctx)
@@ -768,13 +851,13 @@ func (s *Server) pipe(parent context.Context, a, b *websocket.Conn) (aToB, bToA 
 			if err != nil {
 				return
 			}
-			atomic.AddInt64(n, int64(len(data)))
+			n.Add(int64(len(data)))
 		}
 	}
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); copyFrames(b, a, &aToB) }()
-	go func() { defer wg.Done(); copyFrames(a, b, &bToA) }()
+	go func() { defer wg.Done(); copyFrames(b, a, &rec.up) }()
+	go func() { defer wg.Done(); copyFrames(a, b, &rec.down) }()
 	go keepalive(ctx, cancel, a)
 	go keepalive(ctx, cancel, b)
 	go func() {
@@ -796,5 +879,5 @@ func (s *Server) pipe(parent context.Context, a, b *websocket.Conn) (aToB, bToA 
 	a.CloseNow()
 	b.CloseNow()
 	wg.Wait()
-	return atomic.LoadInt64(&aToB), atomic.LoadInt64(&bToA)
+	return rec.up.Load(), rec.down.Load()
 }

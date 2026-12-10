@@ -43,3 +43,9 @@ check_update = true
 
 # 中转的并发上限，和隧道的上限分开算
 # vault_max_connections = 16
+
+# 管理端口：查看用户、流量、中转，关闭中转，断开和停用用户（接口见文档）。不写就不开。
+# 它没有 TLS，只监听本机或容器内部网络，不要发布到公网，也不要放到 cloudflared 后面。
+# 管理令牌至少 16 个字符，不能和上面的 token 相同；它不能创建用户，也拿不到任何人的令牌。
+# admin_listen = "127.0.0.1:8081"
+# admin_token = "<另外生成一个，例如 openssl rand -base64 32>"

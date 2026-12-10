@@ -58,6 +58,25 @@ type settings struct {
 	VaultMaxConnections int
 	// 还接不接受共享令牌（Token）。关掉后只认用户表里的令牌。
 	SharedToken bool
+	// 管理端口的监听地址（空表示不开）和管理令牌。管理接口只在这个端口上。
+	AdminListen string
+	AdminToken  string
+}
+
+// validate 检查各项之间的关系。单项的写法由 apply 查。
+func (s *settings) validate() error {
+	if len(s.Token) < 16 {
+		return errors.New("令牌太短，至少 16 个字符")
+	}
+	if s.AdminListen != "" {
+		if len(s.AdminToken) < 16 {
+			return errors.New("开了管理端口（admin_listen），管理令牌 admin_token 至少 16 个字符")
+		}
+		if s.AdminToken == s.Token {
+			return errors.New("管理令牌 admin_token 和令牌 token 不能相同：不然拿到中继令牌的人都能做管理操作")
+		}
+	}
+	return nil
 }
 
 func defaults() settings {
@@ -78,6 +97,15 @@ func (s *settings) apply(key, val string) error {
 		s.Token = val
 	case "shared_token":
 		s.SharedToken, err = strconv.ParseBool(val)
+	case "admin_listen":
+		if val != "" {
+			if err := checkListen(val); err != nil {
+				return fmt.Errorf("配置项 %s 的值 %q 无效，应是 地址:端口，例如 127.0.0.1:8081: %w", key, val, err)
+			}
+		}
+		s.AdminListen = val
+	case "admin_token":
+		s.AdminToken = val
 	case "max_connections":
 		s.MaxConnections, err = strconv.Atoi(val)
 	case "max_connections_per_source":
@@ -127,7 +155,7 @@ func newToken() string {
 }
 
 // settingKeys 是全部配置项，按显示顺序。
-var settingKeys = []string{"listen", "token", "shared_token", "max_connections", "max_connections_per_source", "idle_minutes", "trusted_proxy", "check_update", "update_mirrors", "update_proxy", "vault_upstream", "vault_max_connections"}
+var settingKeys = []string{"listen", "token", "shared_token", "max_connections", "max_connections_per_source", "idle_minutes", "trusted_proxy", "check_update", "update_mirrors", "update_proxy", "vault_upstream", "vault_max_connections", "admin_listen", "admin_token"}
 
 // 配置项的来源。
 const (
@@ -183,11 +211,11 @@ func loadFrom(dataDir string, create bool) (s settings, src map[string]string, c
 			src[k] = srcEnv
 		}
 	}
-	if len(s.Token) < 16 {
-		if s.Token == "" {
-			return s, src, false, errors.New("没有令牌：" + path + " 不存在，也没有设置 WEBSSH_RELAY_TOKEN")
-		}
-		return s, src, false, errors.New("令牌太短，至少 16 个字符")
+	if s.Token == "" {
+		return s, src, false, errors.New("没有令牌：" + path + " 不存在，也没有设置 WEBSSH_RELAY_TOKEN")
+	}
+	if err := s.validate(); err != nil {
+		return s, src, false, err
 	}
 	return s, src, created, nil
 }
@@ -310,6 +338,17 @@ func main() {
 		}()
 	}
 
+	// 流量统计：定时写进数据目录，退出时再写一次。
+	statsDone := make(chan struct{})
+	go func() { defer close(statsDone); srv.RunStats(ctx, 5*time.Minute) }()
+	// 退出前等最后一次写完。先 stop：不管从哪条路走到这里，RunStats 都收得到结束的信号。
+	flushStats := func() { stop(); <-statsDone }
+	defer flushStats()
+
+	// 管理端口：单独的网络监听，要管理令牌。默认不开。
+	_, stopAdminPort := startAdminPort(s, srv, log)
+	defer stopAdminPort()
+
 	// 管理接口：数据目录里的本机套接字，给 status、token rotate 这些命令用。
 	if stopAdmin, err := serveAdmin(*dataDir, srv, log); err != nil {
 		log.Warn("管理接口不可用，status 和 token rotate 用不了，转发不受影响", "err", err)
@@ -341,6 +380,7 @@ func main() {
 	}
 	if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Error("服务退出", "err", err)
+		flushStats() // os.Exit 不执行 defer
 		os.Exit(1)
 	}
 }
@@ -357,7 +397,43 @@ func newServer(dataDir string, s settings, log *slog.Logger) (*relay.Server, err
 		IdleTimeout: time.Duration(s.IdleMinutes) * time.Minute, TrustedProxy: s.TrustedProxy,
 		VaultUpstream: s.VaultUpstream, VaultMaxConnections: s.VaultMaxConnections,
 		Users: users, SharedTokenOff: !s.SharedToken,
+		StatsPath: filepath.Join(dataDir, "stats.json"), AdminToken: s.AdminToken,
+		AuditPath: filepath.Join(dataDir, "admin-audit.log"),
 	}, log), nil
+}
+
+// loopbackListen 报告监听地址是不是只有本机能连。
+func loopbackListen(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// startAdminPort 在配了 admin_listen 时监听管理端口，返回实际的地址和停止它的函数。
+// 没有配置或监听失败时地址是空串：管理端口起不来不影响中继，记一条错误接着跑。
+func startAdminPort(s settings, srv *relay.Server, log *slog.Logger) (addr string, stop func()) {
+	if s.AdminListen == "" {
+		return "", func() {}
+	}
+	ln, err := net.Listen("tcp", s.AdminListen)
+	if err != nil {
+		log.Error("管理端口监听失败，管理接口用不了，转发不受影响", "listen", s.AdminListen, "err", err)
+		return "", func() {}
+	}
+	hs := &http.Server{Handler: srv.AdminHandler(), ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
+	go func() { _ = hs.Serve(ln) }()
+	log.Info("管理端口已监听", "listen", ln.Addr().String())
+	if !loopbackListen(s.AdminListen) {
+		log.Warn("管理端口监听的不是本机回环地址。它没有 TLS，只应让本机或容器内部网络访问，不要发布到公网", "listen", s.AdminListen)
+	}
+	return ln.Addr().String(), func() { _ = hs.Close() }
 }
 
 func cmp(a, b string) string {

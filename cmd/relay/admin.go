@@ -206,6 +206,7 @@ func printHelp(w io.Writer) {
 install 的参数:
   -port <端口>                 只换监听端口，地址部分不变
   -listen <地址:端口>          每个配置项都有同名的参数（下划线写成短横线）：
+  -admin-listen  -admin-token
   -token  -shared-token  -max-connections  -max-connections-per-source  -idle-minutes
   -trusted-proxy  -check-update  -update-mirrors  -update-proxy
   -vault-upstream  -vault-max-connections
@@ -488,16 +489,27 @@ func (c *relayCLI) tokenRotate() error {
 
 func (c *relayCLI) configCheck() error {
 	s, src, _, err := loadFrom(c.dataDir, false)
-	token := s.Token
-	if len(token) > 4 {
-		token = token[:4] + "…（共 " + fmt.Sprint(len(token)) + " 个字符）"
+	mask := func(token string) string {
+		if len(token) > 4 {
+			return token[:4] + "…（共 " + fmt.Sprint(len(token)) + " 个字符）"
+		}
+		return token
 	}
+	// 管理令牌不合格（不足 16 个字符）时一个字符也不显示：显示前 4 个就是显示了一大半。
+	maskAdmin := func(token string) string {
+		if token != "" && len(token) < 16 {
+			return "（共 " + fmt.Sprint(len(token)) + " 个字符，太短）"
+		}
+		return mask(token)
+	}
+	token := mask(s.Token)
 	values := map[string]any{
 		"listen": s.Listen, "token": token, "shared_token": s.SharedToken, "max_connections": s.MaxConnections,
 		"max_connections_per_source": s.MaxPerSource, "idle_minutes": s.IdleMinutes,
 		"trusted_proxy": s.TrustedProxy, "check_update": s.CheckUpdate,
 		"update_mirrors": strings.Join(s.UpdateMirrors, ","), "update_proxy": update.RedactProxy(s.UpdateProxy),
 		"vault_upstream": s.VaultUpstream, "vault_max_connections": s.VaultMaxConnections,
+		"admin_listen": s.AdminListen, "admin_token": maskAdmin(s.AdminToken),
 	}
 	if src["max_connections_per_source"] == srcDefault {
 		values["max_connections_per_source"] = 16
@@ -520,6 +532,9 @@ func (c *relayCLI) configCheck() error {
 		return err
 	}
 	if !c.asJSON {
+		if s.AdminListen != "" && !loopbackListen(s.AdminListen) {
+			c.hint("注意：管理端口 admin_listen 监听的不是本机回环地址。它没有 TLS，只应让本机或容器内部网络访问，不要发布到公网")
+		}
 		fmt.Fprintln(c.out, "\n配置没有问题")
 	}
 	return nil

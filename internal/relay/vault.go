@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -152,6 +151,8 @@ func (s *Server) handleVaultPipe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer untrack()
+	rec := s.addRelay(relayVault, principalOf(r), "", s.sourceOf(r), cancel)
+	defer s.endRelay(rec)
 	d := net.Dialer{Timeout: vaultDialTimeout, KeepAlive: 30 * time.Second}
 	up, err := d.DialContext(ctx, "tcp", s.vault.addr)
 	if err != nil {
@@ -167,9 +168,10 @@ func (s *Server) handleVaultPipe(w http.ResponseWriter, r *http.Request) {
 	defer c.CloseNow()
 	c.SetReadLimit(1 << 20)
 
-	var toUp, fromUp atomic.Int64
-	var last atomic.Int64
+	// 字节数和最近有数据的时间记在这条中转的记录里。
+	toUp, fromUp, last := &rec.up, &rec.down, &rec.lastActive
 	last.Store(time.Now().UnixNano())
+	rec.state.Store(relayActive)
 	start := time.Now()
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -328,11 +330,18 @@ func (s *Server) vaultHTTPHandler() http.Handler {
 		}
 		defer untrack()
 		r = r.WithContext(ctx)
-		r.Body = http.MaxBytesReader(w, r.Body, vaultBodyLimit)
+		body := &countingBody{ReadCloser: http.MaxBytesReader(w, r.Body, vaultBodyLimit)}
+		r.Body = body
 		start := time.Now()
 		cw := &countingWriter{ResponseWriter: w, status: http.StatusOK}
 		proxy.ServeHTTP(cw, r)
+		sent := body.n.Load() // 在下面把剩下的请求体读掉之前取：没转发出去的不算
 		io.Copy(io.Discard, r.Body)
+		// 反向代理的请求不是长连接，不进中转列表，字节数直接计入所属用户的累计。
+		// Relay 自己答的错误（上游连不上）什么也没转发，不计。
+		if cw.Header().Get(HeaderError) == "" {
+			s.addTraffic(principalOf(r), sent, cw.n)
+		}
 		s.log.Info("保险库中转", "mode", VaultHTTP, "ip", s.sourceOf(r), "method", r.Method, "path", rest, "status", cw.status,
 			"ms", time.Since(start).Milliseconds(), "bytes", cw.n)
 	})

@@ -232,8 +232,8 @@ func planConfig(existing string, exists bool, fileBody string, o installOpts) (b
 	if err := parseConfig(body, "relay.toml", &s, nil); err != nil {
 		return "", nil, s, err
 	}
-	if len(s.Token) < 16 {
-		return "", nil, s, errors.New("令牌太短，至少 16 个字符")
+	if err := s.validate(); err != nil {
+		return "", nil, s, err
 	}
 	return body, changed, s, nil
 }
@@ -695,10 +695,11 @@ func uninstall(purge bool) error {
 	} else {
 		// 目录不是 install 建的（或者不知道是不是）：只删我们放进去的文件，目录空了才删。
 		names, _ := filepath.Glob(filepath.Join(dataDir, "relay.toml.bak-*"))
-		if left, _ := filepath.Glob(filepath.Join(dataDir, ".users-*.tmp")); len(left) > 0 {
-			names = append(names, left...) // 写用户表时崩溃留下的临时文件
+		for _, pat := range []string{".users-*.tmp", ".stats.json-*.tmp"} { // 写这两个文件时崩溃留下的临时文件
+			left, _ := filepath.Glob(filepath.Join(dataDir, pat))
+			names = append(names, left...)
 		}
-		for _, n := range []string{"relay.toml", "relay.toml.example", "relay.toml.tmp", "relay.sock", "users.json"} {
+		for _, n := range []string{"relay.toml", "relay.toml.example", "relay.toml.tmp", "relay.sock", "users.json", "stats.json", "admin-audit.log", "admin-audit.log.1"} {
 			names = append(names, filepath.Join(dataDir, n))
 		}
 		for _, n := range names {

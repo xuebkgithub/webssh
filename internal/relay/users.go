@@ -269,6 +269,17 @@ func (u *Users) List() []User {
 	return out
 }
 
+// Get 返回一个用户。email 要是规范化过的。
+func (u *Users) Get(email string) (User, bool) {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	e := u.byEmail[email]
+	if e == nil {
+		return User{}, false
+	}
+	return e.User, true
+}
+
 // Len 返回用户数。
 func (u *Users) Len() int {
 	u.mu.RLock()

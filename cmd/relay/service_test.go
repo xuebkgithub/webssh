@@ -121,12 +121,13 @@ func TestPlanConfig(t *testing.T) {
 		t.Fatalf("%v %v %+v", err, changed, s)
 	}
 
-	// 全部 12 项都能从参数给。
+	// 全部 14 项都能从参数给。
 	all := map[string]string{
 		"listen": "0.0.0.0:9000", "token": "my-own-token-0123456789", "shared_token": "false", "max_connections": "128",
 		"max_connections_per_source": "-1", "idle_minutes": "30", "trusted_proxy": "true", "check_update": "false",
 		"update_mirrors": "https://gh-proxy.com", "update_proxy": "socks5://127.0.0.1:1080",
 		"vault_upstream": "tcp://vw.example.com:443", "vault_max_connections": "8",
+		"admin_listen": "127.0.0.1:8081", "admin_token": "admin-token-0123456789",
 	}
 	if len(all) != len(settingKeys) {
 		t.Fatal("这个测试要覆盖全部配置项")
@@ -137,7 +138,8 @@ func TestPlanConfig(t *testing.T) {
 	}
 	if s.Listen != "0.0.0.0:9000" || s.Token != "my-own-token-0123456789" || s.SharedToken || s.MaxConnections != 128 || s.MaxPerSource != -1 ||
 		s.IdleMinutes != 30 || !s.TrustedProxy || s.CheckUpdate || len(s.UpdateMirrors) != 1 || s.UpdateMirrors[0] != "https://gh-proxy.com/" ||
-		s.UpdateProxy != "socks5://127.0.0.1:1080" || s.VaultUpstream != "tcp://vw.example.com:443" || s.VaultMaxConnections != 8 {
+		s.UpdateProxy != "socks5://127.0.0.1:1080" || s.VaultUpstream != "tcp://vw.example.com:443" || s.VaultMaxConnections != 8 ||
+		s.AdminListen != "127.0.0.1:8081" || s.AdminToken != "admin-token-0123456789" {
 		t.Fatalf("%+v", s)
 	}
 	if len(changed) != len(settingKeys) {
