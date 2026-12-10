@@ -7,7 +7,7 @@ import IconBtn from './IconBtn.vue'
 import { api, ApiError, type NodeInfo, type RelaySummary, type TailnetStatus, type Transport } from '../api'
 
 defineProps<{ online: boolean }>()
-const emit = defineEmits<{ changed: [] }>()
+const emit = defineEmits<{ changed: []; relayAdmin: [] }>()
 const confirm = useConfirm()
 
 const nodes = ref<NodeInfo[]>([])
@@ -267,6 +267,11 @@ async function remove(n: NodeInfo) {
         <span class="spacer" />
         <NButton type="primary" attr-type="submit" :loading="busy" :disabled="busy || !online || !loaded">测试并保存</NButton>
       </div>
+      <p v-if="relay?.configured" class="hint">
+        你是这台 Relay 的管理员的话：
+        <button type="button" class="link" @click="emit('relayAdmin')">Relay 管理</button>
+        里可以看用户、流量和中转，关闭中转，断开或停用用户。
+      </p>
       <p v-if="relay?.updateAvailable" class="callout">
         <CircleArrowUp :size="15" />
         <span>

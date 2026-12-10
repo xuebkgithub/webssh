@@ -13,7 +13,7 @@ import UpdatePane from './UpdatePane.vue'
 export type SettingsSection = 'appearance' | 'access' | 'session' | 'vault' | 'nodes' | 'diag' | 'logs' | 'update' | 'about'
 
 const props = defineProps<{ status: Status; section?: SettingsSection }>()
-const emit = defineEmits<{ close: []; changed: [] }>()
+const emit = defineEmits<{ close: []; changed: []; relayAdmin: [] }>()
 const show = ref(true)
 
 // 左侧按类型分组，右侧只显示选中的那一类。
@@ -210,7 +210,7 @@ async function setAutoUpdate(v: boolean) {
             <p class="hint after">主题只保存在这个浏览器里。</p>
           </template>
 
-          <NodesPane v-else-if="current === 'nodes' && status.unlocked" :online="status.online" @changed="emit('changed')" />
+          <NodesPane v-else-if="current === 'nodes' && status.unlocked" :online="status.online" @changed="emit('changed')" @relay-admin="emit('relayAdmin')" />
           <p v-else-if="current === 'nodes'" class="callout warn">保险库已锁定。节点和 Relay 的设置保存在保险库里，解锁后才能查看和修改。</p>
 
           <DiagPane v-else-if="current === 'diag'" @nodes="go('nodes')" />

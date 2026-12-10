@@ -51,9 +51,63 @@ type Account struct {
 	Relay     tunnel.RelayConfig `json:"relay"`
 	TunnelKey string             `json:"tunnelKey"`
 	Nodes     []Entry            `json:"nodes"`
+	// RelayAdmin 是到 Relay 管理端口的连接设置，没有设置过时为 nil。
+	RelayAdmin *RelayAdmin `json:"relayAdmin,omitempty"`
 
 	itemID string
 	extra  map[string]json.RawMessage // 不认识的字段，写回时原样保留
+}
+
+// RelayAdmin 是到 Relay 管理端口的连接设置：经哪个节点去拨、拨哪个地址、带哪个管理令牌。
+// 和 Relay 的令牌一样是账号的秘密，放在保险库里，账号下的每台 Agent 都用得上。
+// 令牌为空表示"退出登录"了：节点和地址留着，下次只用再填令牌。
+type RelayAdmin struct {
+	Node  string `json:"node"`
+	Addr  string `json:"addr"`
+	Token string `json:"token,omitempty"`
+}
+
+// accountKeys 是这个版本认识的字段。别的字段留在 extra 里，写回时原样保留。
+var accountKeys = []string{"version", "transport", "relay", "tunnelKey", "nodes", "relayAdmin"}
+
+// decodeAccount 解析配置条目的内容。空内容是空配置；解析不了的返回 ErrBadConfig。
+func decodeAccount(notes string) (*Account, error) {
+	a := &Account{Version: 1}
+	if strings.TrimSpace(notes) == "" {
+		return a, nil
+	}
+	if err := json.Unmarshal([]byte(notes), &a.extra); err != nil {
+		return nil, ErrBadConfig
+	}
+	if err := json.Unmarshal([]byte(notes), a); err != nil {
+		return nil, ErrBadConfig
+	}
+	for _, k := range accountKeys {
+		delete(a.extra, k)
+	}
+	return a, nil
+}
+
+// encode 是配置条目要写回的内容。
+func (a *Account) encode() ([]byte, error) {
+	if a.Version == 0 {
+		a.Version = 1
+	}
+	if a.Nodes == nil {
+		a.Nodes = []Entry{}
+	}
+	out := map[string]any{}
+	for k, raw := range a.extra {
+		out[k] = raw
+	}
+	out["version"], out["relay"], out["tunnelKey"], out["nodes"] = a.Version, a.Relay, a.TunnelKey, a.Nodes
+	if a.Transport != "" {
+		out["transport"] = a.Transport
+	}
+	if a.RelayAdmin != nil {
+		out["relayAdmin"] = a.RelayAdmin
+	}
+	return json.MarshalIndent(out, "", "  ")
 }
 
 // Mode 返回账号使用的传输方式。
@@ -112,7 +166,6 @@ func loadAccount(v *vault.Vault) (*Account, error) {
 	if err != nil {
 		return nil, err
 	}
-	a := &Account{Version: 1}
 	for _, it := range items {
 		if it.Type != vault.CipherSecureNote || it.Name != ConfigItemName || it.Deleted {
 			continue
@@ -120,41 +173,19 @@ func loadAccount(v *vault.Vault) (*Account, error) {
 		if it.Unreadable != "" {
 			return nil, fmt.Errorf("%w: %s", ErrBadConfig, it.Unreadable)
 		}
+		a, err := decodeAccount(it.Notes)
+		if err != nil {
+			return nil, err
+		}
 		a.itemID = it.ID
-		if strings.TrimSpace(it.Notes) == "" {
-			return a, nil
-		}
-		if err := json.Unmarshal([]byte(it.Notes), &a.extra); err != nil {
-			return nil, ErrBadConfig
-		}
-		if err := json.Unmarshal([]byte(it.Notes), a); err != nil {
-			return nil, ErrBadConfig
-		}
-		for _, k := range []string{"version", "transport", "relay", "tunnelKey", "nodes"} {
-			delete(a.extra, k)
-		}
 		return a, nil
 	}
-	return a, nil
+	return &Account{Version: 1}, nil
 }
 
 // Save 把配置写回保险库，条目不存在则新建。
 func (a *Account) Save(ctx context.Context, v *vault.Vault) error {
-	if a.Version == 0 {
-		a.Version = 1
-	}
-	if a.Nodes == nil {
-		a.Nodes = []Entry{}
-	}
-	out := map[string]any{}
-	for k, raw := range a.extra {
-		out[k] = raw
-	}
-	out["version"], out["relay"], out["tunnelKey"], out["nodes"] = a.Version, a.Relay, a.TunnelKey, a.Nodes
-	if a.Transport != "" {
-		out["transport"] = a.Transport
-	}
-	body, err := json.MarshalIndent(out, "", "  ")
+	body, err := a.encode()
 	if err != nil {
 		return err
 	}

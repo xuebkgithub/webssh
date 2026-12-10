@@ -435,6 +435,16 @@ func (s *Server) routes() *http.ServeMux {
 	api("PUT /transport", true, s.handlePutTransport)
 	api("GET /relay", true, s.handleGetRelay)
 	api("PUT /relay", true, s.handlePutRelay)
+	// Relay 管理：三个设置接口加九个转交到 Relay 管理端口的接口，见 relayadmin.go。
+	(&relayAdmin{
+		store: vaultRelayAdminStore{s},
+		dial: func(ctx context.Context, nodeID, addr string) (net.Conn, error) {
+			return dialRelayAdmin(ctx, s.node.NodeID(), nodeID, addr, s.dialer.Dial, s.dialDirect)
+		},
+		user:    func() string { return s.cfg.Get().Email },
+		log:     s.connLog,
+		timeout: relayAdminTimeout,
+	}).register(api)
 	api("GET /settings", true, s.handleGetSettings)
 	api("PUT /settings", true, s.handlePutSettings)
 	api("GET /update", true, s.handleGetUpdate)

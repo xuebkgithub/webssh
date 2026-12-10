@@ -45,6 +45,7 @@ import { copyText } from '../clipboard'
 import { LOCAL_TARGET } from '../sessionsNav'
 import { fmtBytes, forwardRows, remoteStartConfirm, remoteStopConfirm, stopConfirm, viaText } from '../forwardsView'
 import SessionsDialog, { type SessionsViewTab } from './SessionsDialog.vue'
+import RelayAdminDialog from './RelayAdminDialog.vue'
 import type { LocalView } from './SessionsPanel.vue'
 import SettingsDialog, { type SettingsSection } from './SettingsDialog.vue'
 import TerminalPane, { type PaneState } from './TerminalPane.vue'
@@ -940,8 +941,15 @@ function selectSessionsTarget(id: string) {
 // 锁定之后窗口不留着：它列的东西都要解锁了才看得全。
 watch(
   () => props.status.unlocked,
-  (unlocked) => !unlocked && (sessionsTarget.value = null),
+  (unlocked) => !unlocked && ((sessionsTarget.value = null), (relayAdminOpen.value = false)),
 )
+// Relay 管理窗口。入口在设置的"节点与中继"里：点了之后关掉设置、打开它，不在一个窗口上再叠一个。
+const relayAdminOpen = ref(false)
+function openRelayAdmin() {
+  settingsSection.value = null
+  loadNodes()
+  relayAdminOpen.value = true
+}
 // 端口转发视图里的行：就是侧栏在用的那一份数据，所以两处的状态总是一致的。
 const forwardRowsView = computed(() => forwardRows(Object.values(forwards.value), { onAgentMachine }))
 // 视图里的操作都按转发的 ID 做，用的是 Agent 刚给的那份情况：别的浏览器刚建的转发，
@@ -1999,7 +2007,9 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
       :section="settingsSection"
       @close="((settingsSection = null), loadNodes())"
       @changed="emit('refresh')"
+      @relay-admin="openRelayAdmin"
     />
+    <RelayAdminDialog :show="relayAdminOpen" @close="relayAdminOpen = false" @refresh="emit('refresh')" />
 
     <SessionsDialog
       ref="sessionsDlg"

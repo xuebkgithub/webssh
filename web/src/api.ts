@@ -520,6 +520,94 @@ export interface Settings {
   localShellEditable: boolean
 }
 
+// ---- Relay 管理 ----
+// 这些类型对应 Relay 管理端口的应答，由 Agent 原样带回（见 docs/接口与协议.md 第 5.1 节）。
+// 里面的字符串有一部分来自别的用户（邮箱、备注、节点 ID、版本号、来源地址），只能当文本显示。
+
+export interface RelayAdminConfig {
+  node: string
+  addr: string
+  tokenSet: boolean
+}
+
+export interface RelayAdminOverview {
+  version: string
+  latest: string
+  started: string
+  uptimeSeconds: number
+  users: { total: number; online: number; disabled: number }
+  nodesOnline: number
+  relays: { active: number; pairing: number; max: number }
+  vault: { mode: string; active: number; max: number }
+  traffic: { bytesUp: number; bytesDown: number }
+  sharedToken: boolean
+  // cpuSeconds 是进程累计用掉的 CPU 时间，有的系统上没有。
+  resources: { goroutines: number; heapBytes: number; sysBytes: number; cpuSeconds?: number }
+}
+
+export interface RelayAdminUser {
+  email: string
+  // shared 为真的是"共享令牌"这一组，不是用户。
+  shared?: boolean
+  disabled: boolean
+  created: string | null
+  note: string
+  online: boolean
+  nodes: number
+  relays: number
+  bytesUp: number
+  bytesDown: number
+  firstSeen: string | null
+  lastSeen: string | null
+}
+
+export interface RelayAdminNode {
+  id: string
+  since: string
+  version: string
+  ip: string
+}
+
+export interface RelayAdminRelay {
+  id: string
+  kind: 'tunnel' | 'vault'
+  user: string
+  node: string
+  source: string
+  state: 'pairing' | 'active'
+  since: string
+  lastActive: string
+  bytesUp: number
+  bytesDown: number
+}
+
+export interface RelayAdminUserDetail extends RelayAdminUser {
+  nodeList: RelayAdminNode[]
+  relayList: RelayAdminRelay[]
+}
+
+export interface RelayAdminAudit {
+  time: string
+  action: string
+  target: string
+  result: string
+  source: string
+  // 请求自报的邮箱，Relay 没有验证过。
+  claimedBy: string
+}
+
+export interface RelayAdminPage<T> {
+  items: T[]
+  total: number
+}
+
+// 管理操作的应答。closed 在断开和停用时是断开的连接数，在关闭中转时是 true。
+export interface RelayAdminOpResult {
+  closed?: number | boolean
+  sharedToken?: boolean
+  auditSaved?: boolean
+}
+
 export class ApiError extends Error {
   code: string
   status: number
@@ -609,6 +697,20 @@ export const api = {
   relay: () => call<RelaySettings>('GET', '/relay'),
   saveRelay: (url: string, token: string | null, headers: Record<string, string> | null) =>
     call<{ relay: RelaySummary }>('PUT', '/relay', { url, token, headers }),
+  // Relay 管理。query 是 relayAdminView 的 listQuery 拼好的查询串（带问号）。
+  relayAdminConfig: () => call<RelayAdminConfig>('GET', '/relay-admin/config'),
+  // token 为 null 表示不改。保存之前 Agent 会实际连一次管理端口。
+  saveRelayAdminConfig: (node: string, addr: string, token: string | null) =>
+    call<RelayAdminConfig>('PUT', '/relay-admin/config', { node, addr, token }),
+  relayAdminLogout: () => call<{ ok: boolean }>('DELETE', '/relay-admin/config/token'),
+  relayAdminOverview: () => call<RelayAdminOverview>('GET', '/relay-admin/overview'),
+  relayAdminUsers: (query: string) => call<RelayAdminPage<RelayAdminUser>>('GET', `/relay-admin/users${query}`),
+  relayAdminUser: (target: string) => call<RelayAdminUserDetail>('GET', `/relay-admin/users/${encodeURIComponent(target)}`),
+  relayAdminRelays: (query: string) => call<RelayAdminPage<RelayAdminRelay>>('GET', `/relay-admin/relays${query}`),
+  relayAdminAudit: (query: string) => call<RelayAdminPage<RelayAdminAudit>>('GET', `/relay-admin/audit${query}`),
+  relayAdminCloseRelay: (id: string) => call<RelayAdminOpResult>('POST', `/relay-admin/relays/${encodeURIComponent(id)}/close`),
+  relayAdminUserOp: (target: string, op: 'kick' | 'disable' | 'enable') =>
+    call<RelayAdminOpResult>('POST', `/relay-admin/users/${encodeURIComponent(target)}/${op}`),
   // 这个浏览器能打开的终端：本机的，以及在线并且允许了的其他 Agent。
   terminals: (refresh = false) =>
     call<{ local: boolean; remotes: RemoteTerminal[] }>('GET', `/terminals${refresh ? '?refresh=1' : ''}`),
