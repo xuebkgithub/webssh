@@ -4,7 +4,7 @@
 // 这里经手的字符串有一部分来自别的用户（邮箱、备注、节点 ID、版本号、来源地址）。
 // 它们只会被原样放进返回的文字里，由界面当文本显示，这里不拼 HTML。
 
-import type { RelayAdminAudit, RelayAdminOpResult, RelayAdminOverview, RelayAdminRelay, RelayAdminSession, RelayAdminUser } from './api'
+import type { RelayAdminAudit, RelayAdminOpResult, RelayAdminOverview, RelayAdminRelay, RelayAdminSession, RelayAdminUser, RelaySummary, Status } from './api'
 import { fmtBytes } from './forwardsView'
 import type { ConfirmOptions } from './ui'
 import { activeVia, viaErrorView, type Via } from './relayAdminVia'
@@ -551,4 +551,9 @@ export function poll<T>(
   }
   tick()
   return { stop, refresh }
+}
+
+// 与设置里"节点与中继 → Relay 管理"入口的显示条件一致；锁定时设置入口本来就进不去，所以这里也要求解锁。
+export function showRelayAdminButton(s: Pick<Status, 'unlocked'> & { relay?: Pick<RelaySummary, 'transport' | 'configured'> }): boolean {
+  return s.unlocked && s.relay?.transport === 'relay' && s.relay.configured === true
 }

@@ -23,6 +23,7 @@ import {
   sessionRows,
   sessionsErrorText,
   sharedTokenWarning,
+  showRelayAdminButton,
   silentRelaysText,
   tokenRequired,
   userRows,
@@ -588,5 +589,24 @@ describe('会话', () => {
   it('操作记录里的断开会话', () => {
     const [row] = auditRows([{ time: '2026-12-10T10:00:00Z', action: 'session.close', target: '0123456789abcdef.3', result: 'ok', source: '127.0.0.1', claimedBy: 'admin@example.com' }])
     expect(row.actionText).toBe('断开会话')
+  })
+})
+
+describe('showRelayAdminButton', () => {
+  const relay = { transport: 'relay' as const, configured: true }
+  it('解锁、Relay 传输且已配置时显示', () => {
+    expect(showRelayAdminButton({ unlocked: true, relay })).toBe(true)
+  })
+  it('锁定时不显示', () => {
+    expect(showRelayAdminButton({ unlocked: false, relay })).toBe(false)
+  })
+  it('传输方式是 Tailscale 时不显示', () => {
+    expect(showRelayAdminButton({ unlocked: true, relay: { transport: 'tailscale', configured: true } })).toBe(false)
+  })
+  it('Relay 未配置时不显示', () => {
+    expect(showRelayAdminButton({ unlocked: true, relay: { transport: 'relay', configured: false } })).toBe(false)
+  })
+  it('relay 缺失时不显示', () => {
+    expect(showRelayAdminButton({ unlocked: true })).toBe(false)
   })
 })

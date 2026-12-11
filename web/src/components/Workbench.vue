@@ -43,6 +43,7 @@ import IconBtn from './IconBtn.vue'
 import LoginForm from './LoginForm.vue'
 import { copyText } from '../clipboard'
 import { LOCAL_TARGET } from '../sessionsNav'
+import { showRelayAdminButton } from '../relayAdminView'
 import { fmtBytes, forwardRows, remoteStartConfirm, remoteStopConfirm, stopConfirm, viaText } from '../forwardsView'
 import SessionsDialog, { type SessionsViewTab } from './SessionsDialog.vue'
 import RelayAdminDialog from './RelayAdminDialog.vue'
@@ -943,7 +944,7 @@ watch(
   () => props.status.unlocked,
   (unlocked) => !unlocked && ((sessionsTarget.value = null), (relayAdminOpen.value = false)),
 )
-// Relay 管理窗口。入口在设置的"节点与中继"里：点了之后关掉设置、打开它，不在一个窗口上再叠一个。
+// Relay 管理窗口。入口在设置的"节点与中继"里，侧栏顶部也有快捷按钮：点了之后关掉设置、打开它，不在一个窗口上再叠一个。
 const relayAdminOpen = ref(false)
 function openRelayAdmin() {
   settingsSection.value = null
@@ -1477,6 +1478,9 @@ function pathTitle(t: Tab) {
   return ''
 }
 
+// 顶栏"Relay 管理"按钮：保险库已解锁、Relay 已配置且不是 Tailscale 时才显示。
+const showRelayAdminBtn = computed(() => showRelayAdminButton(props.status))
+
 const relayHint = computed(() => {
   const r = props.status.relay
   if (!r) return null
@@ -1617,6 +1621,7 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
           </IconBtn>
           <IconBtn v-if="status.unlocked" label="会话管理" :accent="!!sessionsTarget" @click="openSessions(LOCAL_TARGET)"><List :size="16" /></IconBtn>
           <IconBtn label="设置" @click="settingsSection = 'appearance'"><Settings :size="16" /></IconBtn>
+          <IconBtn v-if="showRelayAdminBtn" label="Relay 管理" :accent="relayAdminOpen" @click="openRelayAdmin"><Server :size="16" /></IconBtn>
           <IconBtn label="锁定保险库" @click="lock"><Lock :size="16" /></IconBtn>
         </header>
         <div class="tools">
@@ -2158,9 +2163,9 @@ const localLive = computed(() => tabs.value.some((t) => t.state === 'open' && t.
 
 .side header { display: flex; align-items: center; gap: 2px; padding: 12px 8px 8px 14px; }
 .side header strong { margin-left: 8px; font-size: 14px; font-weight: 600; letter-spacing: 0.01em; }
-/* 顶部有四个按钮。侧栏拉到最窄时放不下名称：标志不许被挤扁，名称让出位置。 */
+/* 顶部最多有五个按钮。侧栏拉到最窄时放不下名称：标志不许被挤扁，名称让出位置。 */
 .side header > svg { flex: none; }
-@container (max-width: 236px) {
+@container (max-width: 266px) {
   .side header strong { display: none; }
 }
 .tools { display: flex; align-items: center; gap: 8px; padding: 4px 10px 10px 12px; }
