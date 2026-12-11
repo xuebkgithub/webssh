@@ -22,8 +22,13 @@ import (
 // 连接；Listen 从一个监听器上接受连接。
 // 它只需要本机保存的节点身份密钥和账号隧道公钥（Relay 模式再加令牌），不需要主密码。
 type Exit struct {
-	NodeID    string
-	Relay     RelayConfig   // 只有 Run 使用
+	NodeID string
+	Relay  RelayConfig // 只有 Run 使用
+	// RelayFunc 非 nil 时覆盖 Relay：控制连接和数据连接每次建立时都重新读取，
+	// 这样令牌轮换后新连接用新令牌。
+	RelayFunc func() RelayConfig
+	// OnToken 在 Relay 通过控制连接下发新的子令牌时调用（见 subtoken.go）。可为 nil，此时忽略。
+	OnToken   func(id, token string, expires time.Time)
 	HostKey   ssh.Signer    // 节点身份密钥
 	TunnelPub ssh.PublicKey // 只接受这一把账号隧道公钥
 	Deny      []*net.IPNet  // 禁止替别人访问的网段，可空
@@ -48,6 +53,9 @@ type Exit struct {
 	// 连接在 Agent 看来来自本机，能改只允许本机改的开关。为 nil 时不检查。
 	AgentPort func() int
 
+	// serveFn 非 nil 时，Relay 数据连接交给它处理，不走账号隧道密钥的认证（Gate 用）。
+	serveFn func(ctx context.Context, nc net.Conn)
+
 	mu           sync.Mutex
 	connected    bool
 	relayVersion string
@@ -70,6 +78,9 @@ type ProxyRequest struct {
 	Cols, Rows int
 	// Files 为 true 时也不连目标地址，而是在续传流上提供本机磁盘的 SFTP 服务。
 	Files bool
+	// Client 为 true 表示请求来自远程客户端（经 Gate 进来），不是本账号的另一台 Agent。
+	// 客户端的终端和文件只看令牌的范围，不受"允许其他 Agent 打开本机终端"之类开关的约束。
+	Client bool
 }
 
 // ExitStatus 是出口节点的在线状态。Relay 模式下 Connected 表示控制连接在线，
@@ -125,8 +136,16 @@ func (e *Exit) Run(ctx context.Context) {
 	}
 }
 
+// relayConfig 返回当前应使用的 Relay 设置。
+func (e *Exit) relayConfig() RelayConfig {
+	if e.RelayFunc != nil {
+		return e.RelayFunc()
+	}
+	return e.Relay
+}
+
 func (e *Exit) control(ctx context.Context) error {
-	c, err := dialWS(ctx, e.Relay, "/v1/control", nil, e.NodeID)
+	c, err := dialWS(ctx, e.relayConfig(), "/v1/control", nil, e.NodeID)
 	if err != nil {
 		return err
 	}
@@ -166,10 +185,13 @@ func (e *Exit) control(ctx context.Context) error {
 			return err
 		}
 		var m struct {
-			T       string `json:"t"`
-			Conn    string `json:"conn"`
-			Version string `json:"version"`
-			Latest  string `json:"latest"`
+			T       string    `json:"t"`
+			Conn    string    `json:"conn"`
+			Version string    `json:"version"`
+			Latest  string    `json:"latest"`
+			ID      string    `json:"id"`
+			Token   string    `json:"token"`
+			Expires time.Time `json:"expires"`
 		}
 		if json.Unmarshal(data, &m) != nil {
 			continue
@@ -179,6 +201,10 @@ func (e *Exit) control(ctx context.Context) error {
 			e.mu.Lock()
 			e.relayVersion, e.relayLatest = m.Version, m.Latest
 			e.mu.Unlock()
+		case "token":
+			if e.OnToken != nil && m.ID != "" && m.Token != "" {
+				e.OnToken(m.ID, m.Token, m.Expires)
+			}
 		case "incoming":
 			if e.Busy != nil && e.Busy() {
 				rej, _ := json.Marshal(map[string]any{"t": "reject", "conn": m.Conn, "reason": "busy"})
@@ -224,9 +250,13 @@ func (e *Exit) Listen(ctx context.Context, ln net.Listener) error {
 
 // serve 拨入 Relay 的数据连接，并在上面提供隧道服务。
 func (e *Exit) serve(ctx context.Context, connID string) {
-	ws, err := dialWS(ctx, e.Relay, "/v1/accept", url.Values{"conn": {connID}}, e.NodeID)
+	ws, err := dialWS(ctx, e.relayConfig(), "/v1/accept", url.Values{"conn": {connID}}, e.NodeID)
 	if err != nil {
 		e.Log.Warn("拨入数据连接失败", "err", err)
+		return
+	}
+	if e.serveFn != nil {
+		e.serveFn(ctx, wsNetConn(ws))
 		return
 	}
 	e.serveConn(ctx, wsNetConn(ws))

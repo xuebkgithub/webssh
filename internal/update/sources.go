@@ -24,6 +24,9 @@ type Net struct {
 	Mirrors []string
 	// Proxy 是 HTTP 或 SOCKS5 代理的地址；为空时沿用环境变量（HTTPS_PROXY 等）。
 	Proxy string
+	// NoEnvProxy 为真时，Proxy 为空就不经任何代理，不读环境变量（HTTPS_PROXY 等）。
+	// 默认 false，Agent 和 Relay 的行为不变；远程客户端只从自己的配置取代理，要设成 true。
+	NoEnvProxy bool
 }
 
 var (
@@ -122,11 +125,17 @@ func fileBase(base, version string) string {
 }
 
 // newClient 按代理设置建一个 HTTP 客户端。没有总超时：读取时由 stallTimeout 把关。
-func newClient(proxy string) (*http.Client, error) {
+func newClient(proxy string) (*http.Client, error) { return newClientNet(Net{Proxy: proxy}) }
+
+// newClientNet 同 newClient，另外认 Net.NoEnvProxy。
+func newClientNet(n Net) (*http.Client, error) {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.ResponseHeaderTimeout = stallTimeout
-	if proxy != "" {
-		p, err := NormalizeProxy(proxy)
+	if n.NoEnvProxy {
+		tr.Proxy = nil // 显式不用代理，不沿用克隆来的 ProxyFromEnvironment
+	}
+	if n.Proxy != "" {
+		p, err := NormalizeProxy(n.Proxy)
 		if err != nil {
 			return nil, err
 		}

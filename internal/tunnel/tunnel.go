@@ -80,6 +80,9 @@ type AttachRequest struct {
 	Client string
 	// From 是发起一方自报的节点 ID，只用来记日志。出口节点认不出对方是哪一台。
 	From string
+	// ViaGate 为 true 表示接入来自远程客户端（经 Gate），不是本账号的另一台 Agent。
+	// 由 Gate 设置，不在线路上传。
+	ViaGate bool
 }
 
 // attachOpen 是 attach@webssh 通道的开通请求。
@@ -178,6 +181,10 @@ type shellOpen struct {
 
 const versionPrefix = "SSH-2.0-WebSSH_"
 
+// ClientVersionString 是发起端的 SSH 版本串（带本程序支持的最高协议版本）。
+// 自己做 SSH 握手的调用方（远程客户端的 join）用它，Gate 靠它协商协议版本。
+func ClientVersionString() string { return versionPrefix + strconv.Itoa(ProtoVersion) }
+
 var (
 	// ErrNodeOffline 表示出口节点没有连在 Relay 上。
 	ErrNodeOffline = errors.New("tunnel: 出口节点不在线")
@@ -230,6 +237,9 @@ type RelayConfig struct {
 	// User 是本机配置的 Vaultwarden 登录邮箱，随每个请求报给 Relay（X-WebSSH-User）。
 	// 它不属于 Relay 设置本身，不写进保险库和本机文件：读出设置的地方各自填上。
 	User string `json:"-"`
+	// NoEnvProxy 为真时不读 HTTPS_PROXY、HTTP_PROXY、ALL_PROXY、NO_PROXY（远程客户端用）。
+	// 不属于 Relay 设置本身，不序列化。
+	NoEnvProxy bool `json:"-"`
 }
 
 // Configured 报告 Relay 是否已配置。
@@ -302,6 +312,10 @@ func relayError(resp *http.Response, err error) error {
 		return ErrNodeOffline
 	case "PROTO_UNSUPPORTED":
 		return fmt.Errorf("%w: %s", ErrProtoMismatch, body.Message)
+	case "SUBTOKEN_EXPIRED":
+		return ErrSubtokenExpired
+	case "SUBTOKEN_FORBIDDEN":
+		return ErrSubtokenForbidden
 	case "UNAUTHORIZED":
 		return fmt.Errorf("%w: Relay 令牌不正确", ErrRelayUnavailable)
 	case "":

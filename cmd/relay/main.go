@@ -433,10 +433,14 @@ func main() {
 	}
 }
 
-// newServer 按配置建 Relay，并从数据目录加载用户表。用户表在但读不了时报错：
+// newServer 按配置建 Relay，并从数据目录加载用户表和子令牌表。用户表在但读不了时报错：
 // 把它当成空表会让全部用户悄悄失联或降级。
 func newServer(dataDir string, s settings, log *slog.Logger) (*relay.Server, error) {
 	users, err := relay.LoadUsers(filepath.Join(dataDir, "users.json"))
+	if err != nil {
+		return nil, err
+	}
+	subs, err := relay.LoadSubtokens(filepath.Join(dataDir, "subtokens.json"))
 	if err != nil {
 		return nil, err
 	}
@@ -444,7 +448,7 @@ func newServer(dataDir string, s settings, log *slog.Logger) (*relay.Server, err
 		Token: s.Token, MaxConnections: s.MaxConnections, MaxPerSource: s.MaxPerSource,
 		IdleTimeout: time.Duration(s.IdleMinutes) * time.Minute, TrustedProxy: s.TrustedProxy,
 		VaultUpstream: s.VaultUpstream, VaultMaxConnections: s.VaultMaxConnections,
-		Users: users, SharedTokenOff: !s.SharedToken,
+		Users: users, Subtokens: subs, SharedTokenOff: !s.SharedToken,
 		StatsPath: filepath.Join(dataDir, "stats.json"), AdminToken: s.AdminToken, AdminOnRelayPort: s.AdminOnRelayPort,
 		AuditPath: filepath.Join(dataDir, "admin-audit.log"),
 	}, log), nil

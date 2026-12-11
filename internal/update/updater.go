@@ -169,7 +169,7 @@ func (u *Updater) client() (*http.Client, error) {
 	if u.HTTP != nil {
 		return u.HTTP, nil
 	}
-	return newClient(u.netSettings().Proxy)
+	return newClientNet(u.netSettings())
 }
 
 func (u *Updater) userAgent() string {

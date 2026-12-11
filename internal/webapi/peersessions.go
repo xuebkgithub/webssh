@@ -51,7 +51,9 @@ type peerBridge struct {
 	from, opener string
 	// local 表示被接入的是本机终端的会话：它只在"允许其他 Agent 打开本机终端"打开时可见，
 	// 那个开关关掉时这条桥也要断。
-	local  bool
+	local bool
+	// client 表示接入的是远程客户端：它只看令牌的范围，不归 Agent 之间的开关管。
+	client bool
 	once   sync.Once
 	stop   chan struct{}
 	reason string
@@ -326,7 +328,7 @@ func (s *Server) closePeerBridges(localOnly bool) {
 	s.mu.Lock()
 	n := 0
 	for b := range s.peerBridges {
-		if localOnly && !b.local {
+		if b.client || (localOnly && !b.local) {
 			continue
 		}
 		// 对接入的一方来说都是"这个会话不再提供给你"，不必再试。
@@ -378,7 +380,7 @@ func (s *Server) servePeer(conn net.Conn, sess *session.Session, info session.In
 	}
 	defer sub.Detach()
 
-	b := &peerBridge{session: info.ID, local: info.Path == pathLocal, sub: sub, from: req.From, opener: info.Opener, stop: make(chan struct{})}
+	b := &peerBridge{session: info.ID, local: info.Path == pathLocal, sub: sub, from: req.From, opener: info.Opener, client: req.ViaGate, stop: make(chan struct{})}
 	if b.byOpener() {
 		// 打开者来接入了：这个会话有人认领（见 peerOpen）。
 		s.openClaimed.CompareAndSwap(info.ID, false, true)

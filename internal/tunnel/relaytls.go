@@ -56,20 +56,31 @@ func certError(err error) *CertError {
 func (c RelayConfig) TLSConfig() *tls.Config { return relaypin.ClientConfig(c.Pin) }
 
 // pinnedTransports 按指纹缓存传输，让连接可以复用。指纹的个数就是用过的 Relay 设置的个数，很少。
+// 不读环境变量代理的传输另存一份（键带前缀）。
 var pinnedTransports sync.Map // pin -> *http.Transport
 
 // Transport 是连 Relay 用的 HTTP 传输：没有指纹时就是 http.DefaultTransport，有指纹时是它的
 // 克隆，换上 TLSConfig。WebSocket 的升级请求由标准库自动只用 HTTP/1.1。
+// NoEnvProxy 为真时总是用克隆并把 Proxy 置为 nil，不读 HTTPS_PROXY 等环境变量。
 func (c RelayConfig) Transport() *http.Transport {
-	if c.Pin == "" {
+	if c.Pin == "" && !c.NoEnvProxy {
 		return http.DefaultTransport.(*http.Transport)
 	}
-	if t, ok := pinnedTransports.Load(c.Pin); ok {
+	key := c.Pin
+	if c.NoEnvProxy {
+		key = "noproxy|" + key
+	}
+	if t, ok := pinnedTransports.Load(key); ok {
 		return t.(*http.Transport)
 	}
 	t := http.DefaultTransport.(*http.Transport).Clone()
-	t.TLSClientConfig = c.TLSConfig()
-	actual, _ := pinnedTransports.LoadOrStore(c.Pin, t)
+	if c.Pin != "" {
+		t.TLSClientConfig = c.TLSConfig()
+	}
+	if c.NoEnvProxy {
+		t.Proxy = nil
+	}
+	actual, _ := pinnedTransports.LoadOrStore(key, t)
 	return actual.(*http.Transport)
 }
 

@@ -49,6 +49,8 @@ type proxy struct {
 	shell bool
 	// fserve 表示持有的是本机磁盘的 SFTP 服务（别的 Agent 在读写本机的文件）。
 	fserve bool
+	// client 表示这条连接是远程客户端要的，不是别的 Agent 要的。
+	client bool
 }
 
 func runProxy(ctx context.Context, opt Options, keep time.Duration, log, flog *slog.Logger, logq chan ipc.Msg) error {
@@ -159,9 +161,9 @@ func (p *proxy) serve(ctx context.Context, conn *websocket.Conn) (done bool) {
 		state = ipc.StateRunning
 	}
 	p.mu.Lock()
-	isShell, isFiles := p.shell, p.fserve
+	isShell, isFiles, isClient := p.shell, p.fserve, p.client
 	p.mu.Unlock()
-	if l.send(ipc.Msg{T: "hello", Proto: ipc.Proto, Kind: ipc.KindProxy, ID: p.opt.Launch.ID, PID: os.Getpid(), State: state, Local: isShell || isFiles, Files: isFiles}) != nil {
+	if l.send(ipc.Msg{T: "hello", Proto: ipc.Proto, Kind: ipc.KindProxy, ID: p.opt.Launch.ID, PID: os.Getpid(), State: state, Local: isShell || isFiles, Files: isFiles, Client: isClient}) != nil {
 		return false
 	}
 
@@ -249,6 +251,11 @@ func (p *proxy) flush(l *link) {
 func (p *proxy) connect(ctx context.Context, m ipc.Msg) error {
 	if p.conn() != nil {
 		return errors.New("已经连上目标")
+	}
+	if m.Local || m.Files {
+		p.mu.Lock()
+		p.client = m.Client
+		p.mu.Unlock()
 	}
 	if m.Files {
 		// 别的 Agent 要读写本机的磁盘：在续传流上提供 SFTP 服务。

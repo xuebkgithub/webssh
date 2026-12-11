@@ -266,7 +266,10 @@ func newKey(comment string) (private, public string, err error) {
 	return string(pem.EncodeToMemory(block)), strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub))), nil
 }
 
-func newNodeID() string {
+func newNodeID() string { return NewNodeID() }
+
+// NewNodeID 生成新的出口节点 ID（"n-" + 12 位十六进制）。
+func NewNodeID() string {
 	b := make([]byte, 6)
 	rand.Read(b)
 	return "n-" + hex.EncodeToString(b)

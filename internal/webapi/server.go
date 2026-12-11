@@ -96,6 +96,8 @@ type Server struct {
 	paths     *pathCache
 	caps      capsCache // 各节点允许的可选功能
 	relay     relayState
+	// hub 是远程客户端的入口，见 clients.go。
+	hub *clientHub
 	// peers 是 tailnet 设备列表的短时缓存，见 peersCached。
 	peersMu sync.Mutex
 	peers   map[string]tsnode.Peer
@@ -169,6 +171,7 @@ func New(cfg *config.Store, static fs.FS, log *slog.Logger) *Server {
 		return v == nil || !v.Status().Unlocked
 	}
 	s.paths = newPathCache()
+	s.hub = s.newClientHub()
 	s.dialDirect = sshx.DialTCP
 	s.fromThisMachine = func(r *http.Request) bool { return fromAdmin(r) || fromLoopback(r) }
 	s.initForwards()
@@ -188,6 +191,7 @@ func (s *Server) Start() {
 	}()
 	s.node.Start(s.Version)
 	go s.relayLoop()
+	s.startClients()
 }
 
 // Close 结束所有会话和后台任务。
@@ -203,6 +207,7 @@ func (s *Server) Close() {
 	s.closeInternal()
 	s.holdCancel()
 	s.closeForwards()
+	s.stopClients()
 	s.dialer.Close()
 	s.node.Close()
 	s.tailnet.Close()
@@ -418,6 +423,9 @@ func (s *Server) routes() *http.ServeMux {
 	api("GET /nodes/{id}/forwards", true, s.handleNodeForwards)
 	api("POST /nodes/{id}/forwards/{fid}/start", true, s.handleStartNodeForward)
 	api("POST /nodes/{id}/forwards/{fid}/stop", true, s.handleStopNodeForward)
+	api("POST /clients", true, s.handleIssueClient)
+	api("GET /clients", true, s.handleListClients)
+	api("DELETE /clients/{id}", true, s.handleDeleteClient)
 	api("GET /nodes", true, s.handleListNodes)
 	api("POST /nodes/enroll", true, s.handleEnrollNode)
 	api("DELETE /nodes/{id}", true, s.handleDeleteNode)

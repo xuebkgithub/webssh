@@ -47,6 +47,10 @@ type Config struct {
 	UpdateMirrors []string `json:"updateMirrors,omitempty"`
 	UpdateProxy   string   `json:"updateProxy,omitempty"`
 
+	// ClientListen 是给远程客户端（webssh-client）直连的监听地址，例如 "0.0.0.0:7422"。
+	// 空表示不开直连入口。
+	ClientListen string `json:"clientListen,omitempty"`
+
 	// 访问 Vaultwarden 的几个参数。没写的用 VaultDefaults 里的值；读的时候用 Vault()。
 	VaultConnectSeconds int `json:"vaultConnectSeconds,omitempty"` // 建立连接加 TLS 握手的超时，每个地址单独计
 	VaultTimeoutSeconds int `json:"vaultTimeoutSeconds,omitempty"` // 单次请求的超时

@@ -60,6 +60,7 @@ func init() {
 		{"config", "get [项] | set <项> <值>", "查看、修改本机配置", cmdConfig},
 		{"tailnet", "status | join | leave", "内嵌的 Tailscale 节点", cmdTailnet},
 		{"node", "list | enroll [-name 名称] | remove <ID 或名称>", "出口节点（要先解锁）", cmdNode},
+		{"client", "add -name 名称 [-scopes node,config,sessions,files] [-days N] | list | revoke <ID 或名称>", "远程客户端（webssh-client）的令牌：签发、列出、吊销（要先解锁）", cmdClient},
 		{"sessions", "[close <ID>]", "列出会话，或关闭一个会话", cmdSessions},
 		{"forward", "list | start <名称> | stop <名称> | set <名称> [-node 节点] [-auto on|off] [-port N] [-lan on|off] | unset <名称> [-node 节点]", "端口转发：列出、启停，改某个节点上的自动启动、端口、是否允许局域网设备连接（要先解锁）", cmdForward},
 		{"ls", "[<机器>:]<路径>", "列出一台机器上的文件。机器写资产或 Agent 的名称，不写是本机", cmdLs},
@@ -194,6 +195,9 @@ type cli struct {
 	// forward set 的参数。fwPort 为 -1 表示没写。
 	fwNode, fwAuto, fwLAN string
 	fwPort                int
+	// client add 的参数。
+	scopes string
+	days   int
 	// setup 经 Relay 连接时的参数。
 	relayURL, relayToken string
 
@@ -214,6 +218,10 @@ func (c *cli) flags(cmd string) *flag.FlagSet {
 		fs.StringVar(&c.relayToken, "relay-token", "", "Relay 的令牌；不写会提示输入")
 	case "node":
 		fs.StringVar(&c.name, "name", "", "节点名称，默认是主机名")
+	case "client":
+		fs.StringVar(&c.name, "name", "", "客户端名称")
+		fs.StringVar(&c.scopes, "scopes", "", "授予的范围，逗号分隔：node、config、sessions、files，默认 node,config")
+		fs.IntVar(&c.days, "days", 0, "有效天数，0 表示不过期")
 	case "forward":
 		fs.StringVar(&c.fwNode, "node", "", "改哪个节点上的设置：节点的名称或 ID，不写是本机")
 		fs.StringVar(&c.fwAuto, "auto", "", "保险库解锁后自动启动：on 或 off")
@@ -655,6 +663,7 @@ var configKeys = []configKey{
 	{"vault-sync-interval", "vaultSyncMinutes", "int", "每隔多少分钟同步一次保险库（1 到 1440）"},
 	{"vault-retry-interval", "vaultRetrySeconds", "int", "保险库离线后每隔多少秒再试（10 到 600）"},
 	{"vault-route", "vaultRoute", "string", "到 Vaultwarden 走哪条线路：auto（先直连，不通换 Relay）、direct、relay"},
+	{"client-listen", "clientListen", "string", "给远程客户端直连的监听地址，例如 0.0.0.0:7422；留空（写 \"\"）不开直连入口"},
 	{"update-url", "updateUrl", "string", "更新源，留空（写 \"\"）用默认的 GitHub Releases"},
 	{"update-mirrors", "updateMirrors", "list", "连不上 GitHub 时的加速前缀，多个用逗号分隔，例如 https://gh-proxy.com/"},
 	{"update-proxy", "updateProxy", "string", "下载更新用的代理，例如 socks5://127.0.0.1:1080"},
@@ -937,6 +946,118 @@ func cmdNode(c *cli, args []string) error {
 		return nil
 	}
 	return usageError("不认识的子命令 " + args[0])
+}
+
+// ---- client ----
+
+func cmdClient(c *cli, args []string) error {
+	if len(args) == 0 {
+		args = []string{"list"}
+	}
+	switch args[0] {
+	case "add":
+		if strings.TrimSpace(c.name) == "" {
+			return usageError("写法是 client add -name 名称 [-scopes node,config,sessions,files] [-days N]")
+		}
+		body := obj{"name": c.name, "days": c.days}
+		if strings.TrimSpace(c.scopes) != "" {
+			scopes := []string{}
+			for _, sc := range strings.Split(c.scopes, ",") {
+				if sc = strings.TrimSpace(sc); sc != "" {
+					scopes = append(scopes, sc)
+				}
+			}
+			body["scopes"] = scopes
+		}
+		var out obj
+		if err := c.call("POST", "/clients", body, &out); err != nil {
+			return err
+		}
+		if c.emit(out) {
+			return nil
+		}
+		cl := sub(out, "client")
+		_, _ = fmt.Fprintf(c.out, "已签发客户端 %s（%s），范围 %s", str(cl, "name"), str(cl, "id"), scopeText(cl))
+		if e := str(cl, "expires"); e != "" {
+			_, _ = fmt.Fprintf(c.out, "，到期 %s", localTime(e))
+		}
+		_, _ = fmt.Fprintln(c.out)
+		_, _ = fmt.Fprintln(c.out, "令牌只显示这一次，请妥善保存；24 小时内要在客户端上执行 webssh-client join：")
+		_, _ = fmt.Fprintln(c.out, str(out, "token"))
+		switch str(out, "relay") {
+		case "unsupported":
+			_, _ = fmt.Fprintln(c.out, "注意：Relay 版本过旧，不支持子令牌，客户端只能直连（需要 config set client-listen）。请升级 Relay")
+		case "none":
+			_, _ = fmt.Fprintln(c.out, "注意：没有配置 Relay，客户端只能直连（需要 config set client-listen）")
+		}
+		return nil
+	case "list":
+		var out obj
+		if err := c.call("GET", "/clients", nil, &out); err != nil {
+			return err
+		}
+		if c.emit(out) {
+			return nil
+		}
+		items := list(out, "clients")
+		if len(items) == 0 {
+			_, _ = fmt.Fprintln(c.out, "还没有客户端。用 webssh-agent client add -name 名称 签发一个令牌")
+			return nil
+		}
+		tw := c.table()
+		_, _ = fmt.Fprintln(tw, "ID\t名称\t范围\t状态\t出口节点\tRelay\t最后连接\t主机\t到期")
+		for _, it := range items {
+			nodeText := "-"
+			if nd := sub(it, "node"); nd != nil {
+				switch {
+				case truthy(nd, "enrolled"):
+					nodeText = "已登记"
+				case truthy(nd, "pending"):
+					nodeText = "等待解锁后登记"
+				default:
+					nodeText = "未登记"
+				}
+			}
+			state := map[string]string{"pending": "待加入", "active": "已加入"}[str(it, "state")]
+			seen, exp := "-", "不过期"
+			if v := str(it, "lastSeen"); v != "" {
+				seen = localTime(v)
+			}
+			if v := str(it, "expires"); v != "" {
+				exp = localTime(v)
+			}
+			_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", str(it, "id"), str(it, "name"), scopeText(it), state, nodeText, str(it, "relay"), seen, str(it, "host"), exp)
+		}
+		return tw.Flush()
+	case "revoke":
+		if len(args) != 2 {
+			return usageError("写法是 client revoke <ID 或名称>")
+		}
+		var out obj
+		if err := c.call("GET", "/clients", nil, &out); err != nil {
+			return err
+		}
+		id, err := pick(list(out, "clients"), args[1], "客户端")
+		if err != nil {
+			return err
+		}
+		if err := c.call("DELETE", "/clients/"+url.PathEscape(id), nil, nil); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintln(c.out, "已吊销客户端", id)
+		return nil
+	}
+	return usageError("不认识的子命令 " + args[0])
+}
+
+func scopeText(o obj) string {
+	var parts []string
+	if l, ok := o["scopes"].([]any); ok {
+		for _, x := range l {
+			parts = append(parts, fmt.Sprint(x))
+		}
+	}
+	return strings.Join(parts, ",")
 }
 
 // pick 按 ID、名称或 ID 的前缀在 items 里找一项，返回它的 ID。

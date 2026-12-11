@@ -369,3 +369,23 @@ func TestLogsNameSourceAndHidePassword(t *testing.T) {
 		t.Errorf("日志应当写明换了来源:\n%s", text)
 	}
 }
+
+// 客户端不读环境变量代理：NoEnvProxy 时没有配置代理就是直连；默认行为（Agent、Relay）不变。
+func TestNewClientNoEnvProxy(t *testing.T) {
+	tr := func(n Net) *http.Transport {
+		c, err := newClientNet(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c.Transport.(*http.Transport)
+	}
+	if tr(Net{NoEnvProxy: true}).Proxy != nil {
+		t.Error("NoEnvProxy 且没配代理时 Proxy 应为 nil")
+	}
+	if tr(Net{}).Proxy == nil {
+		t.Error("默认应沿用环境变量代理")
+	}
+	if tr(Net{Proxy: "http://127.0.0.1:1", NoEnvProxy: true}).Proxy == nil {
+		t.Error("配置了代理时应经代理")
+	}
+}

@@ -89,6 +89,7 @@ func (s *Server) reconcileNode(v *vault.Vault) {
 	st.mu.Lock()
 	st.stale = stale
 	st.mu.Unlock()
+	s.reconcileClients(acc)
 }
 
 // refreshRelay 向 Relay 查询版本和在线节点。不用 Relay 传输时不发请求。

@@ -65,10 +65,11 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/xuebkgithub/webssh
             org.opencontainers.image.version=${{ env.VERSION }}
+      # 客户端的程序和一行安装脚本（scripts/install.sh、install.ps1）也一并上传；脚本用清单里的摘要核对客户端程序。
       # 最后才发布：Agent 的自动更新认的是这一步，前面任何一步失败都不会有新版本出去。
       # Relay 的两个 Linux 程序也一并上传，给不用 Docker 的机器直接下载；它们也在清单里，
       # webssh-relay update 靠清单核对下载到的程序。
       - name: 发布
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/webssh-agent-* dist/relay/webssh-relay-* dist/manifest.json dist/manifest.json.sig --title "$GITHUB_REF_NAME" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" dist/webssh-agent-* dist/webssh-client-* dist/relay/webssh-relay-* dist/manifest.json dist/manifest.json.sig scripts/install.sh scripts/install.ps1 --title "$GITHUB_REF_NAME" --generate-notes
