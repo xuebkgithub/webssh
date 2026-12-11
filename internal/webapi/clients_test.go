@@ -885,6 +885,13 @@ func TestRevokeFailsClosedWhenStoreWriteFails(t *testing.T) {
 	client, _, tok, _ := r.issue(t, map[string]any{"name": "笔记本", "scopes": []string{"config"}})
 	signer, _ := r.join(t, addr, tok)
 	conn := r.connect(t, addr, tok, signer)
+	// 握手完成后服务端会异步 Touch(LastSeen) 并重写 clients.json；
+	// 等它落盘再破坏文件，否则会落在 Remove 与 Mkdir 之间，使 Mkdir 报 file exists。
+	cid := client["id"].(string)
+	eventually(t, "LastSeen 落盘", func() bool {
+		c, ok := r.storeClient(cid)
+		return ok && c.LastSeen != nil
+	})
 	path := r.api.cfg.Path("clients.json")
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
