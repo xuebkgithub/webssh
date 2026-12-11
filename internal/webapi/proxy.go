@@ -78,6 +78,9 @@ type proxyLink struct {
 	// 受"允许其他 Agent 打开本机终端"开关限制。files 表示是后一种。
 	shell bool
 	files bool
+	// client 表示它是远程客户端要的，不是别的 Agent 要的：客户端只看令牌的范围，
+	// 不受 Agent 之间的开关约束。主进程重启接回来时由会话进程的 hello 带回来。
+	client bool
 }
 
 func (p *proxyLink) send(m ipc.Msg) error {
@@ -144,7 +147,7 @@ func (s *Server) exitProxy(ctx context.Context, req tunnel.ProxyRequest) (func(n
 func (s *Server) startProxy(ctx context.Context, req tunnel.ProxyRequest) (*proxyLink, error) {
 	in := &s.internal
 	id := session.NewID()
-	p := &proxyLink{id: id, bound: make(chan struct{}), replies: make(chan ipc.Msg, 2), shell: req.Shell || req.Files, files: req.Files}
+	p := &proxyLink{id: id, bound: make(chan struct{}), replies: make(chan ipc.Msg, 2), shell: req.Shell || req.Files, files: req.Files, client: req.Client}
 	in.mu.Lock()
 	in.proxies[id] = p
 	in.mu.Unlock()
@@ -185,7 +188,7 @@ func (s *Server) startProxy(ctx context.Context, req tunnel.ProxyRequest) (*prox
 		fail()
 		return nil, errors.New("出口端的会话进程没有启动成功")
 	}
-	if err := p.send(ipc.Msg{T: "connect", Addr: req.Addr, TimeoutMs: 5000, Local: req.Shell, Files: req.Files, Cols: req.Cols, Rows: req.Rows}); err != nil {
+	if err := p.send(ipc.Msg{T: "connect", Addr: req.Addr, TimeoutMs: 5000, Local: req.Shell, Files: req.Files, Client: req.Client, Cols: req.Cols, Rows: req.Rows}); err != nil {
 		fail()
 		return nil, err
 	}
@@ -261,7 +264,7 @@ func (s *Server) serveProxyLink(ctx context.Context, conn *websocket.Conn, id st
 			return
 		}
 		// 上一次运行留下的：接回来，等发起端来续传。
-		p = &proxyLink{id: id, bound: make(chan struct{}), replies: make(chan ipc.Msg, 2), shell: hello.Local, files: hello.Files}
+		p = &proxyLink{id: id, bound: make(chan struct{}), replies: make(chan ipc.Msg, 2), shell: hello.Local, files: hello.Files, client: hello.Client}
 		in.proxies[id] = p
 		logx.Component(s.sessLog, "tunnel").Info("已接回上次运行留下的代理连接", "id", id, "pid", hello.PID)
 	}
@@ -283,8 +286,8 @@ func (s *Server) serveProxyLink(ctx context.Context, conn *websocket.Conn, id st
 	if old != nil {
 		old.CloseNow()
 	}
-	if p.shell && !s.cfg.Get().RemoteShell {
-		// 主进程不在的时候开关被关掉了（改配置文件）：留下的远程终端不再保留。
+	if p.shell && !p.client && !s.cfg.Get().RemoteShell {
+		// 开关在会话进程连上之前被关掉了（含主进程不在的时候改配置文件）：不再保留。
 		p.send(ipc.Msg{T: "close"})
 	}
 

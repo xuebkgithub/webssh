@@ -54,6 +54,13 @@ type Dialer struct {
 	// Locked 报告保险库现在是不是锁着。锁着的时候查不到节点名单，已经建好的隧道照常使用
 	// （建的时候核对过对端的身份），只是不能新建。可为 nil。
 	Locked func() bool
+	// User 是 SSH 登录名，为空时用 "webssh"。客户端连 Gate 时可以填自己的客户端 ID。
+	User string
+	// Fallback 是可选的备用路径：Transport 返回错误，或者经 Transport 连上后 SSH 握手没完成
+	// （不是公钥不符、也不是认证被拒）时调用一次，cause 是前一条路径的失败原因。可为 nil。
+	Fallback func(ctx context.Context, nodeID string, cause error) (net.Conn, error)
+	// HandshakeTimeout 是 SSH 握手的时限，为 0 时是 20 秒。
+	HandshakeTimeout time.Duration
 
 	mu      sync.Mutex
 	tunnels map[string]*clientTunnel
@@ -393,6 +400,27 @@ func (d *Dialer) request(ctx context.Context, nodeID string, minProto int, unsup
 	return nil
 }
 
+func (d *Dialer) sshUser() string {
+	if d.User != "" {
+		return d.User
+	}
+	return "webssh"
+}
+
+// ErrRequestUnsupported 表示对端不认识这个请求，或者它的应答不是 JSON。
+var ErrRequestUnsupported = errors.New("tunnel: 对端不支持这个请求，请先更新它")
+
+// Request 向节点发一个要应答的全局请求（例如客户端向 Gate 发 config@webssh），返回应答的内容，
+// 它必须是 JSON。对端不认识这个请求时返回 ErrRequestUnsupported。
+func (d *Dialer) Request(ctx context.Context, nodeID, typ string, payload []byte) ([]byte, error) {
+	var out json.RawMessage
+	err := d.request(ctx, nodeID, MinProto, ErrRequestUnsupported, typ, func(int) ([]byte, error) { return payload, nil }, nil, &out)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // Caps 问指定的节点现在允许哪些可选功能。旧版本的节点什么都不允许。
 // 只为了问这一句而建的隧道，问完就关掉。
 func (d *Dialer) Caps(ctx context.Context, nodeID string) (Caps, error) {
@@ -646,6 +674,11 @@ func (d *Dialer) tunnel(ctx context.Context, nodeID string) (*clientTunnel, erro
 	// 隧道的生命周期独立于发起这次连接的请求。
 	started := time.Now()
 	nc, err := d.Transport(ctx, nodeID)
+	fellBack := false
+	if err != nil && d.Fallback != nil {
+		nc, err = d.Fallback(ctx, nodeID, err)
+		fellBack = true
+	}
 	if err != nil {
 		d.nodeLog(nodeID).Warn("连不到出口节点", "err", err, "took", time.Since(started))
 		return nil, err
@@ -653,26 +686,46 @@ func (d *Dialer) tunnel(ctx context.Context, nodeID string) (*clientTunnel, erro
 	transportTook := time.Since(started)
 	want := hostKey.Marshal()
 	keyOK := true
-	cfg := &ssh.ClientConfig{
-		User:          "webssh",
-		Auth:          []ssh.AuthMethod{ssh.PublicKeys(signer)},
-		ClientVersion: versionPrefix + strconv.Itoa(ProtoVersion),
-		// 只要节点登记时的那一种公钥，并严格比对。
-		HostKeyAlgorithms: []string{hostKey.Type()},
-		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
-			if !bytes.Equal(key.Marshal(), want) {
-				keyOK = false
-				return errors.New("节点公钥与保险库里登记的不一致")
-			}
-			return nil
-		},
-		Timeout: 20 * time.Second,
+	hsTimeout := d.HandshakeTimeout
+	if hsTimeout <= 0 {
+		hsTimeout = 20 * time.Second
 	}
-	// 请求在握手期间被取消时，关掉连接让握手立即返回。
-	stopHandshake := context.AfterFunc(ctx, func() { nc.Close() })
-	nc.SetDeadline(time.Now().Add(20 * time.Second))
-	conn, chans, reqs, err := ssh.NewClientConn(nc, nodeID, cfg)
-	stopHandshake()
+	handshake := func(nc net.Conn) (ssh.Conn, <-chan ssh.NewChannel, <-chan *ssh.Request, error) {
+		keyOK = true
+		cfg := &ssh.ClientConfig{
+			User:          d.sshUser(),
+			Auth:          []ssh.AuthMethod{ssh.PublicKeys(signer)},
+			ClientVersion: ClientVersionString(),
+			// 只要节点登记时的那一种公钥，并严格比对。
+			HostKeyAlgorithms: []string{hostKey.Type()},
+			HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
+				if !bytes.Equal(key.Marshal(), want) {
+					keyOK = false
+					return errors.New("节点公钥与保险库里登记的不一致")
+				}
+				return nil
+			},
+			Timeout: hsTimeout,
+		}
+		// 请求在握手期间被取消时，关掉连接让握手立即返回。
+		stopHandshake := context.AfterFunc(ctx, func() { _ = nc.Close() })
+		_ = nc.SetDeadline(time.Now().Add(hsTimeout))
+		conn, chans, reqs, err := ssh.NewClientConn(nc, nodeID, cfg)
+		stopHandshake()
+		return conn, chans, reqs, err
+	}
+	conn, chans, reqs, err := handshake(nc)
+	if err != nil && keyOK && !fellBack && d.Fallback != nil && ctx.Err() == nil && !strings.Contains(err.Error(), "unable to authenticate") {
+		// 握手没完成（对端不说 SSH、卡住、连接被掐断）：换备用路径再试一次。
+		// 公钥不符和认证被拒不换路径。
+		_ = nc.Close()
+		d.nodeLog(nodeID).Warn("隧道握手失败，改用备用路径", "err", err)
+		var ferr error
+		if nc, ferr = d.Fallback(ctx, nodeID, err); ferr != nil {
+			return nil, ferr
+		}
+		conn, chans, reqs, err = handshake(nc)
+	}
 	if err != nil {
 		nc.Close()
 		d.nodeLog(nodeID).Warn("隧道握手失败", "err", err, "nodeKeyMatched", keyOK)

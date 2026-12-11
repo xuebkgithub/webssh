@@ -1,7 +1,7 @@
 // release 是发布用的小工具，由 CI 调用。
 //
 //	release keygen <私钥文件>              生成发布密钥：私钥写入文件，公钥打印出来
-//	release manifest -version X -dir DIR   为 DIR 里的 webssh-agent-* 和 relay/webssh-relay-* 生成 manifest.json 和签名
+//	release manifest -version X -dir DIR   为 DIR 里的 webssh-agent-*、webssh-client-* 和 relay/webssh-relay-* 生成 manifest.json 和签名
 //
 // manifest 子命令从环境变量 WEBSSH_RELEASE_KEY 读取私钥（keygen 写出的那一行）。
 package main
@@ -13,6 +13,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -69,22 +70,9 @@ func manifest(version, dir string, protocol int) {
 		fatal("环境变量 WEBSSH_RELEASE_KEY 不是有效的发布私钥")
 	}
 	priv := ed25519.NewKeyFromSeed(seed)
-	paths, _ := filepath.Glob(filepath.Join(dir, "webssh-agent-*"))
-	if len(paths) == 0 {
-		fatal(dir + " 里没有 webssh-agent-* 文件")
-	}
-	// Relay 的程序在 relay/ 子目录里（make relay-cross），发布时和 Agent 的放在同一层，
-	// 清单里按文件名记。webssh-relay update 靠它核对下载到的程序。
-	relays, _ := filepath.Glob(filepath.Join(dir, "relay", "webssh-relay-*"))
-	paths = append(paths, relays...)
-	m := update.Manifest{Version: version, Protocol: protocol, ReleasedAt: time.Now().UTC().Format(time.RFC3339), Files: map[string]update.File{}}
-	for _, p := range paths {
-		b, err := os.ReadFile(p)
-		if err != nil {
-			fatal(err.Error())
-		}
-		sum := sha256.Sum256(b)
-		m.Files[filepath.Base(p)] = update.File{SHA256: hex.EncodeToString(sum[:]), Size: int64(len(b))}
+	m, err := buildManifest(version, dir, protocol)
+	if err != nil {
+		fatal(err.Error())
 	}
 	data, _ := json.MarshalIndent(m, "", "  ")
 	data = append(data, '\n')
@@ -95,6 +83,31 @@ func manifest(version, dir string, protocol int) {
 	if pub != strings.TrimSpace(update.PublicKey) {
 		fmt.Fprintln(os.Stderr, "警告: 这把私钥与程序里内置的公钥不匹配，Agent 不会接受这次发布")
 	}
+}
+
+// buildManifest 收集 dir 里的 webssh-agent-*、webssh-client-* 和 relay/webssh-relay-*，记下摘要和大小。
+func buildManifest(version, dir string, protocol int) (update.Manifest, error) {
+	m := update.Manifest{Version: version, Protocol: protocol, ReleasedAt: time.Now().UTC().Format(time.RFC3339), Files: map[string]update.File{}}
+	paths, _ := filepath.Glob(filepath.Join(dir, "webssh-agent-*"))
+	if len(paths) == 0 {
+		return m, errors.New(dir + " 里没有 webssh-agent-* 文件")
+	}
+	// 客户端的程序和 Agent 的在同一层；install.sh 靠清单核对它们的摘要。
+	clients, _ := filepath.Glob(filepath.Join(dir, "webssh-client-*"))
+	paths = append(paths, clients...)
+	// Relay 的程序在 relay/ 子目录里（make relay-cross），发布时和 Agent 的放在同一层，
+	// 清单里按文件名记。webssh-relay update 靠它核对下载到的程序。
+	relays, _ := filepath.Glob(filepath.Join(dir, "relay", "webssh-relay-*"))
+	paths = append(paths, relays...)
+	for _, p := range paths {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return m, err
+		}
+		sum := sha256.Sum256(b)
+		m.Files[filepath.Base(p)] = update.File{SHA256: hex.EncodeToString(sum[:]), Size: int64(len(b))}
+	}
+	return m, nil
 }
 
 func must(err error) {

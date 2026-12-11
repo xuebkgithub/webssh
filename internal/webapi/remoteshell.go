@@ -235,7 +235,8 @@ func (s *Server) closeRemoteShells() {
 	var shells []*proxyLink
 	nfiles := 0
 	for _, p := range in.proxies {
-		if p.shell {
+		// 远程客户端的终端和文件不归这个开关管，只看令牌的范围。
+		if p.shell && !p.client {
 			shells = append(shells, p)
 			if p.files {
 				nfiles++

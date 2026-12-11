@@ -130,6 +130,10 @@ func (s *Server) vaultSlot() (release func(), ok bool) {
 
 // handleVaultPipe 是盲管道：拨固定的上游，然后把 WebSocket 的二进制帧和这条 TCP 连接对拷。
 func (s *Server) handleVaultPipe(w http.ResponseWriter, r *http.Request) {
+	if principalOf(r).sub != "" {
+		subForbidden(w, "子令牌不能使用保险库中转")
+		return
+	}
 	release, ok := s.vaultSlot()
 	if !ok {
 		writeErr(w, http.StatusTooManyRequests, "RELAY_BUSY", "保险库中转的连接数已达上限")
@@ -243,6 +247,10 @@ func (s *Server) vaultGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p, ok := s.authenticate(w, r, r.Header.Get(HeaderToken), pathVaultHTTP)
 		if !ok || !checkProto(w, r) {
+			return
+		}
+		if p.sub != "" {
+			subForbidden(w, "子令牌不能使用保险库中转")
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, p)))

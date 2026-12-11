@@ -3,7 +3,7 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null | sed "s/^v/
 LDFLAGS := -s -w -X main.version=$(VERSION)
 PLATFORMS := darwin/amd64 darwin/arm64 linux/amd64 linux/arm64 windows/amd64 windows/arm64
 
-.PHONY: all web agent relay relay-image relay-cross test test-all cross clean
+.PHONY: all web agent client relay relay-image relay-cross test test-all cross clean
 
 all: web agent relay
 
@@ -13,6 +13,9 @@ web:
 
 agent:
 	CGO_ENABLED=0 go build -trimpath -ldflags '$(LDFLAGS)' -o bin/webssh-agent ./cmd/agent
+
+client:
+	CGO_ENABLED=0 go build -trimpath -ldflags '$(LDFLAGS)' -o bin/webssh-client ./cmd/client
 
 relay:
 	CGO_ENABLED=0 go build -trimpath -ldflags '$(LDFLAGS)' -o bin/webssh-relay ./cmd/relay
@@ -36,13 +39,15 @@ test-all:
 	WEBSSH_INTEGRATION=1 go test ./...
 	cd web && pnpm typecheck && pnpm test
 
-# 六个平台的 Agent，纯 Go，不用 cgo。
+# 六个平台的 Agent 和客户端，纯 Go，不用 cgo。
 cross:
 	@for p in $(PLATFORMS); do \
 		os=$${p%/*}; arch=$${p#*/}; ext=; [ $$os = windows ] && ext=.exe; \
 		echo "building $$os/$$arch"; \
 		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build -trimpath -ldflags '$(LDFLAGS)' \
 			-o dist/webssh-agent-$$os-$$arch$$ext ./cmd/agent || exit 1; \
+		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build -trimpath -ldflags '$(LDFLAGS)' \
+			-o dist/webssh-client-$$os-$$arch$$ext ./cmd/client || exit 1; \
 	done
 
 # 两种架构的 Linux 版 Relay，发布流程用它们直接装镜像（docker build --build-arg BIN=prebuilt）。

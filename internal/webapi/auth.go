@@ -322,7 +322,8 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) error
 		// 线路的设置，以及此刻实际走的线路、本机知不知道 Relay 的地址。
 		"vaultRoute": s.vaultRouteMode(), "vaultRouteInfo": s.vaultRouteView(),
 		// 更新的下载方式。代理地址里的密码不外传。
-		"updateUrl": c.UpdateURL, "updateMirrors": append([]string{}, c.UpdateMirrors...), "updateProxy": update.RedactProxy(c.UpdateProxy),
+		"clientListen": c.ClientListen,
+		"updateUrl":    c.UpdateURL, "updateMirrors": append([]string{}, c.UpdateMirrors...), "updateProxy": update.RedactProxy(c.UpdateProxy),
 		// 本机终端的开关只能在这台机器自己的浏览器里改。
 		"localShellEditable": s.fromThisMachine(r),
 		// 本机在局域网里的地址，界面用它拼出别的设备该打开的网址。
@@ -354,6 +355,9 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) error
 		// VaultRoute 是线路的设置：auto、direct 或 relay。
 		VaultRoute *string `json:"vaultRoute"`
 
+		// ClientListen 是远程客户端直连入口的监听地址，空表示关闭。
+		ClientListen *string `json:"clientListen"`
+
 		UpdateURL     *string   `json:"updateUrl"`
 		UpdateMirrors *[]string `json:"updateMirrors"`
 		UpdateProxy   *string   `json:"updateProxy"`
@@ -365,10 +369,11 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) error
 	if (in.LocalShell != nil && *in.LocalShell != before.LocalShell) || (in.LocalShellLAN != nil && *in.LocalShellLAN != before.LocalShellLAN) ||
 		(in.RemoteShell != nil && *in.RemoteShell != before.RemoteShell) ||
 		(in.PeerSessions != nil && *in.PeerSessions == before.NoPeerSessions) ||
-		(in.PeerForwards != nil && *in.PeerForwards == before.NoPeerForwards) {
+		(in.PeerForwards != nil && *in.PeerForwards == before.NoPeerForwards) ||
+		(in.ClientListen != nil && strings.TrimSpace(*in.ClientListen) != before.ClientListen) {
 		// 否则局域网里拿到主密码的人可以自己把本机的 shell 打开。
 		if !s.fromThisMachine(r) {
-			return &apiError{Status: http.StatusForbidden, Code: "LOCAL_ONLY", Message: "本机终端、远程终端、会话接入和转发管理的开关只能在这台机器自己的浏览器里修改"}
+			return &apiError{Status: http.StatusForbidden, Code: "LOCAL_ONLY", Message: "本机终端、远程终端、会话接入、转发管理和客户端直连入口的开关只能在这台机器自己的浏览器里修改"}
 		}
 	}
 	err := s.cfg.Update(func(c *config.Config) error {
@@ -438,6 +443,15 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) error
 			}
 			f.set(*f.in)
 		}
+		if in.ClientListen != nil {
+			v := strings.TrimSpace(*in.ClientListen)
+			if v != "" {
+				if err := validListenAddr(v); err != nil {
+					return badRequest(err.Error())
+				}
+			}
+			c.ClientListen = v
+		}
 		if in.UpdateURL != nil {
 			v := strings.TrimRight(strings.TrimSpace(*in.UpdateURL), "/")
 			if u, err := url.Parse(v); v != "" && (err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http")) {
@@ -487,6 +501,12 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) error
 			s.closeRemoteShells()
 			// 本机终端的会话对其他 Agent 不再可见：已经接入着的也断开。
 			s.closePeerBridges(true)
+		}
+	}
+	if before.ClientListen != after.ClientListen {
+		s.authLog.Warn("远程客户端的直连入口已修改", "listen", after.ClientListen)
+		if err := s.syncClientListen(); err != nil {
+			s.authLog.Warn("远程客户端的直连入口没有打开", "err", err)
 		}
 	}
 	if before.NoPeerSessions != after.NoPeerSessions {

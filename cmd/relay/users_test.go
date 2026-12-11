@@ -111,6 +111,52 @@ func TestNewServerLoadsUsers(t *testing.T) {
 	}
 }
 
+// 『子令牌的保存』：subtokens.json 读不了时不启动，错误指出文件；好的子令牌表重启后仍然有效。
+func TestNewServerLoadsSubtokens(t *testing.T) {
+	dir := t.TempDir()
+	s := defaults()
+	s.Token = "tok-0123456789abcdef"
+	srv, err := newServer(dir, s, discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := httptest.NewServer(srv.Handler())
+	defer hs.Close()
+	req, _ := http.NewRequest("POST", hs.URL+"/v1/subtokens", strings.NewReader(`{"node":"n-client01","ttlSeconds":3600}`))
+	req.Header.Set("Authorization", "Bearer "+s.Token)
+	req.Header.Set(relay.HeaderProto, "1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out struct{ Token string }
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 201 || out.Token == "" {
+		t.Fatalf("签发 = %d", resp.StatusCode)
+	}
+	path := filepath.Join(dir, "subtokens.json")
+	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("subtokens.json: %v %v", fi, err)
+	}
+	if raw, _ := os.ReadFile(path); strings.Contains(string(raw), out.Token) {
+		t.Fatal("文件里不该有令牌原文")
+	}
+	srv2, err := newServer(dir, s, discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs2 := httptest.NewServer(srv2.Handler())
+	defer hs2.Close()
+	if code := nodesCode(t, hs2.URL, out.Token); code != 200 {
+		t.Fatalf("重启后子令牌: %d", code)
+	}
+	_ = os.WriteFile(path, []byte("{坏的"), 0o600)
+	if _, err := newServer(dir, s, discard); err == nil || !strings.Contains(err.Error(), "subtokens.json") {
+		t.Fatalf("损坏的子令牌表应让启动失败并指出文件: %v", err)
+	}
+}
+
 func nodesCode(t *testing.T, url, token string) int {
 	t.Helper()
 	req, _ := http.NewRequest(http.MethodGet, url+"/v1/nodes", nil)

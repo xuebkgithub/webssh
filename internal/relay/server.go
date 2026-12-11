@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -70,6 +71,8 @@ type Config struct {
 	// AdminOnRelayPort 为真时中继端口（Handler）的 /admin/ 下也提供管理接口，与管理端口
 	// 共用审计和操作限速，另有认证失败的限流，来源地址按 TrustedProxy 取。
 	AdminOnRelayPort bool
+	// Subtokens 是子令牌表，nil 表示一张只在内存里的空表。
+	Subtokens *Subtokens
 }
 
 // Server 的状态除了用户表都在内存里。
@@ -84,6 +87,9 @@ type Server struct {
 	token   atomic.Pointer[string]
 	started time.Time
 	users   *Users
+	subs    *Subtokens
+	// rotateEvery 是连接期间检查子令牌要不要轮换的间隔，0 表示 1 小时（测试里调小）。
+	rotateEvery time.Duration
 
 	mu sync.Mutex
 	// nodes 的键是 nodeKey(范围, 节点 ID)：不同用户的同 ID 节点互不相干。
@@ -102,6 +108,8 @@ type Server struct {
 	conns   map[string]map[uint64]context.CancelFunc
 	epoch   map[string]uint64
 	connSeq uint64
+	// subConns 是 conns 里用子令牌建立的那部分，按子令牌编号分组，删除子令牌时靠它断开。由 mu 保护。
+	subConns map[string]map[uint64]context.CancelFunc
 	// relays 是正在进行的中转，键是它公开的编号，由 mu 保护。见 stats.go。
 	relays map[string]*relayRec
 	// stats 是每个范围的累计流量。statsFloor 记着用户被删除时他的 epoch：在那之前
@@ -123,6 +131,12 @@ type Server struct {
 type principal struct {
 	scope string
 	epoch uint64
+	// sub 是子令牌的编号，不是子令牌的请求为空。subNode 是它绑定的节点 ID，subConnect 是它能连接的节点。
+	sub        string
+	subNode    string
+	subConnect []string
+	// subViaPrev：这次是凭轮换后的旧令牌通过的（新令牌还没被用过）。
+	subViaPrev bool
 }
 
 type principalKey struct{}
@@ -166,7 +180,7 @@ func New(cfg Config, log *slog.Logger) *Server {
 		cfg.VaultMaxConnections = 16
 	}
 	s := &Server{cfg: cfg, log: log, nodes: map[string]*node{}, waiting: map[string]*pairing{}, started: time.Now(),
-		users: cfg.Users, conns: map[string]map[uint64]context.CancelFunc{}, epoch: map[string]uint64{},
+		users: cfg.Users, subs: cfg.Subtokens, subConns: map[string]map[uint64]context.CancelFunc{}, conns: map[string]map[uint64]context.CancelFunc{}, epoch: map[string]uint64{},
 		relays: map[string]*relayRec{}, stats: loadStats(cfg.StatsPath, log), statsFloor: map[string]uint64{},
 		audit: openAudit(cfg.AuditPath, cfg.AuditMaxBytes, log)}
 	if s.users == nil {
@@ -183,6 +197,9 @@ func New(cfg Config, log *slog.Logger) *Server {
 	})
 	if s.users == nil {
 		s.users, _ = LoadUsers("")
+	}
+	if s.subs == nil {
+		s.subs, _ = LoadSubtokens("")
 	}
 	s.token.Store(&cfg.Token)
 	// 写法不对的上游在启动前就该被入口程序拦下；到了这里还不对，就当没有配置。
@@ -266,6 +283,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/control", s.guard(s.handleControl))
 	mux.HandleFunc("GET /v1/connect", s.guard(s.handleConnect))
 	mux.HandleFunc("GET /v1/accept", s.guard(s.handleAccept))
+	mux.HandleFunc("POST /v1/subtokens", s.guard(s.handleSubtokenIssue))
+	mux.HandleFunc("DELETE /v1/subtokens/{id}", s.guard(s.handleSubtokenDelete))
 	if s.cfg.AdminOnRelayPort {
 		// 只占 /admin/ 前缀：中继端口上别的路径完全不受影响。
 		mux.Handle("/admin/", s.adminHandler(s.relayAdminSource, &s.adminFails))
@@ -356,6 +375,9 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, token, whe
 		// 共享令牌这一组也有 epoch：管理员断开这一组（kick）之后，要拿到新的值才登记得上。
 		return principal{epoch: s.epochOf("")}, true
 	}
+	if p, ok, handled := s.authenticateSub(w, r, token, where); handled {
+		return p, ok
+	}
 	s.log.Warn("令牌错误", "ip", s.clientIP(r), "path", where)
 	writeErr(w, http.StatusUnauthorized, "UNAUTHORIZED", "令牌不正确")
 	return principal{}, false
@@ -430,9 +452,26 @@ func (s *Server) track(p principal, cancel context.CancelFunc) (untrack func(), 
 		s.conns[p.scope] = map[uint64]context.CancelFunc{}
 	}
 	s.conns[p.scope][id] = cancel
+	if p.sub != "" {
+		// 子令牌在通过认证之后被删了的，不登记：kickSub 已经跑过，不会再有人断开它。
+		if !s.subs.Has(p.sub) {
+			delete(s.conns[p.scope], id)
+			return nil, false
+		}
+		if s.subConns[p.sub] == nil {
+			s.subConns[p.sub] = map[uint64]context.CancelFunc{}
+		}
+		s.subConns[p.sub][id] = cancel
+	}
 	s.stats.seen(p.scope)
 	return func() {
 		s.mu.Lock()
+		if p.sub != "" {
+			delete(s.subConns[p.sub], id)
+			if len(s.subConns[p.sub]) == 0 {
+				delete(s.subConns, p.sub)
+			}
+		}
 		delete(s.conns[p.scope], id)
 		if len(s.conns[p.scope]) == 0 {
 			delete(s.conns, p.scope)
@@ -548,6 +587,10 @@ func (s *Server) RemoveUser(email string) error {
 		return err
 	}
 	email, _ = NormalizeEmail(email)
+	// 子令牌跟着用户一起删。表先改、连接后断：被断开的连接重连时已经过不了认证。
+	for _, id := range s.subs.DeleteScope(email) {
+		s.kickSub(id)
+	}
 	// 统计跟着用户一起删。"epoch 前进、立下界线、删统计"在同一次加锁里做：被踢掉的中转
 	// 随后结束时不会把流量加回来，这期间重建的同邮箱用户的统计也不会被误删。
 	closed := s.kickAnd(email, func() {
@@ -617,6 +660,10 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	who := principalOf(r)
+	if who.sub != "" && who.subNode != id {
+		subForbidden(w, "这个子令牌只能用于它绑定的节点")
+		return
+	}
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	untrack, ok := s.track(who, cancel)
@@ -655,6 +702,12 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	go keepalive(ctx, cancel, c)
+	if who.sub != "" {
+		if !s.rotateSub(ctx, c, who, true) {
+			return
+		}
+		go s.rotateLoop(ctx, cancel, c, who)
+	}
 	for {
 		_, data, err := c.Read(ctx)
 		if err != nil {
@@ -718,6 +771,10 @@ func (s *Server) acquireSource(w http.ResponseWriter, r *http.Request) (release 
 func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	nodeID := r.URL.Query().Get("node")
 	who := principalOf(r)
+	if who.sub != "" && !slices.Contains(who.subConnect, nodeID) {
+		subForbidden(w, "这个子令牌不能连接这个节点")
+		return
+	}
 	// 只在自己的节点里找：别人的节点和不在线的节点答得一样。
 	s.mu.Lock()
 	n := s.nodes[nodeKey(who.scope, nodeID)]
@@ -798,6 +855,10 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAccept(w http.ResponseWriter, r *http.Request) {
 	connID := r.URL.Query().Get("conn")
 	who := principalOf(r)
+	if who.sub != "" && who.subNode != r.Header.Get(HeaderNode) {
+		subForbidden(w, "这个子令牌只能用于它绑定的节点")
+		return
+	}
 	// 配对只交给发起它的那个用户的那个节点。别人问到的，配对留着等真正的节点来拨。
 	s.mu.Lock()
 	p := s.waiting[connID]

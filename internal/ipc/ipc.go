@@ -265,6 +265,9 @@ type Msg struct {
 	Held bool `json:"held,omitempty"`
 	// Files 用在 start 里：不开终端，在刚连好的连接上打开 SFTP，会话是一个文件会话。
 	Files bool `json:"files,omitempty"`
+	// Client 用在发给出口端会话进程的 connect 和它的 hello 里：这条连接是远程客户端要的，
+	// 不是本账号的另一台 Agent 要的（前者不受 Agent 之间的开关约束）。
+	Client bool `json:"client,omitempty"`
 	// 文件会话的传输任务：JobsDir 是任务落盘的目录，JobKey 是端点的标识（资产 ID），
 	// Adopt 是上一个文件会话留下、交给这个会话接着管的任务。
 	JobsDir string   `json:"jobsDir,omitempty"`

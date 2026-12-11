@@ -15,7 +15,7 @@ func LatestVersion(ctx context.Context, baseURL, userAgent string, net Net) (str
 	if baseURL == "" {
 		baseURL = DefaultBaseURL
 	}
-	client, err := newClient(net.Proxy)
+	client, err := newClientNet(net)
 	if err != nil {
 		return "", fmt.Errorf("update: %w", err)
 	}
